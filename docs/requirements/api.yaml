@@ -8,6 +8,7 @@ requirements:
     type: constraint
     status: active
     priority: must
+    stories: [US-001, US-002]
     terms: [取得系エンドポイント]
     tags: [api, conformance]
     rationale:
@@ -45,6 +46,7 @@ requirements:
     type: constraint
     status: active
     priority: must
+    stories: [US-002]
     depends_on: [REQ-0030]
     terms: [マニフェスト, ダイジェスト]
     tags: [api, conformance]
@@ -62,6 +64,7 @@ requirements:
     type: constraint
     status: active
     priority: must
+    stories: [US-001, US-002]
     depends_on: [REQ-0030]
     terms: [マニフェスト, マニフェストリスト]
     tags: [api, conformance]
@@ -79,6 +82,7 @@ requirements:
     type: constraint
     status: active
     priority: must
+    stories: [US-001]
     depends_on: [REQ-0030]
     terms: [マニフェスト, マニフェストリスト]
     tags: [api, conformance]
@@ -96,6 +100,7 @@ requirements:
     type: constraint
     status: active
     priority: should
+    stories: [US-002]
     depends_on: [REQ-0030]
     terms: [blob]
     tags: [api, conformance]
