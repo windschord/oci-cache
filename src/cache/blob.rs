@@ -3,6 +3,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use futures_util::StreamExt;
 use oci_client::client::{Client, ClientConfig, ClientProtocol};
@@ -120,6 +121,11 @@ pub struct OciBlobSource {
     /// `registry_auth::new_token_client` を参照。
     token_client: reqwest::Client,
 }
+
+/// `OciBlobSource::verify_anonymous_access` の確認用 `HEAD` 自体の期限
+/// （ルーティングの `probe_timeout` とは別。下の `verify_anonymous_access`
+/// 参照）。ルーティング確認の既定値（REQ-0057/0059）と同じ 5 秒を使う。
+const ANONYMOUS_ACCESS_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 impl OciBlobSource {
     pub fn new() -> Self {
@@ -400,7 +406,21 @@ impl OciBlobSource {
         accept: Option<&[&str]>,
     ) -> AnonymousAccessOutcome {
         let url = format!("{}/v2/{repository}/{object_path}", upstream.base_url);
-        let mut request = self.probe_client.head(&url).bearer_auth(anonymous_token);
+        let mut request = self
+            .probe_client
+            .head(&url)
+            .bearer_auth(anonymous_token)
+            // `probe_client`（`registry_auth::new_token_client`）自体には
+            // タイムアウトを設定していない。ルーティングの
+            // `probe_timeout`（REQ-0057/0059）はこの確認用 HEAD を保護
+            // しないため、ここで明示的に期限を切らないと、応答しない
+            // 上流に対して tag 再検証が stale 分岐へ到達できず、blob 側
+            // も同一ダイジェストの取得ロック（単一化、REQ-0051 と同じ
+            // 仕組み）を無期限に握ったままになる（CodeRabbit レビュー
+            // 指摘）。期限切れは下の `send().await` の失敗として扱われ、
+            // 既存の `Unavailable` 経路（stale フォールバックを妨げない）
+            // にそのまま乗る。
+            .timeout(ANONYMOUS_ACCESS_PROBE_TIMEOUT);
         if let Some(media_types) = accept {
             request = request.header(reqwest::header::ACCEPT, media_types.join(","));
         }

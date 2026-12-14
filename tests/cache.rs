@@ -637,7 +637,11 @@ async fn manifest_tag_cache_is_scoped_per_upstream() {
 /// された）時、保存済みの内容を stale として配信し続けない
 /// （CodeRabbit レビュー指摘: Authorization Bypass。一時的な到達不能
 /// エラーと違い、この場合は内容そのものへのアクセス制御が変わっている）。
-#[tokio::test(start_paused = true)]
+///
+/// `start_paused = true`（仮想時刻）は使わない理由は
+/// `transient_anonymous_access_probe_failure_falls_back_to_stale` の
+/// doc comment を参照（確認用 HEAD の実時間タイムアウトと競合する）。
+#[tokio::test]
 async fn stale_response_not_served_when_content_becomes_private() {
     let server = MockServer::start().await;
     let repository = "library/nginx";
@@ -687,14 +691,15 @@ async fn stale_response_not_served_when_content_becomes_private() {
 
     let upstream = Upstream::new("docker.io", server.uri());
     let store_dir = tempdir().unwrap();
-    let cache = ManifestCache::new(store_dir.path(), OciBlobSource::new());
+    let custom_ttl = Duration::from_millis(50);
+    let cache = ManifestCache::with_tag_ttl(store_dir.path(), OciBlobSource::new(), custom_ttl);
     let reference = ManifestReference::Tag(tag.to_string());
 
     let first = cache.get(&upstream, repository, &reference).await.unwrap();
     assert_eq!(first.content, content);
 
     // 有効期間を過ぎさせ、再検証を発生させる
-    tokio::time::advance(ManifestCache::DEFAULT_TAG_TTL + Duration::from_secs(1)).await;
+    tokio::time::sleep(custom_ttl + Duration::from_millis(50)).await;
 
     let result = cache.get(&upstream, repository, &reference).await;
 
@@ -823,7 +828,15 @@ async fn stale_content_served_when_upstream_unreachable() {
 /// の明確な拒否（401/403）とは区別し、保存済みの内容を stale として
 /// 返す（セキュリティレビュー2回目の指摘: 一時的な不調を非公開化と
 /// 誤認して REQ-0014 の stale フォールバックを壊してはならない）。
-#[tokio::test(start_paused = true)]
+///
+/// `start_paused = true`（仮想時刻）は使わない。確認用 `HEAD` には実時間の
+/// タイムアウト（セキュリティレビュー: CodeRabbit 指摘、`blob.rs` の
+/// `ANONYMOUS_ACCESS_PROBE_TIMEOUT`）を設定しており、tokio の時刻一時停止
+/// は「他に待つものが無い」と判断すると実際の wiremock への応答を待たず
+/// 仮想時刻だけを進めてしまい、1回目の要求からこのタイムアウトが即座に
+/// 発火してしまう（実際に確認した）。タグの有効期間を短く設定し、実時間で
+/// 少しだけ待つことで同じ検証を行う。
+#[tokio::test]
 async fn transient_anonymous_access_probe_failure_falls_back_to_stale() {
     let server = MockServer::start().await;
     let repository = "library/nginx";
@@ -867,13 +880,14 @@ async fn transient_anonymous_access_probe_failure_falls_back_to_stale() {
 
     let upstream = Upstream::new("docker.io", server.uri());
     let store_dir = tempdir().unwrap();
-    let cache = ManifestCache::new(store_dir.path(), OciBlobSource::new());
+    let custom_ttl = Duration::from_millis(50);
+    let cache = ManifestCache::with_tag_ttl(store_dir.path(), OciBlobSource::new(), custom_ttl);
     let reference = ManifestReference::Tag(tag.to_string());
 
     let first = cache.get(&upstream, repository, &reference).await.unwrap();
     assert_eq!(first.content, content);
 
-    tokio::time::advance(ManifestCache::DEFAULT_TAG_TTL + Duration::from_secs(1)).await;
+    tokio::time::sleep(custom_ttl + Duration::from_millis(50)).await;
 
     let second = cache.get(&upstream, repository, &reference).await.unwrap();
 
