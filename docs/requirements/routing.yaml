@@ -153,6 +153,7 @@ requirements:
     type: constraint
     status: active
     priority: must
+    stories: [US-001]
     terms: [上流レジストリ]
     tags: [routing]
     rationale:

@@ -59,6 +59,7 @@ requirements:
     type: constraint
     status: active
     priority: must
+    stories: [US-006]
     depends_on: [REQ-0050]
     tags: [ui, packaging]
     rationale:

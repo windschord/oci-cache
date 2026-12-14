@@ -4,6 +4,15 @@
 
 > **状態: 想定順序1〜5（ルーティング・取得・保存・仕様準拠・UI）は実装済み。`--config <path>` で設定ファイルを読み、実行ファイルとして起動できる。OCI distribution-spec の conformance スイート（取得系）も実際の docker.io に対して Green。容量による退避・GC を実際の配信経路（`BlobCache` / `ManifestCache`）へ結線することは未着手。**
 
+> **既知の未達（要求ごとのテストは Green でも、実行ファイルの配信経路では満たされていないストーリー）**
+>
+> | ストーリー | 状況 | Issue |
+> |---|---|---|
+> | US-004（繰り返し取得しても上流へ問い合わせない） | キャッシュ命中時にも毎回上流へ問い合わせ、上流に届かないと保存済みの内容も 502 になる | [#13](https://github.com/windschord/oci-cache/issues/13) |
+> | US-005（上限に達したら古いものから自動で整理） | 容量による退避・GC・`[storage] capacity` が配信経路に結線されておらず、上限を設定できない | [#14](https://github.com/windschord/oci-cache/issues/14) |
+>
+> `docs/requirements/generated/traceability.md` の「検証手段が定義された有効要求 100%」は、要求ごとにテスト名が登録されていることしか示さない（[#20](https://github.com/windschord/oci-cache/issues/20)）。その他の確認事項は [#15](https://github.com/windschord/oci-cache/issues/15) 〜 [#21](https://github.com/windschord/oci-cache/issues/21)。
+
 ## 解こうとしている問題
 
 ホームラボでコンテナレジストリのキャッシュを立てようとすると、既存の選択肢はいずれかの点で外れる。
@@ -85,7 +94,7 @@ python3 scripts/reqctl.py stats               # 件数サマリ
 
 PR では `.github/workflows/req-lint.yml` が同じ検査（`validate --strict` と `generated/` の再生成漏れ）を実行する。
 
-現状: 要求 54 件（active 53 / superseded 1）、ストーリー 7 件、用語 16 件。
+現状: 要求 54 件（active 53 / superseded 1）、ストーリー 8 件、用語 16 件。
 
 主な既定値:
 
