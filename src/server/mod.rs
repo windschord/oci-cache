@@ -303,6 +303,12 @@ fn upstream_error_status(err: &BlobFetchError) -> StatusCode {
         BlobFetchError::Pull { source, .. } if is_upstream_not_found(source) => {
             StatusCode::NOT_FOUND
         }
+        // 匿名アクセスの確認（`OciBlobSource::resolve_auth`）そのものが
+        // 対象の不在（404）を検出した場合も、恒久的な上流障害を示す 502
+        // ではなく、上と同じ理由で 404 を返す（セキュリティレビュー2回目
+        // の指摘: このチェックを導入する前は `pull_manifest_raw` /
+        // `pull_blob_stream` 自体が 404 を返す経路しか無かった）。
+        BlobFetchError::AnonymousAccessNotFound { .. } => StatusCode::NOT_FOUND,
         _ => StatusCode::BAD_GATEWAY,
     }
 }

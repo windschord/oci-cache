@@ -39,6 +39,20 @@ pub enum BlobFetchError {
         upstream: String,
         repository: String,
     },
+    #[error(
+        "上流レジストリ '{upstream}' のリポジトリ '{repository}' には要求した対象が存在しません"
+    )]
+    AnonymousAccessNotFound {
+        upstream: String,
+        repository: String,
+    },
+    #[error(
+        "上流レジストリ '{upstream}' のリポジトリ '{repository}' への匿名アクセスを一時的に確認できませんでした"
+    )]
+    AnonymousAccessUnavailable {
+        upstream: String,
+        repository: String,
+    },
     #[error("上流レジストリ '{upstream}' への認証に失敗しました")]
     Auth {
         upstream: String,
@@ -214,10 +228,26 @@ impl OciBlobSource {
     /// `AuthenticationRequired` を返し、それ以上（実際の取得も含めて）
     /// 一切進めない。非公開イメージが、認証情報を持たない下流の利用者へ
     /// 配信される経路になるのを防ぐため（保存の可否だけの判定ではない）。
+    ///
+    /// `object_path` は実際に取得しようとしている対象（例:
+    /// `manifests/<タグまたはダイジェスト>` / `blobs/<ダイジェスト>`）。
+    /// トークンが発行できたことだけでは不十分で、その対象へ実際に匿名で
+    /// 到達できるかまで確認する（下の `verify_anonymous_access` 参照。
+    /// セキュリティレビュー指摘）。
+    ///
+    /// `accept` はマニフェスト取得時の Accept ヘッダ（REQ-0033 と同じ
+    /// 範囲）。ghcr.io は `Accept` の無い `HEAD`/`GET` に対して
+    /// （本来許可されるはずの）マニフェストでも 404 を返す（実機で確認）
+    /// ため、確認用の `HEAD` にも実際の取得と同じ `Accept` を付けないと、
+    /// 公開リポジトリへの正当な取得まで誤って拒否してしまう
+    /// （セキュリティレビュー2回目の指摘）。blob の取得（`accept: None`）
+    /// には関係しない。
     pub(crate) async fn resolve_auth(
         &self,
         upstream: &Upstream,
         repository: &str,
+        object_path: &str,
+        accept: Option<&[&str]>,
     ) -> Result<RegistryAuth, BlobFetchError> {
         match self.auth_shape(upstream).await? {
             AuthShape::Anonymous => Ok(RegistryAuth::Anonymous),
@@ -250,6 +280,74 @@ impl OciBlobSource {
                     repository: repository.to_string(),
                 })?;
 
+                // トークンが発行できたことは「要求したスコープが実際に
+                // 許可された」ことを意味しない。標準の Docker Registry v2
+                // トークン仕様は、要求と実際の許可の積集合をそのまま
+                // HTTP 200 で返してよいと定めており、quay.io は実際に
+                // スコープを静かに縮退させる実装を持つ（quay/quay の
+                // `_authorize_or_downscope_request`）。docker.io でも
+                // 非公開・不存在リポジトリへの要求が `access: []` を含む
+                // 200 を返すことを実機で確認した。
+                //
+                // 判定はまず `access_claim_grants_pull` で、追加の通信を
+                // 伴わずに匿名トークン自身（JWT）の `access` クレームから
+                // 行う。JWT として解釈できない（opaque トークン、例:
+                // ghcr.io）場合に限り、`verify_anonymous_access` による
+                // 実際の匿名 `HEAD` へ落ちる（Opus によるセキュリティ
+                // レビュー3回目の指摘: 匿名 `HEAD` は匿名トークンを使うため
+                // 常に送ると Docker Hub の匿名要求回数制限そのものを消費
+                // してしまい、運用者が認証情報を設定した意味（REQ-0016）が
+                // まさにその場面で無くなる。実機で確認済み: 匿名 HEAD が
+                // 429 を受け取る）。
+                let outcome = match access_claim_grants_pull(&anonymous_token, repository) {
+                    Some(true) => AnonymousAccessOutcome::Allowed,
+                    Some(false) => AnonymousAccessOutcome::Denied,
+                    None => {
+                        self.verify_anonymous_access(
+                            upstream,
+                            repository,
+                            object_path,
+                            &anonymous_token,
+                            accept,
+                        )
+                        .await
+                    }
+                };
+                // 応答は4通りに分ける（Opus によるセキュリティレビュー
+                // 2回目の指摘）。401/403（または JWT の `access` が空）は
+                // 明確な拒否として扱い（stale フォールバックもしない。
+                // 既存の `is_authorization_denial` と同じ扱い）、404 は
+                // 「この対象自体が存在しない」という確定情報として区別する
+                // （恒久的な上流障害ではないため 502 ではなく 404 を返し、
+                // またタグ参照の再検証ではこれを一般の `Err` と同じく
+                // stale フォールバック対象とする — 既存の
+                // `pull_manifest_raw` 自体が 404 を返す場合と同じ扱いに
+                // 揃える）。それ以外（429・5xx・通信エラー等）は「確認
+                // できなかった」だけであり、上流の一時的な不調にすぎない
+                // 可能性があるため、こちらも stale フォールバック対象に
+                // する（一時的な不調を非公開化と誤認してはならない）。
+                match outcome {
+                    AnonymousAccessOutcome::Allowed => {}
+                    AnonymousAccessOutcome::Denied => {
+                        return Err(BlobFetchError::AuthenticationRequired {
+                            upstream: upstream.id.clone(),
+                            repository: repository.to_string(),
+                        });
+                    }
+                    AnonymousAccessOutcome::NotFound => {
+                        return Err(BlobFetchError::AnonymousAccessNotFound {
+                            upstream: upstream.id.clone(),
+                            repository: repository.to_string(),
+                        });
+                    }
+                    AnonymousAccessOutcome::Unavailable => {
+                        return Err(BlobFetchError::AnonymousAccessUnavailable {
+                            upstream: upstream.id.clone(),
+                            repository: repository.to_string(),
+                        });
+                    }
+                }
+
                 // REQ-0016: 実際の取得には、設定されていれば運用者の認証
                 // 情報を使う（Docker Hub の要求回数制限緩和のため）。認証
                 // 情報が無ければ、上で確認した匿名トークンをそのまま使う
@@ -273,6 +371,162 @@ impl OciBlobSource {
             }
         }
     }
+
+    /// 匿名トークンで、取得しようとしている対象（`object_path`）へ実際に
+    /// 到達できるかを `HEAD` で確認する。`GET` ではなく `HEAD` を使うのは
+    /// 本文を転送せずに済むうえ、ghcr.io は `GET` にだけリダイレクト
+    /// （307）を返し `HEAD` は直接 200 を返すため（実機で確認。
+    /// `probe_client` はリダイレクトを追わない SSRF 対策を持つので、
+    /// `GET` だと誤って失敗扱いになる）。distribution spec 上
+    /// `HEAD`/`GET` は同じ `pull` 権限で判定される。
+    ///
+    /// 302/303/307（ストレージ層への一時的なリダイレクト）は、blob の
+    /// 取得（`accept: None`）に限り「許可」として扱う（実際には追わない。
+    /// Opus によるセキュリティレビュー2回目の指摘: `is_success` だけで
+    /// 判定すると、リダイレクトを返す上流の公開対象まで誤って拒否して
+    /// しまう）。301/308（恒久的なリダイレクト）はスキームやパスの正規化
+    /// 等、認可と無関係な理由でも起こりうるため対象に含めない。また、
+    /// 対応する3上流はいずれもマニフェストをリダイレクトしないため、
+    /// マニフェストの確認（`accept: Some`）では 3xx を一律「拒否」とする
+    /// （前段のプロキシ等が未認証の要求をログインページへ 302 する場合、
+    /// それを「許可」と誤認すると認証情報での取得・キャッシュへ進んで
+    /// しまう。Opus によるセキュリティレビュー3回目の指摘）。
+    async fn verify_anonymous_access(
+        &self,
+        upstream: &Upstream,
+        repository: &str,
+        object_path: &str,
+        anonymous_token: &str,
+        accept: Option<&[&str]>,
+    ) -> AnonymousAccessOutcome {
+        let url = format!("{}/v2/{repository}/{object_path}", upstream.base_url);
+        let mut request = self.probe_client.head(&url).bearer_auth(anonymous_token);
+        if let Some(media_types) = accept {
+            request = request.header(reqwest::header::ACCEPT, media_types.join(","));
+        }
+        let Ok(response) = request.send().await else {
+            return AnonymousAccessOutcome::Unavailable;
+        };
+        let status = response.status();
+        let is_trusted_redirect = accept.is_none()
+            && matches!(
+                status,
+                reqwest::StatusCode::FOUND
+                    | reqwest::StatusCode::SEE_OTHER
+                    | reqwest::StatusCode::TEMPORARY_REDIRECT
+            );
+        if status.is_success() || is_trusted_redirect {
+            AnonymousAccessOutcome::Allowed
+        } else if status.is_redirection() {
+            AnonymousAccessOutcome::Denied
+        } else if status == reqwest::StatusCode::NOT_FOUND {
+            AnonymousAccessOutcome::NotFound
+        } else if status == reqwest::StatusCode::UNAUTHORIZED
+            || status == reqwest::StatusCode::FORBIDDEN
+        {
+            AnonymousAccessOutcome::Denied
+        } else {
+            // 429・5xx・その他の予期しない応答。上流の一時的な不調の
+            // 可能性があり、非公開化（Denied）と区別する
+            // （セキュリティレビュー2回目の指摘）。
+            AnonymousAccessOutcome::Unavailable
+        }
+    }
+}
+
+/// 匿名トークンが Docker Registry v2 トークン仕様の JWT（`access`
+/// クレームを持つ）であれば、追加の通信なしでそのクレームから
+/// `repository` への `pull` 権限の有無を判定する。JWT として解釈できない
+/// （opaque トークン、例: ghcr.io）場合や、クレームの形式が予期しない
+/// 場合は `None` を返し、呼び出し元が実際の匿名 `HEAD`
+/// （`verify_anonymous_access`）で確認する。
+///
+/// 署名は検証しない。この関数が読むのは、既に `realm_is_trusted` で検証
+/// 済みの発行元へ、このプロセス自身が直接問い合わせて得た応答そのもの
+/// であり、不特定の第三者から受け取ったアサーションではない。ただし
+/// `realm_is_trusted` はスキームの一致しか見ないため、上流が `http://` の
+/// 場合はこの問い合わせ自体が平文で、経路上の第三者がトークンの中身を
+/// 書き換えられる可能性は残る（Opus によるセキュリティレビュー4回目の
+/// 指摘）。それでも安全なのは、ここで偽って `access` を「許可」に見せ
+/// かけても、以降の実取得は匿名トークン（運用者の認証情報は `https` の
+/// 上流にしか使わない。`registry_auth::fetch_bearer_token` の
+/// `uses_https` 参照）のままであり、匿名の第三者が直接その `http` の
+/// エンドポイントへ問い合わせて得られる以上のものを渡せないため。
+/// クレームの中身は申告にすぎないが、quay.io は発行時に構築したのと
+/// 同じ `access` をトークン検証時にも読む実装であり（`quay/quay` の
+/// `endpoints/v2/v2auth.py` で確認済み）、申告内容と実際の判定は一致する。
+///
+/// この経路を優先するのは、`verify_anonymous_access` の実際の匿名 `HEAD`
+/// が匿名トークンを使うため、Docker Hub の匿名要求回数制限そのものを
+/// 消費してしまい、運用者が認証情報を設定した意味（REQ-0016）が、まさに
+/// その制限に当たった場面で無くなるため（Opus によるセキュリティ
+/// レビュー3回目の指摘。実機で確認済み: 匿名 HEAD が 429 を受け取る）。
+fn access_claim_grants_pull(anonymous_token: &str, repository: &str) -> Option<bool> {
+    let mut parts = anonymous_token.split('.');
+    let _header = parts.next()?;
+    let payload = parts.next()?;
+    let _signature = parts.next()?;
+    if parts.next().is_some() {
+        // JWT は3部構成（header.payload.signature）のはず。
+        return None;
+    }
+    let decoded = decode_base64url(payload)?;
+    let claims: serde_json::Value = serde_json::from_slice(&decoded).ok()?;
+    let access = claims.get("access")?.as_array()?;
+    Some(access.iter().any(|entry| {
+        entry.get("type").and_then(|v| v.as_str()) == Some("repository")
+            && entry.get("name").and_then(|v| v.as_str()) == Some(repository)
+            && entry
+                .get("actions")
+                .and_then(|v| v.as_array())
+                .is_some_and(|actions| actions.iter().any(|a| a.as_str() == Some("pull")))
+    }))
+}
+
+/// RFC 4648 の base64url（パディング無し）を復号する。JWT のペイロード
+/// 部分の復号にだけ使う。新規の依存を増やさないための素朴な実装
+/// （`config.rs` の時間表現パーサーと同じ方針）。
+fn decode_base64url(input: &str) -> Option<Vec<u8>> {
+    fn value(byte: u8) -> Option<u32> {
+        match byte {
+            b'A'..=b'Z' => Some((byte - b'A') as u32),
+            b'a'..=b'z' => Some((byte - b'a') as u32 + 26),
+            b'0'..=b'9' => Some((byte - b'0') as u32 + 52),
+            b'-' => Some(62),
+            b'_' => Some(63),
+            _ => None,
+        }
+    }
+    let mut out = Vec::with_capacity(input.len() * 3 / 4 + 3);
+    let mut buffer: u32 = 0;
+    let mut bits: u32 = 0;
+    for byte in input.bytes() {
+        buffer = (buffer << 6) | value(byte)?;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buffer >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// `OciBlobSource::verify_anonymous_access` の結果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AnonymousAccessOutcome {
+    /// 匿名で実際に到達できた（2xx、またはストレージ層へのリダイレクトを
+    /// 示す 3xx）。
+    Allowed,
+    /// 明確に拒否された（401/403）。非公開化と判断し、stale フォール
+    /// バックもしない。
+    Denied,
+    /// 対象そのものが存在しない（404）。恒久的な上流障害ではないため
+    /// `AuthenticationRequired`（502 扱い）とは区別する。
+    NotFound,
+    /// 確認できなかった（429・5xx・通信エラー等）。上流の一時的な不調の
+    /// 可能性があるため、非公開化（Denied）と区別し stale フォール
+    /// バックを妨げない。
+    Unavailable,
 }
 
 impl Default for OciBlobSource {
@@ -294,7 +548,10 @@ impl BlobSource for OciBlobSource {
     {
         use tokio::io::AsyncWriteExt;
 
-        let auth = self.resolve_auth(upstream, repository).await?;
+        let object_path = format!("blobs/{digest}");
+        let auth = self
+            .resolve_auth(upstream, repository, &object_path, None)
+            .await?;
         let (client, registry) = self.client_and_registry(upstream)?;
         let reference =
             Reference::with_digest(registry, repository.to_string(), digest.to_string());
@@ -647,4 +904,166 @@ async fn finalize_tmp_file(
         dir.sync_all().await.map_err(BlobFetchError::Io)?;
     }
     Ok(path.to_path_buf())
+}
+
+#[cfg(test)]
+mod access_claim_tests {
+    use super::{access_claim_grants_pull, decode_base64url};
+
+    /// `tests/cache.rs::fake_jwt_with_access` と同じ方針（新規の依存を
+    /// 増やさず素朴に組み立てる）。単体テストはクレートをまたげないため
+    /// ここに同じものを持つ。
+    fn base64url_encode(bytes: &[u8]) -> String {
+        const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+            let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(ALPHABET[((n >> 18) & 0x3F) as usize] as char);
+            out.push(ALPHABET[((n >> 12) & 0x3F) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(ALPHABET[((n >> 6) & 0x3F) as usize] as char);
+            }
+            if chunk.len() > 2 {
+                out.push(ALPHABET[(n & 0x3F) as usize] as char);
+            }
+        }
+        out
+    }
+
+    fn fake_jwt(payload_json: &serde_json::Value) -> String {
+        let header = base64url_encode(br#"{"alg":"none"}"#);
+        let payload = base64url_encode(payload_json.to_string().as_bytes());
+        format!("{header}.{payload}.sig")
+    }
+
+    /// セキュリティレビュー4回目の指摘: `access_claim_grants_pull` 自体には
+    /// 単体テストが無く、`Some(false)` を `Some(true)` に変えたり
+    /// `name` の一致を外したりする変異が統合テストをすり抜けていた
+    /// （統合テストは HTTP の上流に認証情報を送れず別の理由で失敗する
+    /// ため、この判定自体の正しさを検出できていなかった）。
+
+    #[test]
+    fn grants_pull_when_access_contains_matching_repository_and_pull() {
+        let token = fake_jwt(&serde_json::json!({
+            "access": [{"type": "repository", "name": "library/nginx", "actions": ["pull"]}]
+        }));
+        assert_eq!(
+            access_claim_grants_pull(&token, "library/nginx"),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn denies_when_access_is_empty() {
+        let token = fake_jwt(&serde_json::json!({ "access": [] }));
+        assert_eq!(
+            access_claim_grants_pull(&token, "library/nginx"),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn denies_when_repository_name_does_not_match() {
+        let token = fake_jwt(&serde_json::json!({
+            "access": [{"type": "repository", "name": "library/other", "actions": ["pull"]}]
+        }));
+        assert_eq!(
+            access_claim_grants_pull(&token, "library/nginx"),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn denies_when_actions_does_not_contain_pull() {
+        let token = fake_jwt(&serde_json::json!({
+            "access": [{"type": "repository", "name": "library/nginx", "actions": ["push"]}]
+        }));
+        assert_eq!(
+            access_claim_grants_pull(&token, "library/nginx"),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn denies_when_type_is_not_repository() {
+        let token = fake_jwt(&serde_json::json!({
+            "access": [{"type": "registry", "name": "library/nginx", "actions": ["pull"]}]
+        }));
+        assert_eq!(
+            access_claim_grants_pull(&token, "library/nginx"),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn denies_when_actions_is_not_an_array() {
+        let token = fake_jwt(&serde_json::json!({
+            "access": [{"type": "repository", "name": "library/nginx", "actions": "pull"}]
+        }));
+        assert_eq!(
+            access_claim_grants_pull(&token, "library/nginx"),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn falls_back_when_token_has_two_parts() {
+        assert_eq!(
+            access_claim_grants_pull("header.payload", "library/nginx"),
+            None
+        );
+    }
+
+    #[test]
+    fn falls_back_when_token_has_four_parts() {
+        assert_eq!(access_claim_grants_pull("a.b.c.d", "library/nginx"), None);
+    }
+
+    #[test]
+    fn falls_back_when_payload_has_standard_base64_padding() {
+        // `=` は base64url の文字集合に含まれない（RFC 4648 §5）ため、
+        // パディング付きの標準 base64 はこの関数では復号できない。
+        assert_eq!(
+            access_claim_grants_pull("header.cGF5bG9hZA==.sig", "library/nginx"),
+            None
+        );
+    }
+
+    #[test]
+    fn falls_back_when_payload_uses_non_url_safe_base64_alphabet() {
+        // `+` / `/` は base64url ではなく標準 base64 の文字集合。
+        assert_eq!(
+            access_claim_grants_pull("header.payload+with/slash.sig", "library/nginx"),
+            None
+        );
+    }
+
+    #[test]
+    fn falls_back_when_payload_is_not_valid_json() {
+        let payload = base64url_encode(b"not json");
+        let token = format!("header.{payload}.sig");
+        assert_eq!(access_claim_grants_pull(&token, "library/nginx"), None);
+    }
+
+    #[test]
+    fn falls_back_when_access_claim_is_missing() {
+        let token = fake_jwt(&serde_json::json!({ "iss": "auth.docker.io" }));
+        assert_eq!(access_claim_grants_pull(&token, "library/nginx"), None);
+    }
+
+    #[test]
+    fn decode_base64url_rejects_standard_base64_characters() {
+        assert_eq!(decode_base64url("a+b"), None);
+        assert_eq!(decode_base64url("a/b"), None);
+        assert_eq!(decode_base64url("a=b"), None);
+    }
+
+    #[test]
+    fn decode_base64url_roundtrips_with_encoder() {
+        let encoded = base64url_encode(b"hello world");
+        assert_eq!(decode_base64url(&encoded).unwrap(), b"hello world");
+    }
 }

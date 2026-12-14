@@ -10,7 +10,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use oci_cache::cache::{BlobCache, BlobSource, ManifestCache, ManifestReference, OciBlobSource};
+use oci_cache::cache::{
+    BlobCache, BlobFetchError, BlobSource, ManifestCache, ManifestReference, OciBlobSource,
+};
 use oci_cache::routing::{Upstream, UpstreamCredentials};
 use sha2::{Digest, Sha256};
 use tempfile::tempdir;
@@ -19,6 +21,42 @@ use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 fn digest_of(content: &[u8]) -> String {
     format!("sha256:{}", hex::encode(Sha256::digest(content)))
+}
+
+/// RFC 4648 の base64url（パディング無し）で符号化する。本番コードの
+/// `src/cache/blob.rs::decode_base64url` の逆を、JWT 形状のテスト用
+/// トークンを組み立てるためだけにここで持つ（新規の依存を増やさない）。
+fn base64url_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(ALPHABET[((n >> 18) & 0x3F) as usize] as char);
+        out.push(ALPHABET[((n >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(ALPHABET[((n >> 6) & 0x3F) as usize] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(ALPHABET[(n & 0x3F) as usize] as char);
+        }
+    }
+    out
+}
+
+/// `access` クレームだけを持つ、署名未検証の JWT 形状のトークン文字列を
+/// 組み立てる（本番コードは署名を検証しないため、テストでも検証鍵は
+/// 要らない）。
+fn fake_jwt_with_access(access: serde_json::Value) -> String {
+    let header = base64url_encode(br#"{"alg":"none"}"#);
+    let payload = base64url_encode(
+        serde_json::json!({ "access": access })
+            .to_string()
+            .as_bytes(),
+    );
+    format!("{header}.{payload}.sig")
 }
 
 async fn register_blob(server: &MockServer, repository: &str, digest: &str, content: &[u8]) {
@@ -146,6 +184,15 @@ async fn blob_fetch_succeeds_after_bearer_challenge() {
         .and(path(format!("/v2/{repository}/blobs/{digest}")))
         .and(header("authorization", "Bearer test-token"))
         .respond_with(ResponseTemplate::new(200).set_body_bytes(content.clone()))
+        .mount(&server)
+        .await;
+    // トークン発行の成功だけでなく、その対象への実際の匿名アクセスも
+    // `HEAD` で確認する（セキュリティレビュー指摘。下の
+    // `token_issuance_success_without_object_access_is_refused` 参照）。
+    Mock::given(method("HEAD"))
+        .and(path(format!("/v2/{repository}/blobs/{digest}")))
+        .and(header("authorization", "Bearer test-token"))
+        .respond_with(ResponseTemplate::new(200))
         .mount(&server)
         .await;
 
@@ -459,6 +506,20 @@ async fn manifest_fetch_uses_correct_token_per_repository() {
         .respond_with(ResponseTemplate::new(200).set_body_bytes(redis_content.clone()))
         .mount(&server)
         .await;
+    // トークン発行の成功だけでなく、その対象への実際の匿名アクセスも
+    // `HEAD` で確認する（セキュリティレビュー指摘）。
+    Mock::given(method("HEAD"))
+        .and(path(format!("/v2/{nginx_repo}/manifests/latest")))
+        .and(header("authorization", "Bearer nginx-token"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    Mock::given(method("HEAD"))
+        .and(path(format!("/v2/{redis_repo}/manifests/latest")))
+        .and(header("authorization", "Bearer redis-token"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
 
     let upstream = Upstream::new("docker.io", server.uri());
     let store_dir = tempdir().unwrap();
@@ -471,6 +532,67 @@ async fn manifest_fetch_uses_correct_token_per_repository() {
 
     let redis_response = cache.get(&upstream, redis_repo, &reference).await.unwrap();
     assert_eq!(redis_response.content, redis_content);
+}
+
+/// REQ-0013 相当のセキュリティ判断（続き、マニフェスト取得側）:
+/// `token_issuance_success_without_object_access_is_refused`（blob 側）と
+/// 同じ懸念が、マニフェストの取得経路（`cache::manifest::OciManifestSource`）
+/// でも同様に成り立つことを確認する。トークン発行自体が 200 で成功しても、
+/// 要求したタグ参照へ実際に匿名で到達できなければ、運用者の認証情報での
+/// 取得・キャッシュへは進まない（Opus によるセキュリティレビュー指摘）。
+#[tokio::test]
+async fn manifest_token_issuance_success_without_object_access_is_refused() {
+    let server = MockServer::start().await;
+    let repository = "library/private";
+    let tag = "latest";
+    let content = br#"{"schemaVersion":2,"should":"never-be-persisted"}"#.to_vec();
+    let realm = format!("{}/token", server.uri());
+
+    Mock::given(method("GET"))
+        .and(path("/v2/"))
+        .respond_with(ResponseTemplate::new(401).insert_header(
+            "WWW-Authenticate",
+            format!(r#"Bearer realm="{realm}",service="registry.docker.io""#),
+        ))
+        .mount(&server)
+        .await;
+    // トークン発行自体は常に成功する（docker.io の access: [] 相当）。
+    Mock::given(method("GET"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "token": "scope-narrowed-token",
+        })))
+        .mount(&server)
+        .await;
+    // しかしタグ参照そのものへは、そのトークンでも匿名では到達できない。
+    Mock::given(method("HEAD"))
+        .and(path(format!("/v2/{repository}/manifests/{tag}")))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/v2/{repository}/manifests/{tag}")))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(content.clone()))
+        .mount(&server)
+        .await;
+
+    let upstream = Upstream::new("docker.io", server.uri());
+    let store_dir = tempdir().unwrap();
+    let cache = ManifestCache::new(store_dir.path(), OciBlobSource::new());
+    let reference = ManifestReference::Tag(tag.to_string());
+
+    let result = cache.get(&upstream, repository, &reference).await;
+
+    assert!(result.is_err());
+    let manifest_path = format!("/v2/{repository}/manifests/{tag}");
+    let get_requests = server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|request| request.url.path() == manifest_path && request.method.as_str() == "GET")
+        .count();
+    assert_eq!(get_requests, 0);
 }
 
 /// 同一のリポジトリ参照とタグが複数の上流に存在する時、タグの再検証状態を
@@ -550,6 +672,16 @@ async fn stale_response_not_served_when_content_becomes_private() {
         .and(path(format!("/v2/{repository}/manifests/{tag}")))
         .and(header("authorization", "Bearer public-token"))
         .respond_with(ResponseTemplate::new(200).set_body_bytes(content.clone()))
+        .mount(&server)
+        .await;
+    // トークン発行の成功だけでなく、その対象への実際の匿名アクセスも
+    // `HEAD` で確認する（セキュリティレビュー指摘）。最初の1回（公開時）
+    // だけ必要で、2回目は上の `up_to_n_times(1)` によりトークン発行自体が
+    // 拒否されるためここまで到達しない。
+    Mock::given(method("HEAD"))
+        .and(path(format!("/v2/{repository}/manifests/{tag}")))
+        .and(header("authorization", "Bearer public-token"))
+        .respond_with(ResponseTemplate::new(200))
         .mount(&server)
         .await;
 
@@ -686,6 +818,69 @@ async fn stale_content_served_when_upstream_unreachable() {
     assert!(second.stale);
 }
 
+/// REQ-0014（続き）: 匿名アクセスの確認（`HEAD`）自体が一時的な上流障害
+/// （429・5xx 等）で失敗しても、`stale_response_not_served_when_content_becomes_private`
+/// の明確な拒否（401/403）とは区別し、保存済みの内容を stale として
+/// 返す（セキュリティレビュー2回目の指摘: 一時的な不調を非公開化と
+/// 誤認して REQ-0014 の stale フォールバックを壊してはならない）。
+#[tokio::test(start_paused = true)]
+async fn transient_anonymous_access_probe_failure_falls_back_to_stale() {
+    let server = MockServer::start().await;
+    let repository = "library/nginx";
+    let tag = "latest";
+    let content = br#"{"schemaVersion":2,"was":"public"}"#.to_vec();
+    let realm = format!("{}/token", server.uri());
+
+    Mock::given(method("GET"))
+        .and(path("/v2/"))
+        .respond_with(ResponseTemplate::new(401).insert_header(
+            "WWW-Authenticate",
+            format!(r#"Bearer realm="{realm}",service="registry.docker.io""#),
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "token": "public-token",
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("HEAD"))
+        .and(path(format!("/v2/{repository}/manifests/{tag}")))
+        .respond_with(ResponseTemplate::new(200))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    // 2回目以降の確認用 HEAD は一時的な上流障害（502 相当の 5xx）になる
+    Mock::given(method("HEAD"))
+        .and(path(format!("/v2/{repository}/manifests/{tag}")))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/v2/{repository}/manifests/{tag}")))
+        .and(header("authorization", "Bearer public-token"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(content.clone()))
+        .mount(&server)
+        .await;
+
+    let upstream = Upstream::new("docker.io", server.uri());
+    let store_dir = tempdir().unwrap();
+    let cache = ManifestCache::new(store_dir.path(), OciBlobSource::new());
+    let reference = ManifestReference::Tag(tag.to_string());
+
+    let first = cache.get(&upstream, repository, &reference).await.unwrap();
+    assert_eq!(first.content, content);
+
+    tokio::time::advance(ManifestCache::DEFAULT_TAG_TTL + Duration::from_secs(1)).await;
+
+    let second = cache.get(&upstream, repository, &reference).await.unwrap();
+
+    assert_eq!(second.content, content);
+    assert!(second.stale);
+}
+
 /// REQ-0015: タグ参照マニフェストの既定の有効期間は30分。
 #[test]
 fn tag_manifest_default_ttl_is_30_minutes() {
@@ -773,6 +968,15 @@ async fn configured_credentials_used_for_upstream_request() {
         })))
         .mount(&server)
         .await;
+    // 匿名での対象アクセス確認（セキュリティレビュー指摘）には成功させて
+    // おく。この HEAD 自体はトークンの中身に関わらず常に行われるため、
+    // ここで失敗させると下の「認証情報を使った問い合わせが行われない」
+    // という本題の確認（CWE-319）より手前で止まってしまう。
+    Mock::given(method("HEAD"))
+        .and(path(format!("/v2/{repository}/blobs/{digest}")))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
 
     let upstream = Upstream::new("docker.io", server.uri())
         .with_credentials(UpstreamCredentials::new("produser", "s3cr3t"));
@@ -782,9 +986,10 @@ async fn configured_credentials_used_for_upstream_request() {
     let result = cache.get(&upstream, repository, &digest).await;
 
     assert!(result.is_err());
-    // 匿名でのトークン確認（REQ-0013 / REQ-0019 向け）は HTTP でも行うが、
-    // 認証情報を使った問い合わせ（Authorization ヘッダ付きのトークン要求）
-    // は一切行われない。当然、blob 本体の取得にも到達しない
+    // 匿名でのトークン確認・対象アクセス確認（REQ-0013 / REQ-0019 向け）は
+    // HTTP でも行うが、認証情報を使った問い合わせ（Authorization ヘッダ
+    // 付きのトークン要求）は一切行われない。当然、blob 本体の取得（GET）
+    // にも到達しない（匿名確認のための HEAD は到達してよい）。
     let requests = server.received_requests().await.unwrap();
     assert_eq!(
         requests
@@ -797,7 +1002,7 @@ async fn configured_credentials_used_for_upstream_request() {
     let blob_path = format!("/v2/{repository}/blobs/{digest}");
     assert!(requests
         .iter()
-        .all(|request| request.url.path() != blob_path));
+        .all(|request| !(request.url.path() == blob_path && request.method.as_str() == "GET")));
 }
 
 /// REQ-0013: 上流レジストリから取得したイメージが認証情報なしでは取得
@@ -870,6 +1075,369 @@ async fn authenticated_content_is_not_persisted() {
     assert_eq!(blob_requests, 0);
 }
 
+/// REQ-0013 相当のセキュリティ判断（続き）: 匿名トークンの発行元が
+/// トークンの発行自体に成功しても（HTTP 200 を返しても）、そのトークンで
+/// 対象へ実際にアクセスできるとは限らない。標準の Docker Registry v2
+/// トークン仕様は、要求と実際の許可の積集合をそのまま 200 で返してよいと
+/// 定めており、quay.io は実際にスコープを静かに縮退させる実装を持つ
+/// （`quay/quay` の `_authorize_or_downscope_request`）。docker.io でも
+/// 非公開・不存在リポジトリへの要求が `access: []` を含む 200 を返す
+/// ことを実機で確認した（Opus によるセキュリティレビュー指摘）。
+/// トークン発行の成功だけで「匿名で取得可能」と判断すると、この積集合が
+/// 空（＝実際には何も許可されていない）トークンでも通ってしまい、
+/// 非公開イメージが運用者の認証情報で取得・キャッシュされてしまう。
+#[tokio::test]
+async fn token_issuance_success_without_object_access_is_refused() {
+    let server = MockServer::start().await;
+    let repository = "library/private";
+    let content = b"should never be persisted".to_vec();
+    let digest = digest_of(&content);
+    let hex = digest.strip_prefix("sha256:").unwrap();
+    let realm = format!("{}/token", server.uri());
+
+    Mock::given(method("GET"))
+        .and(path("/v2/"))
+        .respond_with(ResponseTemplate::new(401).insert_header(
+            "WWW-Authenticate",
+            format!(r#"Bearer realm="{realm}",service="registry.docker.io""#),
+        ))
+        .mount(&server)
+        .await;
+    // トークン発行自体は常に成功する（docker.io の access: [] 相当）。
+    Mock::given(method("GET"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "token": "scope-narrowed-token",
+        })))
+        .mount(&server)
+        .await;
+    // しかし実際の対象へは、そのトークンでも匿名では到達できない
+    // （リソースサーバー側がスコープを認めていない）。
+    Mock::given(method("HEAD"))
+        .and(path(format!("/v2/{repository}/blobs/{digest}")))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&server)
+        .await;
+    // 万一 GET まで進んでしまった場合に備え、本文が返ってしまうことも
+    // 用意しておく（進んでいないことを下で確認する）。
+    Mock::given(method("GET"))
+        .and(path(format!("/v2/{repository}/blobs/{digest}")))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(content.clone()))
+        .mount(&server)
+        .await;
+
+    let upstream = Upstream::new("docker.io", server.uri());
+    let store_dir = tempdir().unwrap();
+    let cache = BlobCache::new(store_dir.path(), OciBlobSource::new());
+
+    let result = cache.get(&upstream, repository, &digest).await;
+
+    assert!(result.is_err());
+    assert!(
+        !tokio::fs::try_exists(store_dir.path().join("blobs").join("sha256").join(hex))
+            .await
+            .unwrap()
+    );
+    let blob_path = format!("/v2/{repository}/blobs/{digest}");
+    let get_requests = server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|request| request.url.path() == blob_path && request.method.as_str() == "GET")
+        .count();
+    assert_eq!(get_requests, 0);
+}
+
+/// セキュリティレビュー3回目の指摘（ブロッカー）: 匿名トークンが JWT で
+/// `access` クレームを持つ場合（docker.io・quay.io）、そのクレームから
+/// 判定できるので匿名 `HEAD` を一切送らない。常に匿名 `HEAD` を送る
+/// 実装では、匿名トークンを使うため Docker Hub の匿名要求回数制限
+/// そのものを消費してしまい、運用者が認証情報を設定した意味（REQ-0016）
+/// が、まさにその制限に当たった場面で無くなる（実機で確認済み: 匿名
+/// HEAD が 429 を受け取る）。`access` が空（リポジトリへの `pull` を
+/// 含まない）なら、認証情報があっても取得・キャッシュへ進まない。
+#[tokio::test]
+async fn jwt_access_claim_denial_skips_anonymous_head_even_with_credentials() {
+    let server = MockServer::start().await;
+    let repository = "library/private";
+    let content = b"should never be fetched";
+    let digest = digest_of(content);
+    let realm = format!("{}/token", server.uri());
+    let anonymous_token = fake_jwt_with_access(serde_json::json!([]));
+
+    Mock::given(method("GET"))
+        .and(path("/v2/"))
+        .respond_with(ResponseTemplate::new(401).insert_header(
+            "WWW-Authenticate",
+            format!(r#"Bearer realm="{realm}",service="registry.docker.io""#),
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "token": anonymous_token,
+        })))
+        .mount(&server)
+        .await;
+    // 万一 HEAD/GET が送られてしまった場合に検出する（送られないはず）
+    Mock::given(method("HEAD"))
+        .and(path(format!("/v2/{repository}/blobs/{digest}")))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+
+    let upstream = Upstream::new("docker.io", server.uri())
+        .with_credentials(UpstreamCredentials::new("produser", "s3cr3t"));
+    let store_dir = tempdir().unwrap();
+    let cache = BlobCache::new(store_dir.path(), OciBlobSource::new());
+
+    let err = cache.get(&upstream, repository, &digest).await.unwrap_err();
+
+    // セキュリティレビュー4回目の指摘: `is_err()` だけでは、`access`
+    // クレームによる拒否判定自体が壊れて素通りしていても、HTTP の上流へ
+    // 認証情報を送れない既存の保護（CWE-319、`registry_auth.rs` の
+    // `uses_https`）が別の理由（`UntrustedRealm`）でエラーにしてしまい、
+    // この判定自体のテストにならない（変異テストで確認: `Some(false)` を
+    // `Some(true)` に変えても本アサーションだけでは検出できなかった）。
+    // 具体的なエラー種別まで確認する。
+    assert!(
+        matches!(err, BlobFetchError::AuthenticationRequired { .. }),
+        "access クレームが空の場合は AuthenticationRequired を返すはず: {err:?}"
+    );
+    let probe_requests = server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|request| request.method.as_str() == "HEAD")
+        .count();
+    assert_eq!(
+        probe_requests, 0,
+        "JWT の access クレームで判定できる場合、匿名 HEAD を送ってはならない"
+    );
+}
+
+/// セキュリティレビュー3回目の指摘（続き）: 匿名トークンの `access`
+/// クレームがリポジトリへの `pull` を含む場合は、匿名 `HEAD` を送らずに
+/// そのまま取得・キャッシュへ進む。認証情報を使う場合の経路は
+/// `jwt_access_claim_denial_skips_anonymous_head_even_with_credentials`
+/// が確認する（wiremock は TLS を提供できず、実際の認証情報付き取得は
+/// HTTPS の上流でしか起こらないため、この HTTP 上のテストでは認証情報を
+/// 設定しない側で確認する。`configured_credentials_used_for_upstream_request`
+/// 参照）。
+#[tokio::test]
+async fn jwt_access_claim_allows_fetch_without_anonymous_head() {
+    let server = MockServer::start().await;
+    let repository = "library/nginx";
+    let content = b"public content via anonymous token".to_vec();
+    let digest = digest_of(&content);
+    let realm = format!("{}/token", server.uri());
+    let anonymous_token = fake_jwt_with_access(serde_json::json!([
+        {"type": "repository", "name": repository, "actions": ["pull"]}
+    ]));
+
+    Mock::given(method("GET"))
+        .and(path("/v2/"))
+        .respond_with(ResponseTemplate::new(401).insert_header(
+            "WWW-Authenticate",
+            format!(r#"Bearer realm="{realm}",service="registry.docker.io""#),
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "token": anonymous_token,
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/v2/{repository}/blobs/{digest}")))
+        .and(header("authorization", format!("Bearer {anonymous_token}")))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(content.clone()))
+        .mount(&server)
+        .await;
+
+    // 認証情報は設定しない（上の doc comment 参照）
+    let upstream = Upstream::new("docker.io", server.uri());
+    let store_dir = tempdir().unwrap();
+    let cache = BlobCache::new(store_dir.path(), OciBlobSource::new());
+
+    let stored_path = cache.get(&upstream, repository, &digest).await.unwrap();
+
+    assert_eq!(tokio::fs::read(&stored_path).await.unwrap(), content);
+    let probe_requests = server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|request| request.method.as_str() == "HEAD")
+        .count();
+    assert_eq!(probe_requests, 0);
+}
+
+/// セキュリティレビュー3回目の指摘: マニフェストは対応する3上流
+/// （docker.io・ghcr.io・quay.io）いずれもリダイレクトしないため、
+/// 匿名アクセスの確認で 3xx を受け取っても「許可」とはしない（前段の
+/// プロキシ等が未認証の要求をログインページへ 302 する場合を想定）。
+/// opaque トークン（JWT として解釈できない）の上流を使い、
+/// `verify_anonymous_access` の実際の `HEAD` 経路を確実に通す。
+#[tokio::test]
+async fn manifest_probe_redirect_is_not_treated_as_allowed() {
+    let server = MockServer::start().await;
+    let repository = "library/private";
+    let tag = "latest";
+    let realm = format!("{}/token", server.uri());
+
+    Mock::given(method("GET"))
+        .and(path("/v2/"))
+        .respond_with(ResponseTemplate::new(401).insert_header(
+            "WWW-Authenticate",
+            format!(r#"Bearer realm="{realm}",service="registry.docker.io""#),
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            // opaque トークン（JWT ではない）
+            "token": "opaque-anonymous-token",
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("HEAD"))
+        .and(path(format!("/v2/{repository}/manifests/{tag}")))
+        .respond_with(ResponseTemplate::new(302).insert_header("Location", "/login"))
+        .mount(&server)
+        .await;
+    // 万一「許可」と誤認されて進んでしまった場合に検出できるよう、
+    // 実際に取得できてしまう応答を用意しておく（これが返ってしまうと
+    // テストは失敗する）。
+    Mock::given(method("GET"))
+        .and(path(format!("/v2/{repository}/manifests/{tag}")))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(br#"{"schemaVersion":2}"#.to_vec()))
+        .mount(&server)
+        .await;
+
+    let upstream = Upstream::new("docker.io", server.uri());
+    let store_dir = tempdir().unwrap();
+    let cache = ManifestCache::new(store_dir.path(), OciBlobSource::new());
+    let reference = ManifestReference::Tag(tag.to_string());
+
+    let result = cache.get(&upstream, repository, &reference).await;
+
+    assert!(
+        result.is_err(),
+        "マニフェストへの 3xx を許可として扱ってはならない"
+    );
+}
+
+/// セキュリティレビュー3回目の指摘（続き）: blob の取得では、ストレージ
+/// 層への一時的なリダイレクト（302/303/307）は「許可」として扱うが、
+/// 恒久的なリダイレクト（301/308。スキームやパスの正規化等、認可と
+/// 無関係な理由でも起こりうる）は対象に含めない。
+#[tokio::test]
+async fn blob_probe_permanent_redirect_is_not_treated_as_allowed() {
+    let server = MockServer::start().await;
+    let repository = "library/private";
+    let content = b"should never be fetched";
+    let digest = digest_of(content);
+    let realm = format!("{}/token", server.uri());
+
+    Mock::given(method("GET"))
+        .and(path("/v2/"))
+        .respond_with(ResponseTemplate::new(401).insert_header(
+            "WWW-Authenticate",
+            format!(r#"Bearer realm="{realm}",service="registry.docker.io""#),
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "token": "opaque-anonymous-token",
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("HEAD"))
+        .and(path(format!("/v2/{repository}/blobs/{digest}")))
+        .respond_with(
+            ResponseTemplate::new(301).insert_header("Location", "https://example.invalid/moved"),
+        )
+        .mount(&server)
+        .await;
+    // 万一「許可」と誤認されて進んでしまった場合に検出できるよう、
+    // 実際に取得できてしまう応答を用意しておく（これが返ってしまうと
+    // テストは失敗する）。
+    Mock::given(method("GET"))
+        .and(path(format!("/v2/{repository}/blobs/{digest}")))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(content.to_vec()))
+        .mount(&server)
+        .await;
+
+    let upstream = Upstream::new("docker.io", server.uri());
+    let store_dir = tempdir().unwrap();
+    let cache = BlobCache::new(store_dir.path(), OciBlobSource::new());
+
+    let result = cache.get(&upstream, repository, &digest).await;
+
+    assert!(
+        result.is_err(),
+        "blob への恒久的なリダイレクト（301/308）を許可として扱ってはならない"
+    );
+}
+
+/// セキュリティレビュー3回目の指摘（続き）: blob の取得では、ストレージ
+/// 層への一時的なリダイレクト（302/303/307）は「許可」として扱い、
+/// 運用者の認証情報での取得・キャッシュへ進む。
+#[tokio::test]
+async fn blob_probe_temporary_redirect_is_treated_as_allowed() {
+    let server = MockServer::start().await;
+    let repository = "library/nginx";
+    let content = b"redirected to storage".to_vec();
+    let digest = digest_of(&content);
+    let realm = format!("{}/token", server.uri());
+
+    Mock::given(method("GET"))
+        .and(path("/v2/"))
+        .respond_with(ResponseTemplate::new(401).insert_header(
+            "WWW-Authenticate",
+            format!(r#"Bearer realm="{realm}",service="registry.docker.io""#),
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "token": "opaque-anonymous-token",
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("HEAD"))
+        .and(path(format!("/v2/{repository}/blobs/{digest}")))
+        .respond_with(
+            ResponseTemplate::new(307).insert_header("Location", "https://cdn.example.invalid/x"),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/v2/{repository}/blobs/{digest}")))
+        .and(header("authorization", "Bearer opaque-anonymous-token"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(content.clone()))
+        .mount(&server)
+        .await;
+
+    let upstream = Upstream::new("docker.io", server.uri());
+    let store_dir = tempdir().unwrap();
+    let cache = BlobCache::new(store_dir.path(), OciBlobSource::new());
+
+    let stored_path = cache.get(&upstream, repository, &digest).await.unwrap();
+
+    assert_eq!(tokio::fs::read(&stored_path).await.unwrap(), content);
+}
+
 /// REQ-0019: 認証情報を用いない問い合わせで取得できることを確認できた
 /// イメージは保存する。
 #[tokio::test]
@@ -900,6 +1468,14 @@ async fn persistence_requires_anonymous_pull_success() {
         .and(path(format!("/v2/{repository}/blobs/{digest}")))
         .and(header("authorization", "Bearer anonymous-token"))
         .respond_with(ResponseTemplate::new(200).set_body_bytes(content.clone()))
+        .mount(&server)
+        .await;
+    // トークン発行の成功だけでなく、その対象への実際の匿名アクセスも
+    // `HEAD` で確認する（セキュリティレビュー指摘）。
+    Mock::given(method("HEAD"))
+        .and(path(format!("/v2/{repository}/blobs/{digest}")))
+        .and(header("authorization", "Bearer anonymous-token"))
+        .respond_with(ResponseTemplate::new(200))
         .mount(&server)
         .await;
 
