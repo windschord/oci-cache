@@ -26,12 +26,14 @@ use crate::cache::{
 use crate::routing::{
     HttpUpstreamProbe, InMemoryRoutingMemo, Router as UpstreamRouter, RoutingConfig, RoutingError,
 };
-use crate::storage::Layout;
+use crate::storage::{DenyIndex, Layout};
 use crate::ui::{CacheStats, RefreshGate};
 use oci_client::errors::{OciDistributionError, OciErrorCode};
 
+mod admin;
 mod tls;
 
+pub use admin::build_admin_router;
 pub use tls::serve_tls_on;
 
 /// マニフェスト応答が本文の内容から計算したダイジェストを示すヘッダ
@@ -62,6 +64,8 @@ pub struct AppState {
     blob_cache: BlobCache<OciBlobSource>,
     manifest_cache: ManifestCache,
     layout: Layout,
+    /// REQ-0060 〜 0062: 運用者が登録した拒否リスト。
+    deny: DenyIndex,
     stats: CacheStats,
     refresh_gate: RefreshGate,
     prometheus_handle: PrometheusHandle,
@@ -77,12 +81,15 @@ impl AppState {
         let blob_cache = BlobCache::new(root.clone(), OciBlobSource::new());
         let manifest_cache = ManifestCache::new(root.clone(), OciBlobSource::new());
         let layout = crate::ui::new_layout(root.clone());
+        let deny = DenyIndex::open(root.join("denylist.redb"))
+            .expect("拒否リスト（denylist.redb）を開けなかった");
         Self {
             router,
             upstreams: config,
             blob_cache,
             manifest_cache,
             layout,
+            deny,
             stats: CacheStats::default(),
             refresh_gate: RefreshGate::default(),
             prometheus_handle: crate::ui::prometheus_handle(),
@@ -115,6 +122,10 @@ impl AppState {
         &self.manifest_cache
     }
 
+    pub(crate) fn deny(&self) -> &DenyIndex {
+        &self.deny
+    }
+
     pub(crate) fn layout(&self) -> &Layout {
         &self.layout
     }
@@ -143,6 +154,12 @@ impl AppState {
 /// ことを求めるものであり、リポジトリ参照自身が持つ `/` を禁じるものでは
 /// ない）。
 pub fn build_router(state: AppState) -> AxumRouter {
+    build_router_shared(Arc::new(state))
+}
+
+/// `build_router` と同じだが、管理用待ち受け（`build_admin_router`）と
+/// 状態を共有できるよう `Arc` で受け取る。
+pub fn build_router_shared(state: Arc<AppState>) -> AxumRouter {
     AxumRouter::new()
         .route("/v2/", get(handle_base_check))
         .route("/v2/{*rest}", get(handle_v2_request))
@@ -156,7 +173,7 @@ pub fn build_router(state: AppState) -> AxumRouter {
         // REQ-0043: 埋め込んだ Web UI の静的資産。上記以外の経路すべてを
         // 受け、`/` は `index.html` に読み替える。
         .fallback(get(crate::ui::serve_asset))
-        .with_state(Arc::new(state))
+        .with_state(state)
 }
 
 async fn handle_base_check() -> StatusCode {
@@ -181,6 +198,14 @@ async fn handle_v2_request(
     // blob のいずれのダイジェストにも同じ形式検証を使う。
     if is_digest(reference) && state.blob_cache.blob_path(reference).is_err() {
         return StatusCode::NOT_FOUND.into_response();
+    }
+
+    // REQ-0060 / REQ-0061: 拒否リストに登録された対象は、保存済みでも、
+    // 上流へ問い合わせる前に止める。照合は主記憶だけで済む。
+    if state.deny.is_repository_denied(repository)
+        || (is_digest(reference) && state.deny.is_digest_denied(reference))
+    {
+        return denied_response();
     }
 
     let ns_hint = params.get("ns").map(String::as_str);
@@ -228,6 +253,12 @@ async fn handle_v2_request(
                 .await
             {
                 Ok(response) => {
+                    // REQ-0060: タグ参照が拒否リストに登録されたダイジェストの
+                    // マニフェストを指す場合も止める。一覧（カタログ）や統計
+                    // には記録しない。
+                    if state.deny.is_digest_denied(&response.digest) {
+                        return denied_response();
+                    }
                     // REQ-0042: 命中・不命中を記録する。
                     state.stats.record_manifest(response.hit);
                     // REQ-0040 / REQ-0041: タグ参照が解決できた時に、保持
@@ -367,6 +398,18 @@ fn split_v2_path(rest: &str) -> Option<(&str, &str, &str)> {
 
 /// マニフェストへの参照がダイジェスト（`sha256:...`）かタグかを判別する。
 /// タグは `:` を含めない文法のため、`:` の有無で区別できる。
+/// REQ-0060: 拒否リストに該当する要求への応答。OCI Distribution
+/// Specification のエラー封筒（コード `DENIED`）を HTTP 403 で返す。理由や
+/// 登録の内容は利用者へ明かさない。
+fn denied_response() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        [(CONTENT_TYPE, "application/json")],
+        r#"{"errors":[{"code":"DENIED","message":"このイメージは運用者によって配信が停止されています"}]}"#,
+    )
+        .into_response()
+}
+
 fn is_digest(reference: &str) -> bool {
     reference.contains(':')
 }

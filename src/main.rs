@@ -20,7 +20,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use oci_cache::config::Config;
-use oci_cache::server::{build_router, serve_tls_on, AppState};
+use oci_cache::server::{build_admin_router, build_router_shared, serve_tls_on, AppState};
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -94,10 +94,12 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<PathBuf, String>
 }
 
 async fn run(config: Config) -> std::io::Result<()> {
-    let state = AppState::new(config.routing, config.storage_path)
-        .with_tag_manifest_ttl(config.tag_manifest_ttl)
-        .with_refresh_cooldown(config.force_refresh_cooldown);
-    let app = build_router(state);
+    let state = std::sync::Arc::new(
+        AppState::new(config.routing, config.storage_path)
+            .with_tag_manifest_ttl(config.tag_manifest_ttl)
+            .with_refresh_cooldown(config.force_refresh_cooldown),
+    );
+    let app = build_router_shared(state.clone());
 
     let listener = TcpListener::bind(&config.listen)?;
     tracing::info!(
@@ -106,8 +108,54 @@ async fn run(config: Config) -> std::io::Result<()> {
         "oci-cache: 待ち受けを開始します"
     );
 
-    match config.tls {
-        // REQ-0054: 証明書と秘密鍵が設定されていれば TLS で待ち受ける。
+    // REQ-0063 / REQ-0065: 管理用待ち受けは、管理用トークンが設定されている
+    // 時だけ開く。クライアント向けとは別のソケットで受け付ける。
+    let admin = match config.admin {
+        Some(admin_config) => {
+            let admin_listener = TcpListener::bind(&admin_config.listen)?;
+            let loopback = admin_listener
+                .local_addr()
+                .map(|addr| addr.ip().is_loopback())
+                .unwrap_or(false);
+            if !loopback && config.tls.is_none() {
+                tracing::warn!(
+                    listen = %admin_config.listen,
+                    "管理用待ち受けがループバック以外で、TLS も無効です。管理用トークンが平文で流れます"
+                );
+            }
+            tracing::info!(
+                listen = %admin_config.listen,
+                "oci-cache: 管理用待ち受けを開始します"
+            );
+            let admin_app = build_admin_router(state, &admin_config.token);
+            Some((admin_listener, admin_app))
+        }
+        None => {
+            tracing::info!("oci-cache: 管理用トークンが未設定のため、管理用待ち受けは開始しません");
+            None
+        }
+    };
+
+    match admin {
+        Some((admin_listener, admin_app)) => {
+            tokio::try_join!(
+                serve(listener, config.tls.clone(), app),
+                serve(admin_listener, config.tls, admin_app),
+            )?;
+            Ok(())
+        }
+        None => serve(listener, config.tls, app).await,
+    }
+}
+
+/// `listener` で `app` を配信する。TLS が設定されていれば TLS で
+/// 待ち受ける（REQ-0054）。
+async fn serve(
+    listener: TcpListener,
+    tls: Option<(PathBuf, PathBuf)>,
+    app: axum::Router,
+) -> std::io::Result<()> {
+    match tls {
         Some((cert, key)) => serve_tls_on(listener, cert, key, app).await,
         None => {
             listener.set_nonblocking(true)?;

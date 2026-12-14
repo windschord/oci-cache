@@ -1,0 +1,178 @@
+# アクセス制御の要求
+# 保存済みの内容を運用者が即時に配信停止する手段（拒否リスト）と、その操作の保護
+
+requirements:
+  - id: REQ-0060
+    title: 拒否リストに登録された対象の非配信
+    statement: 拒否リストに登録されたリポジトリ参照またはダイジェストに該当する取得要求を受けた時、システムは保存済みの内容が保持期限内であっても内容を返さず、HTTP 403 Forbidden を返さなければならない。タグ参照が拒否リストに登録されたダイジェストのマニフェストを指す場合も該当とする
+    type: functional
+    status: active
+    priority: must
+    stories: [US-007]
+    depends_on: [REQ-0010, REQ-0012]
+    terms: [拒否リスト, ダイジェスト]
+    tags: [security, cache]
+    rationale:
+      why: REQ-0010 / 0012 は保存済みの内容を上流レジストリへ問い合わせずに返すため、保存後に非公開化された内容や、セキュリティ上の理由で配信が不適切になった内容が保持期限まで配信され続ける。運用者が保持期限を待たずに配信を止める手段がなければ、US-007 が避けようとする、上流レジストリのアクセス制御を迂回する経路が残る。状態番号を要求文に書かなければ 404 や 410 も適合してしまい、止めた理由が利用者へ伝わらない
+      source: 2026-12-14 運用者の指示（Issue 15）。保持期限までは返してよいが、不適切な場合は即時に返さない手段が欲しいという方針
+      decided_at: 2026-12-14
+      alternatives_rejected:
+        - 保持期限を短くするだけの方式（即時ではないため）
+        - ディスク上の実体を運用者が手で消す方式（索引との整合が崩れる）
+        - 全体の配信を止める緊急停止（粒度が粗く、無関係なイメージも止まる）
+    verification:
+      - kind: test
+        ref: tests/access.rs::denied_repository_is_not_served_even_when_cached
+      - kind: test
+        ref: tests/access.rs::denied_digest_is_not_served_even_when_cached
+      - kind: test
+        ref: tests/access.rs::tag_resolving_to_denied_digest_is_not_served
+
+  - id: REQ-0061
+    title: 拒否の即時反映
+    statement: 運用者が拒否リストへ対象を登録した時、システムはその応答を返した時点以降の取得要求から拒否を有効にしなければならない
+    type: functional
+    status: active
+    priority: must
+    stories: [US-007]
+    depends_on: [REQ-0060]
+    terms: [拒否リスト]
+    tags: [security]
+    rationale:
+      why: 「即時に返さない」ことが要求の中心であり、反映に遅れがあれば、その間は配信を止めたつもりの内容が配信され続ける。登録の応答を境界にすれば、運用者は応答を確認した時点で止まったと判断できる
+      source: 2026-12-14 運用者の指示（Issue 15）
+      decided_at: 2026-12-14
+    verification:
+      - kind: test
+        ref: tests/access.rs::denial_takes_effect_immediately_after_registration
+
+  - id: REQ-0062
+    title: 拒否リストの永続化
+    statement: システムは拒否リストの登録内容を再起動後も保持し、運用者が解除するまで拒否を有効にしなければならない
+    type: functional
+    status: active
+    priority: must
+    stories: [US-007]
+    depends_on: [REQ-0060]
+    terms: [拒否リスト]
+    tags: [security, storage]
+    rationale:
+      why: 再起動で拒否が失われると、止めたはずの内容が運用者の気付かないうちに配信を再開する。特にセキュリティ上の理由で止めた内容では、再開が事故になる
+      source: 2026-12-14 運用者の指示（Issue 15）
+      decided_at: 2026-12-14
+    verification:
+      - kind: test
+        ref: tests/access.rs::denylist_survives_restart
+
+  - id: REQ-0063
+    title: 管理操作の待ち受けの分離
+    statement: システムは拒否リストの登録・解除・一覧を、クライアント向けの待ち受けとは別の管理用待ち受けでのみ受け付けなければならない
+    type: constraint
+    status: active
+    priority: must
+    stories: [US-007]
+    terms: [拒否リスト, 管理用待ち受け]
+    tags: [security]
+    rationale:
+      why: クライアント向けの待ち受けは、キャッシュに到達できるすべての利用者に開かれている。拒否リストの操作を同じ待ち受けに置くと、止められる側の利用者が拒否を解除でき、配信を止める目的そのものが成り立たない。待ち受けを分ければ、到達できる範囲を宛先の設定で絞れる
+      source: 2026-12-14 運用者の指示（Issue 15）。認証方式は管理用待ち受けと管理用トークンの併用とした
+      decided_at: 2026-12-14
+      alternatives_rejected:
+        - 同一の待ち受けでトークンだけで保護する方式
+        - 認証を持たずネットワークの制限に任せる方式
+        - クライアント証明書による認証（ホームラボには過剰）
+    verification:
+      - kind: test
+        ref: tests/access.rs::admin_operations_not_available_on_client_listener
+
+  - id: REQ-0064
+    title: 管理操作のトークン認証
+    statement: 管理用待ち受けが拒否リストの操作を受けた時、システムは設定された管理用トークンを Authorization ヘッダで示した要求だけを受け付け、示さない要求と一致しない要求には HTTP 401 Unauthorized を返さなければならない
+    type: functional
+    status: active
+    priority: must
+    stories: [US-007]
+    depends_on: [REQ-0063]
+    terms: [拒否リスト, 管理用待ち受け, 管理用トークン]
+    tags: [security]
+    rationale:
+      why: 管理用待ち受けに到達できる主体はループバック以外へ宛先を広げた場合や同居するプロセスにまで及びうるため、到達できることだけを権限の根拠にすると、拒否の解除や、無関係なイメージの配信停止を誰でも行える
+      source: 2026-12-14 運用者の指示（Issue 15）
+      decided_at: 2026-12-14
+    verification:
+      - kind: test
+        ref: tests/access.rs::admin_operation_without_token_is_unauthorized
+      - kind: test
+        ref: tests/access.rs::admin_operation_with_wrong_token_is_unauthorized
+
+  - id: REQ-0065
+    title: 管理用トークン未設定時の管理用待ち受けの無効化
+    statement: 管理用トークンが設定されていない時、システムは管理用待ち受けを開始してはならない。この時も、すでに登録された拒否は有効に保たなければならない
+    type: constraint
+    status: active
+    priority: must
+    stories: [US-007]
+    depends_on: [REQ-0063, REQ-0064]
+    terms: [拒否リスト, 管理用待ち受け, 管理用トークン]
+    tags: [security]
+    rationale:
+      why: トークンが未設定のまま管理用待ち受けが起動すると、認証のない書き込み口ができる。設定がなければ起動しないことにすれば、設定の書き忘れが穴にならない。一方で、管理操作が使えないことを理由に登録済みの拒否まで失うと、止めた内容が配信を再開する
+      source: 2026-12-14 運用者の指示（Issue 15）
+      decided_at: 2026-12-14
+    verification:
+      - kind: test
+        ref: tests/access.rs::admin_listener_is_disabled_without_token
+
+  - id: REQ-0066
+    title: 管理用待ち受けの既定の宛先
+    statement: システムは管理用待ち受けの既定の宛先を、ループバックアドレスの 127.0.0.1:5001 としなければならない
+    type: quality
+    status: active
+    priority: must
+    stories: [US-007]
+    depends_on: [REQ-0063]
+    terms: [管理用待ち受け]
+    tags: [security]
+    rationale:
+      why: 既定をすべてのアドレスにすると、運用者が宛先を意識しないまま、ネットワーク上の誰もが管理操作を試せる状態になる。既定をループバックにすれば、ネットワークに公開するのは運用者が明示的に設定した場合だけになる
+      source: 2026-12-14 運用者の指示（Issue 15）
+      decided_at: 2026-12-14
+    verification:
+      - kind: test
+        ref: tests/access.rs::admin_listen_defaults_to_loopback
+
+  - id: REQ-0067
+    title: 管理用トークンの最小長
+    statement: システムは 16 文字に満たない管理用トークンを受け付けず、起動を失敗させなければならない
+    type: quality
+    status: active
+    priority: should
+    stories: [US-007]
+    depends_on: [REQ-0064]
+    terms: [管理用トークン]
+    tags: [security]
+    rationale:
+      why: 短いトークンは推測や総当たりに弱く、トークンによる認証が形だけになる。起動時に拒否すれば、弱い設定のまま運用が始まることを避けられる
+      source: 2026-12-14 運用者の指示（Issue 15）
+      decided_at: 2026-12-14
+    verification:
+      - kind: test
+        ref: tests/access.rs::admin_token_shorter_than_16_characters_is_rejected
+
+  - id: REQ-0068
+    title: 拒否リストを操作する管理画面
+    statement: 運用者が管理用待ち受けで Web UI を開いた時、システムは拒否リストの一覧を表示し、登録と解除の操作を提供しなければならない
+    type: functional
+    status: active
+    priority: should
+    stories: [US-007]
+    depends_on: [REQ-0064]
+    terms: [拒否リスト, 管理用待ち受け]
+    tags: [ui, security]
+    rationale:
+      why: 配信を止める場面は緊急であることが多く、API を手で組み立てる手間は操作の遅れと誤りにつながる。画面から操作できれば、登録済みの内容も併せて確認できる
+      source: 2026-12-14 運用者の指示（Issue 15。案1「UI で登録」）
+      decided_at: 2026-12-14
+    verification:
+      - kind: test
+        ref: tests/access.rs::admin_ui_offers_denylist_controls

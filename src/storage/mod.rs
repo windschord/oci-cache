@@ -9,6 +9,7 @@
 //!   upstreams/<registry>/index.json  タグ空間は上流ごと（REQ-0022）
 //!   upstreams/<registry>/blobs       共有ストアへのシンボリックリンク
 //!   index.redb                      最終参照時刻・使用量（REQ-0023）
+//!   denylist.redb                   拒否リスト（REQ-0060 〜 0062）
 //! ```
 //!
 //! `upstreams/<registry>/` 配下に `oci-layout` と、共有 `blobs/` への
@@ -17,9 +18,11 @@
 //! OCI Image Layout にできる（REQ-0020 / REQ-0022 の両立）。
 
 mod access_index;
+mod deny_index;
 mod tag_index;
 
 pub use access_index::AccessIndex;
+pub use deny_index::{DenyEntry, DenyError, DenyIndex, DenyKind};
 pub use tag_index::TagIndex;
 
 use std::collections::HashSet;

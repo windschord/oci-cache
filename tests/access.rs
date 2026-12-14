@@ -1,0 +1,499 @@
+//! 拒否リストと管理用待ち受けのテスト。
+//!
+//! 対象要求: REQ-0060 〜 REQ-0068（`docs/requirements/access.yaml`）。
+//! テスト名は同ファイルの `verification.ref` と一致させてある。
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::{Request as HttpRequest, StatusCode};
+use oci_cache::config::{Config, ConfigError};
+use oci_cache::routing::{RoutingConfig, Upstream};
+use oci_cache::server::{build_admin_router, build_router_shared, AppState};
+use sha2::{Digest, Sha256};
+use tempfile::TempDir;
+use tower::ServiceExt;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+const TOKEN: &str = "correct-horse-battery-staple";
+const REPO: &str = "library/nginx";
+
+fn digest_of(content: &[u8]) -> String {
+    format!("sha256:{}", hex::encode(Sha256::digest(content)))
+}
+
+async fn register_anonymous_v2(server: &MockServer) {
+    Mock::given(method("GET"))
+        .and(path("/v2/"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(server)
+        .await;
+}
+
+async fn register_blob(server: &MockServer, repository: &str, digest: &str, content: &[u8]) {
+    Mock::given(method("GET"))
+        .and(path(format!("/v2/{repository}/blobs/{digest}")))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(content.to_vec()))
+        .mount(server)
+        .await;
+}
+
+async fn register_manifest(server: &MockServer, repository: &str, reference: &str, content: &[u8]) {
+    Mock::given(method("GET"))
+        .and(path(format!("/v2/{repository}/manifests/{reference}")))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(content.to_vec()))
+        .mount(server)
+        .await;
+}
+
+fn manifest_bytes() -> Vec<u8> {
+    br#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"x","digest":"sha256:0000000000000000000000000000000000000000000000000000000000000000","size":0},"layers":[]}"#.to_vec()
+}
+
+fn new_state(root: &std::path::Path, upstream_uri: &str) -> Arc<AppState> {
+    let config = RoutingConfig {
+        upstreams: vec![Upstream::new("docker.io", upstream_uri.to_string())],
+        probe_timeout: Duration::from_secs(5),
+        ..Default::default()
+    };
+    Arc::new(AppState::new(config, root))
+}
+
+struct Apps {
+    client: axum::Router,
+    admin: axum::Router,
+    _dir: TempDir,
+}
+
+fn build_apps(upstream_uri: &str) -> Apps {
+    let dir = tempfile::tempdir().unwrap();
+    let state = new_state(dir.path(), upstream_uri);
+    Apps {
+        client: build_router_shared(state.clone()),
+        admin: build_admin_router(state, TOKEN),
+        _dir: dir,
+    }
+}
+
+async fn send(
+    app: &axum::Router,
+    method: &str,
+    uri: &str,
+    token: Option<&str>,
+    body: Option<serde_json::Value>,
+) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+    let mut builder = HttpRequest::builder().method(method).uri(uri);
+    if let Some(token) = token {
+        builder = builder.header("Authorization", format!("Bearer {token}"));
+    }
+    let request = match body {
+        Some(json) => builder
+            .header("Content-Type", "application/json")
+            .body(Body::from(serde_json::to_vec(&json).unwrap()))
+            .unwrap(),
+        None => builder.body(Body::empty()).unwrap(),
+    };
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap()
+        .to_vec();
+    (status, headers, bytes)
+}
+
+async fn deny(app: &axum::Router, kind: &str, value: &str) -> StatusCode {
+    send(
+        app,
+        "POST",
+        "/admin/api/denylist",
+        Some(TOKEN),
+        Some(serde_json::json!({"kind": kind, "value": value, "reason": "テスト"})),
+    )
+    .await
+    .0
+}
+
+/// REQ-0060: 拒否リストに登録されたリポジトリ参照に該当する取得要求は、
+/// 保存済みの内容であっても返さず、HTTP 403 を返す。
+#[tokio::test]
+async fn denied_repository_is_not_served_even_when_cached() {
+    let server = MockServer::start().await;
+    let content = manifest_bytes();
+    let blob = b"layer-content".to_vec();
+    let blob_digest = digest_of(&blob);
+    register_anonymous_v2(&server).await;
+    register_manifest(&server, REPO, "latest", &content).await;
+    register_blob(&server, REPO, &blob_digest, &blob).await;
+    let apps = build_apps(&server.uri());
+
+    let manifest_uri = format!("/v2/{REPO}/manifests/latest?ns=docker.io");
+    let blob_uri = format!("/v2/{REPO}/blobs/{blob_digest}?ns=docker.io");
+    // 保存させる
+    assert_eq!(
+        send(&apps.client, "GET", &manifest_uri, None, None).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        send(&apps.client, "GET", &blob_uri, None, None).await.0,
+        StatusCode::OK
+    );
+
+    assert_eq!(deny(&apps.admin, "repository", REPO).await, StatusCode::OK);
+
+    for uri in [&manifest_uri, &blob_uri] {
+        let (status, _, body) = send(&apps.client, "GET", uri, None, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["errors"][0]["code"], "DENIED", "{uri}");
+    }
+    // 無関係なリポジトリは影響を受けない
+    let (status, _, _) = send(
+        &apps.client,
+        "GET",
+        "/v2/library/other/manifests/latest?ns=docker.io",
+        None,
+        None,
+    )
+    .await;
+    assert_ne!(status, StatusCode::FORBIDDEN);
+}
+
+/// REQ-0060: 拒否リストに登録されたダイジェストに該当する取得要求は、
+/// 保存済みの blob・マニフェストであっても返さない。他のリポジトリ参照
+/// 経由の要求も同様に止める（blob はリポジトリ間で共有されるため）。
+#[tokio::test]
+async fn denied_digest_is_not_served_even_when_cached() {
+    let server = MockServer::start().await;
+    let content = manifest_bytes();
+    let manifest_digest = digest_of(&content);
+    let blob = b"layer-content".to_vec();
+    let blob_digest = digest_of(&blob);
+    register_anonymous_v2(&server).await;
+    register_manifest(&server, REPO, &manifest_digest, &content).await;
+    register_blob(&server, REPO, &blob_digest, &blob).await;
+    register_blob(&server, "library/other", &blob_digest, &blob).await;
+    let apps = build_apps(&server.uri());
+
+    let manifest_uri = format!("/v2/{REPO}/manifests/{manifest_digest}?ns=docker.io");
+    let blob_uri = format!("/v2/{REPO}/blobs/{blob_digest}?ns=docker.io");
+    let other_blob_uri = format!("/v2/library/other/blobs/{blob_digest}?ns=docker.io");
+    for uri in [&manifest_uri, &blob_uri] {
+        assert_eq!(
+            send(&apps.client, "GET", uri, None, None).await.0,
+            StatusCode::OK
+        );
+    }
+
+    assert_eq!(
+        deny(&apps.admin, "digest", &blob_digest).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        deny(&apps.admin, "digest", &manifest_digest).await,
+        StatusCode::OK
+    );
+
+    for uri in [&manifest_uri, &blob_uri, &other_blob_uri] {
+        assert_eq!(
+            send(&apps.client, "GET", uri, None, None).await.0,
+            StatusCode::FORBIDDEN,
+            "{uri}"
+        );
+    }
+}
+
+/// REQ-0060: タグ参照が拒否リストに登録されたダイジェストのマニフェストを
+/// 指す場合も該当とする。
+#[tokio::test]
+async fn tag_resolving_to_denied_digest_is_not_served() {
+    let server = MockServer::start().await;
+    let content = manifest_bytes();
+    let digest = digest_of(&content);
+    register_anonymous_v2(&server).await;
+    register_manifest(&server, REPO, "latest", &content).await;
+    let apps = build_apps(&server.uri());
+
+    let uri = format!("/v2/{REPO}/manifests/latest?ns=docker.io");
+    let (status, headers, _) = send(&apps.client, "GET", &uri, None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["docker-content-digest"], digest.as_str());
+
+    assert_eq!(deny(&apps.admin, "digest", &digest).await, StatusCode::OK);
+
+    assert_eq!(
+        send(&apps.client, "GET", &uri, None, None).await.0,
+        StatusCode::FORBIDDEN
+    );
+}
+
+/// REQ-0061: 登録の応答を返した時点以降の取得要求から拒否が有効になる。
+/// 解除すると、再び配信される。
+#[tokio::test]
+async fn denial_takes_effect_immediately_after_registration() {
+    let server = MockServer::start().await;
+    let content = manifest_bytes();
+    register_anonymous_v2(&server).await;
+    register_manifest(&server, REPO, "latest", &content).await;
+    let apps = build_apps(&server.uri());
+    let uri = format!("/v2/{REPO}/manifests/latest?ns=docker.io");
+
+    assert_eq!(
+        send(&apps.client, "GET", &uri, None, None).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(deny(&apps.admin, "repository", REPO).await, StatusCode::OK);
+    // 登録の応答の直後の最初の要求から止まっている
+    assert_eq!(
+        send(&apps.client, "GET", &uri, None, None).await.0,
+        StatusCode::FORBIDDEN
+    );
+
+    let (status, _, _) = send(
+        &apps.admin,
+        "DELETE",
+        &format!("/admin/api/denylist?kind=repository&value={REPO}"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        send(&apps.client, "GET", &uri, None, None).await.0,
+        StatusCode::OK
+    );
+
+    // 登録されていない対象の解除は 404
+    let (status, _, _) = send(
+        &apps.admin,
+        "DELETE",
+        &format!("/admin/api/denylist?kind=repository&value={REPO}"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// REQ-0062: 拒否リストの登録内容は再起動後も有効で、解除するまで続く。
+#[tokio::test]
+async fn denylist_survives_restart() {
+    let server = MockServer::start().await;
+    let content = manifest_bytes();
+    register_anonymous_v2(&server).await;
+    register_manifest(&server, REPO, "latest", &content).await;
+    let dir = tempfile::tempdir().unwrap();
+    let uri = format!("/v2/{REPO}/manifests/latest?ns=docker.io");
+
+    {
+        let state = new_state(dir.path(), &server.uri());
+        let client = build_router_shared(state.clone());
+        let admin = build_admin_router(state, TOKEN);
+        assert_eq!(
+            send(&client, "GET", &uri, None, None).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(deny(&admin, "repository", REPO).await, StatusCode::OK);
+        // `AppState`（と、その中の redb）をここで手放す
+    }
+
+    // 同じ保存先で作り直す = 再起動
+    let state = new_state(dir.path(), &server.uri());
+    let client = build_router_shared(state.clone());
+    let admin = build_admin_router(state, TOKEN);
+    assert_eq!(
+        send(&client, "GET", &uri, None, None).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, _, body) = send(&admin, "GET", "/admin/api/denylist", Some(TOKEN), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let list: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(
+        list.as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "repository" && e["value"] == REPO),
+        "再起動後に登録内容が見つからない: {list}"
+    );
+}
+
+/// REQ-0063: 拒否リストの操作は、クライアント向けの待ち受けでは受け付けない。
+#[tokio::test]
+async fn admin_operations_not_available_on_client_listener() {
+    let server = MockServer::start().await;
+    register_anonymous_v2(&server).await;
+    let apps = build_apps(&server.uri());
+
+    let body = serde_json::json!({"kind": "repository", "value": REPO});
+    // トークンを付けても、クライアント向けの待ち受けでは登録できない
+    let (status, _, _) = send(
+        &apps.client,
+        "POST",
+        "/admin/api/denylist",
+        Some(TOKEN),
+        Some(body),
+    )
+    .await;
+    assert!(
+        status == StatusCode::NOT_FOUND || status == StatusCode::METHOD_NOT_ALLOWED,
+        "クライアント向けの待ち受けが拒否リストの登録を処理した: {status}"
+    );
+    let (status, _, _) = send(
+        &apps.client,
+        "GET",
+        "/admin/api/denylist",
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    // 登録されていないので、管理用待ち受けの一覧も空のまま
+    let (_, _, list) = send(&apps.admin, "GET", "/admin/api/denylist", Some(TOKEN), None).await;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&list).unwrap(),
+        serde_json::json!([])
+    );
+    // 管理画面の静的資産もクライアント向けでは配信しない
+    let (status, _, _) = send(&apps.client, "GET", "/admin.html", None, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// REQ-0064: トークンを示さない要求は 401 を返し、何も変更しない。
+#[tokio::test]
+async fn admin_operation_without_token_is_unauthorized() {
+    let server = MockServer::start().await;
+    register_anonymous_v2(&server).await;
+    let apps = build_apps(&server.uri());
+    let body = serde_json::json!({"kind": "repository", "value": REPO});
+
+    for (method, uri, body) in [
+        ("GET", "/admin/api/denylist".to_string(), None),
+        ("POST", "/admin/api/denylist".to_string(), Some(body)),
+        (
+            "DELETE",
+            format!("/admin/api/denylist?kind=repository&value={REPO}"),
+            None,
+        ),
+    ] {
+        let (status, headers, _) = send(&apps.admin, method, &uri, None, body).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {uri}");
+        assert!(headers.contains_key("www-authenticate"), "{method} {uri}");
+    }
+    let (_, _, list) = send(&apps.admin, "GET", "/admin/api/denylist", Some(TOKEN), None).await;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&list).unwrap(),
+        serde_json::json!([])
+    );
+}
+
+/// REQ-0064: 一致しないトークン（長さだけ同じもの、前方一致するものを含む）
+/// を示した要求は 401 を返す。
+#[tokio::test]
+async fn admin_operation_with_wrong_token_is_unauthorized() {
+    let server = MockServer::start().await;
+    register_anonymous_v2(&server).await;
+    let apps = build_apps(&server.uri());
+
+    let same_length = "x".repeat(TOKEN.len());
+    let prefix = &TOKEN[..TOKEN.len() - 1];
+    let longer = format!("{TOKEN}-extra");
+    for wrong in [same_length.as_str(), prefix, longer.as_str(), ""] {
+        let (status, _, _) =
+            send(&apps.admin, "GET", "/admin/api/denylist", Some(wrong), None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "token={wrong:?}");
+    }
+    // Bearer 以外の方式は受け付けない
+    let request = HttpRequest::builder()
+        .uri("/admin/api/denylist")
+        .header("Authorization", format!("Basic {TOKEN}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = apps.admin.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+fn write_config(dir: &std::path::Path, extra: &str) -> std::path::PathBuf {
+    let path = dir.join("config.toml");
+    std::fs::write(&path, extra).unwrap();
+    path
+}
+
+/// REQ-0065: 管理用トークンが設定されていない時は、管理用待ち受けを
+/// 開始しない（設定上も `admin` が無い）。
+#[test]
+fn admin_listener_is_disabled_without_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config::load(&write_config(dir.path(), "")).unwrap();
+    assert!(config.admin.is_none());
+
+    // 宛先だけを書いてもトークンが無ければ無効のまま
+    let config = Config::load(&write_config(
+        dir.path(),
+        "[admin]\nlisten = \"127.0.0.1:6000\"\n",
+    ))
+    .unwrap();
+    assert!(config.admin.is_none());
+}
+
+/// REQ-0066: 管理用待ち受けの既定の宛先はループバックの 127.0.0.1:5001。
+#[test]
+fn admin_listen_defaults_to_loopback() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config::load(&write_config(
+        dir.path(),
+        &format!("[admin]\ntoken = \"{TOKEN}\"\n"),
+    ))
+    .unwrap();
+    let admin = config.admin.expect("トークンがあれば管理用待ち受けが有効");
+    assert_eq!(admin.listen, "127.0.0.1:5001");
+    assert_eq!(admin.token, TOKEN);
+}
+
+/// REQ-0067: 16 文字に満たない管理用トークンは受け付けず、起動を失敗させる。
+#[test]
+fn admin_token_shorter_than_16_characters_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let short = "a".repeat(15);
+    let result = Config::load(&write_config(
+        dir.path(),
+        &format!("[admin]\ntoken = \"{short}\"\n"),
+    ));
+    assert!(matches!(result, Err(ConfigError::AdminTokenTooShort)));
+
+    let ok = "a".repeat(16);
+    assert!(Config::load(&write_config(
+        dir.path(),
+        &format!("[admin]\ntoken = \"{ok}\"\n"),
+    ))
+    .is_ok());
+}
+
+/// REQ-0068: 管理用待ち受けの Web UI は、拒否リストの一覧と、登録・解除の
+/// 操作を備える。
+#[tokio::test]
+async fn admin_ui_offers_denylist_controls() {
+    let server = MockServer::start().await;
+    register_anonymous_v2(&server).await;
+    let apps = build_apps(&server.uri());
+
+    let (status, _, html) = send(&apps.admin, "GET", "/admin.html", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let html = String::from_utf8(html).unwrap();
+    for role in [
+        "denylist-table",
+        "denylist-form",
+        "admin-token",
+        "denylist-kind",
+        "denylist-value",
+    ] {
+        assert!(html.contains(role), "管理画面に {role} が無い");
+    }
+    let (status, _, js) = send(&apps.admin, "GET", "/admin.js", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let js = String::from_utf8(js).unwrap();
+    assert!(js.contains("/admin/api/denylist"));
+    assert!(js.contains("DELETE"));
+}

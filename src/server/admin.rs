@@ -1,0 +1,171 @@
+//! 管理用待ち受け（REQ-0063 〜 REQ-0068）。
+//!
+//! 拒否リストの登録・解除・一覧だけを受け付ける。クライアント向けの
+//! 待ち受け（`build_router_shared`）には、これらの経路を一切載せない
+//! （REQ-0063）。`/admin/api/*` はすべて、設定された管理用トークンを
+//! `Authorization: Bearer` で示した要求だけを通す（REQ-0064）。静的資産
+//! （管理画面）は認証なしで配信する。画面自体に秘密は無く、操作の際に
+//! 運用者が入力したトークンを `/admin/api/*` へ付けて送るため。
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use axum::extract::{Query, Request, State};
+use axum::http::{header, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router as AxumRouter};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+
+use super::AppState;
+use crate::storage::{DenyError, DenyKind};
+
+struct AdminState {
+    app: Arc<AppState>,
+    /// 設定されたトークンの SHA-256。比較の際に長さの違いを漏らさず、
+    /// 平文のトークンを要求の処理の間じゅう持ち回らないために、ハッシュ
+    /// にしてから照合する。
+    token_hash: [u8; 32],
+}
+
+/// 管理用待ち受けのルーターを作る。`token` は呼び出し側（`Config::load`）が
+/// 最小長を検証済みであること（REQ-0067）。
+pub fn build_admin_router(state: Arc<AppState>, token: &str) -> AxumRouter {
+    let admin = Arc::new(AdminState {
+        app: state,
+        token_hash: Sha256::digest(token.as_bytes()).into(),
+    });
+    let api = AxumRouter::new()
+        .route(
+            "/admin/api/denylist",
+            get(list_denylist)
+                .post(add_to_denylist)
+                .delete(remove_from_denylist),
+        )
+        .route_layer(middleware::from_fn_with_state(admin.clone(), require_token))
+        .with_state(admin);
+    api.fallback(get(crate::ui::serve_admin_asset))
+}
+
+/// REQ-0064: `Authorization: Bearer <token>` が設定されたトークンと一致する
+/// 要求だけを通す。
+async fn require_token(
+    State(admin): State<Arc<AdminState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let presented = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| {
+            let (scheme, rest) = value.split_once(' ')?;
+            scheme.eq_ignore_ascii_case("bearer").then_some(rest.trim())
+        });
+    let authorized = presented.is_some_and(|token| {
+        let hash: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+        constant_time_eq(&hash, &admin.token_hash)
+    });
+    if authorized {
+        next.run(request).await
+    } else {
+        (
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, "Bearer realm=\"oci-cache-admin\"")],
+            Json(serde_json::json!({"error": "管理用トークンが必要です"})),
+        )
+            .into_response()
+    }
+}
+
+/// 同じ長さの 2 つのバイト列を、先頭からの不一致の位置に実行時間が
+/// 依存しないように比較する。
+fn constant_time_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    a.iter()
+        .zip(b.iter())
+        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+        == 0
+}
+
+async fn list_denylist(State(admin): State<Arc<AdminState>>) -> Response {
+    Json(admin.app.deny().list()).into_response()
+}
+
+#[derive(Deserialize)]
+struct AddRequest {
+    kind: DenyKind,
+    value: String,
+    #[serde(default)]
+    reason: String,
+}
+
+async fn add_to_denylist(
+    State(admin): State<Arc<AdminState>>,
+    Json(request): Json<AddRequest>,
+) -> Response {
+    match admin
+        .app
+        .deny()
+        .add(request.kind, &request.value, &request.reason)
+    {
+        Ok(entry) => {
+            tracing::warn!(
+                kind = ?entry.kind,
+                value = %entry.value,
+                "拒否リストへ登録しました"
+            );
+            Json(entry).into_response()
+        }
+        Err(err) => deny_error_response(err),
+    }
+}
+
+async fn remove_from_denylist(
+    State(admin): State<Arc<AdminState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let kind = match params.get("kind").map(String::as_str) {
+        Some("repository") => DenyKind::Repository,
+        Some("digest") => DenyKind::Digest,
+        _ => {
+            return error_json(
+                StatusCode::BAD_REQUEST,
+                "kind は repository か digest にしてください",
+            )
+        }
+    };
+    let Some(value) = params.get("value") else {
+        return error_json(StatusCode::BAD_REQUEST, "value が必要です");
+    };
+    match admin.app.deny().remove(kind, value) {
+        Ok(true) => {
+            tracing::warn!(kind = ?kind, value = %value, "拒否リストから解除しました");
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Ok(false) => error_json(StatusCode::NOT_FOUND, "登録されていません"),
+        Err(err) => deny_error_response(err),
+    }
+}
+
+fn deny_error_response(err: DenyError) -> Response {
+    match err {
+        DenyError::InvalidValue(_) | DenyError::ReasonTooLong => {
+            error_json(StatusCode::BAD_REQUEST, &err.to_string())
+        }
+        // 永続化に失敗した時は主記憶も変えていない（`DenyIndex` 参照）。
+        // 内部の詳細は応答へ出さず、運用者がログで追えるようにする。
+        DenyError::Storage(source) => {
+            tracing::error!(error = %source, "拒否リストの保存に失敗しました");
+            error_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "拒否リストの保存に失敗しました",
+            )
+        }
+    }
+}
+
+fn error_json(status: StatusCode, message: &str) -> Response {
+    (status, Json(serde_json::json!({ "error": message }))).into_response()
+}

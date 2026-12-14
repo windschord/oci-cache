@@ -63,6 +63,15 @@
 | US-006 | REQ-0055 | システムは常駐メモリの使用量に自身で上限を設けず、実行環境が課す制限に従って動作しなければならない | review:独自のメモリ上限機構を持たないことを確認するコードレビュー手順 |
 | US-007 | REQ-0013 | 上流レジストリから取得したイメージが認証情報なしでは取得できないものである時、システムはその内容を保存してはならない | test:tests/cache.rs::authenticated_content_is_not_persisted |
 | US-007 | REQ-0019 | システムは認証情報を用いない問い合わせで取得できることを確認できたイメージに限り、その内容を保存しなければならない | test:tests/cache.rs::persistence_requires_anonymous_pull_success |
+| US-007 | REQ-0060 | 拒否リストに登録されたリポジトリ参照またはダイジェストに該当する取得要求を受けた時、システムは保存済みの内容が保持期限内であっても内容を返さず、HTTP 403 Forbidden を返さなければならない。タグ参照が拒否リストに登録されたダイジェストのマニフェストを指す場合も該当とする | test:tests/access.rs::denied_repository_is_not_served_even_when_cached, test:tests/access.rs::denied_digest_is_not_served_even_when_cached, test:tests/access.rs::tag_resolving_to_denied_digest_is_not_served |
+| US-007 | REQ-0061 | 運用者が拒否リストへ対象を登録した時、システムはその応答を返した時点以降の取得要求から拒否を有効にしなければならない | test:tests/access.rs::denial_takes_effect_immediately_after_registration |
+| US-007 | REQ-0062 | システムは拒否リストの登録内容を再起動後も保持し、運用者が解除するまで拒否を有効にしなければならない | test:tests/access.rs::denylist_survives_restart |
+| US-007 | REQ-0063 | システムは拒否リストの登録・解除・一覧を、クライアント向けの待ち受けとは別の管理用待ち受けでのみ受け付けなければならない | test:tests/access.rs::admin_operations_not_available_on_client_listener |
+| US-007 | REQ-0064 | 管理用待ち受けが拒否リストの操作を受けた時、システムは設定された管理用トークンを Authorization ヘッダで示した要求だけを受け付け、示さない要求と一致しない要求には HTTP 401 Unauthorized を返さなければならない | test:tests/access.rs::admin_operation_without_token_is_unauthorized, test:tests/access.rs::admin_operation_with_wrong_token_is_unauthorized |
+| US-007 | REQ-0065 | 管理用トークンが設定されていない時、システムは管理用待ち受けを開始してはならない。この時も、すでに登録された拒否は有効に保たなければならない | test:tests/access.rs::admin_listener_is_disabled_without_token |
+| US-007 | REQ-0066 | システムは管理用待ち受けの既定の宛先を、ループバックアドレスの 127.0.0.1:5001 としなければならない | test:tests/access.rs::admin_listen_defaults_to_loopback |
+| US-007 | REQ-0067 | システムは 16 文字に満たない管理用トークンを受け付けず、起動を失敗させなければならない | test:tests/access.rs::admin_token_shorter_than_16_characters_is_rejected |
+| US-007 | REQ-0068 | 運用者が管理用待ち受けで Web UI を開いた時、システムは拒否リストの一覧を表示し、登録と解除の操作を提供しなければならない | test:tests/access.rs::admin_ui_offers_denylist_controls |
 | US-008 | REQ-0024 | 上流レジストリから blob を取得した時、システムは受信した内容から計算したダイジェストが要求したダイジェストと一致しない場合、その内容を保存せず誤りを返さなければならない | test:tests/storage.rs::digest_mismatch_rejects_and_does_not_store |
 | US-008 | REQ-0029 | ダイジェストを指定してマニフェストを上流レジストリから取得した時、システムは受信した内容から計算したダイジェストが要求したダイジェストと一致しない場合、その内容を保存せず誤りを返さなければならない | test:tests/storage.rs::manifest_digest_mismatch_rejects_and_does_not_store |
 
@@ -74,4 +83,4 @@
 
 ## カバレッジ
 
-- 検証手段が定義された有効要求: 53/53（100%）
+- 検証手段が定義された有効要求: 62/62（100%）

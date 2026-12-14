@@ -177,7 +177,24 @@ pub(crate) fn prometheus_handle() -> PrometheusHandle {
 /// `index.html` に読み替える。
 pub(crate) async fn serve_asset(uri: Uri) -> Response {
     let path = uri.path().trim_start_matches('/');
+    // REQ-0063: 管理画面（`admin.*`）はクライアント向けの待ち受けでは配信
+    // しない。管理用待ち受け（`serve_admin_asset`）だけが配信する。
+    if path.starts_with("admin.") {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let path = if path.is_empty() { "index.html" } else { path };
+    asset_response(path)
+}
+
+/// 管理用待ち受けの静的資産（REQ-0068）。ルート（`/`）は管理画面
+/// （`admin.html`）に読み替える。
+pub(crate) async fn serve_admin_asset(uri: Uri) -> Response {
+    let path = uri.path().trim_start_matches('/');
+    let path = if path.is_empty() { "admin.html" } else { path };
+    asset_response(path)
+}
+
+fn asset_response(path: &str) -> Response {
     match UiAssets::get(path) {
         Some(file) => {
             let mime = file.metadata.mimetype().to_string();
