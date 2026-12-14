@@ -12,6 +12,7 @@ requirements:
     depends_on: [REQ-0010, REQ-0012]
     terms: [拒否リスト, ダイジェスト]
     tags: [security, cache]
+    design_refs: [https://github.com/windschord/oci-cache/pull/24]
     rationale:
       why: REQ-0010 / 0012 は保存済みの内容を上流レジストリへ問い合わせずに返すため、保存後に非公開化された内容や、セキュリティ上の理由で配信が不適切になった内容が保持期限まで配信され続ける。運用者が保持期限を待たずに配信を止める手段がなければ、US-007 が避けようとする、上流レジストリのアクセス制御を迂回する経路が残る。状態番号を要求文に書かなければ 404 や 410 も適合してしまい、止めた理由が利用者へ伝わらない
       source: 2026-12-14 運用者の指示（Issue 15）。保持期限までは返してよいが、不適切な場合は即時に返さない手段が欲しいという方針
@@ -40,6 +41,7 @@ requirements:
     depends_on: [REQ-0060]
     terms: [拒否リスト]
     tags: [security]
+    design_refs: [https://github.com/windschord/oci-cache/pull/24]
     rationale:
       why: 「即時に返さない」ことが要求の中心であり、反映に遅れがあれば、その間は配信を止めたつもりの内容が配信され続ける。登録の応答を境界にすれば、運用者は応答を確認した時点で止まったと判断できる
       source: 2026-12-14 運用者の指示（Issue 15）
@@ -58,6 +60,7 @@ requirements:
     depends_on: [REQ-0060]
     terms: [拒否リスト]
     tags: [security, storage]
+    design_refs: [https://github.com/windschord/oci-cache/pull/24]
     rationale:
       why: 再起動で拒否が失われると、止めたはずの内容が運用者の気付かないうちに配信を再開する。特にセキュリティ上の理由で止めた内容では、再開が事故になる
       source: 2026-12-14 運用者の指示（Issue 15）
@@ -75,6 +78,7 @@ requirements:
     stories: [US-007]
     terms: [拒否リスト, 管理用待ち受け]
     tags: [security]
+    design_refs: [https://github.com/windschord/oci-cache/pull/24]
     rationale:
       why: クライアント向けの待ち受けは、キャッシュに到達できるすべての利用者に開かれている。拒否リストの操作を同じ待ち受けに置くと、止められる側の利用者が拒否を解除でき、配信を止める目的そのものが成り立たない。待ち受けを分ければ、到達できる範囲を宛先の設定で絞れる
       source: 2026-12-14 運用者の指示（Issue 15）。認証方式は管理用待ち受けと管理用トークンの併用とした
@@ -97,6 +101,7 @@ requirements:
     depends_on: [REQ-0063]
     terms: [拒否リスト, 管理用待ち受け, 管理用トークン]
     tags: [security]
+    design_refs: [https://github.com/windschord/oci-cache/pull/24]
     rationale:
       why: 管理用待ち受けに到達できる主体はループバック以外へ宛先を広げた場合や同居するプロセスにまで及びうるため、到達できることだけを権限の根拠にすると、拒否の解除や、無関係なイメージの配信停止を誰でも行える
       source: 2026-12-14 運用者の指示（Issue 15）
@@ -117,6 +122,7 @@ requirements:
     depends_on: [REQ-0063, REQ-0064]
     terms: [拒否リスト, 管理用待ち受け, 管理用トークン]
     tags: [security]
+    design_refs: [https://github.com/windschord/oci-cache/pull/24]
     rationale:
       why: トークンが未設定のまま管理用待ち受けが起動すると、認証のない書き込み口ができる。設定がなければ起動しないことにすれば、設定の書き忘れが穴にならない。一方で、管理操作が使えないことを理由に登録済みの拒否まで失うと、止めた内容が配信を再開する
       source: 2026-12-14 運用者の指示（Issue 15）
@@ -135,6 +141,7 @@ requirements:
     depends_on: [REQ-0063]
     terms: [管理用待ち受け]
     tags: [security]
+    design_refs: [https://github.com/windschord/oci-cache/pull/24]
     rationale:
       why: 既定をすべてのアドレスにすると、運用者が宛先を意識しないまま、ネットワーク上の誰もが管理操作を試せる状態になる。既定をループバックにすれば、ネットワークに公開するのは運用者が明示的に設定した場合だけになる
       source: 2026-12-14 運用者の指示（Issue 15）
@@ -153,6 +160,7 @@ requirements:
     depends_on: [REQ-0064]
     terms: [管理用トークン]
     tags: [security]
+    design_refs: [https://github.com/windschord/oci-cache/pull/24]
     rationale:
       why: 短いトークンは推測や総当たりに弱く、トークンによる認証が形だけになる。起動時に拒否すれば、弱い設定のまま運用が始まることを避けられる
       source: 2026-12-14 運用者の指示（Issue 15）
@@ -171,6 +179,7 @@ requirements:
     depends_on: [REQ-0064]
     terms: [拒否リスト, 管理用待ち受け]
     tags: [ui, security]
+    design_refs: [https://github.com/windschord/oci-cache/pull/24]
     rationale:
       why: 配信を止める場面は緊急であることが多く、API を手で組み立てる手間は操作の遅れと誤りにつながる。画面から操作できれば、登録済みの内容も併せて確認できる
       source: 2026-12-14 運用者の指示（Issue 15。案1「UI で登録」）
