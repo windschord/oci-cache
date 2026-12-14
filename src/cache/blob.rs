@@ -987,6 +987,21 @@ mod access_claim_tests {
         );
     }
 
+    /// セキュリティレビュー5回目の指摘: `actions` が空配列の場合（上流が
+    /// スコープを「何も許可しない」まで縮退させた場合に実際に起こる
+    /// 形）、`any` を誤って `all` にする変異が既存のテストをすり抜けて
+    /// いた（空配列に対する `all` は空虚な真で `true` を返すため）。
+    #[test]
+    fn denies_when_actions_is_empty() {
+        let token = fake_jwt(&serde_json::json!({
+            "access": [{"type": "repository", "name": "library/nginx", "actions": []}]
+        }));
+        assert_eq!(
+            access_claim_grants_pull(&token, "library/nginx"),
+            Some(false)
+        );
+    }
+
     #[test]
     fn denies_when_type_is_not_repository() {
         let token = fake_jwt(&serde_json::json!({
@@ -1065,5 +1080,28 @@ mod access_claim_tests {
     fn decode_base64url_roundtrips_with_encoder() {
         let encoded = base64url_encode(b"hello world");
         assert_eq!(decode_base64url(&encoded).unwrap(), b"hello world");
+    }
+
+    /// セキュリティレビュー5回目の指摘: `decode_base64url` の `-`/`_` の
+    /// 値（62/63）を入れ替える変異は、`base64url_encode` と組み合わせた
+    /// 往復テストだけでは検出できない（符号化・復号の双方を同じ変異で
+    /// 通すと打ち消し合うため）。既知の固定値で確認する。
+    #[test]
+    fn decode_base64url_matches_known_fixed_vector() {
+        // 標準 base64 の "YWJj" は "abc" に等しい（base64url でも同じ
+        // 文字がすべて A-Za-z0-9 の範囲に収まるため同一）。
+        assert_eq!(decode_base64url("YWJj").unwrap(), b"abc");
+        // '-' (62) と '_' (63) を使う既知の固定値。
+        assert_eq!(decode_base64url("-_").unwrap(), [0xFB]);
+    }
+
+    /// セキュリティレビュー5回目の指摘: 入力長が4の倍数（端数の無い完全な
+    /// グループのみ）の場合に最後の1バイトを取りこぼす変異
+    /// （`bits >= 8` を `bits > 8` にする等）は、`decode_base64url_roundtrips_with_encoder`
+    /// が使う入力（3の倍数でないバイト列）では検出できない。
+    #[test]
+    fn decode_base64url_does_not_drop_trailing_byte_on_exact_groups() {
+        let encoded = base64url_encode(b"abc"); // 3バイト = 4文字ちょうど
+        assert_eq!(decode_base64url(&encoded).unwrap(), b"abc");
     }
 }
