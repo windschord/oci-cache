@@ -116,7 +116,23 @@ impl OciManifestSource {
         reference: &Reference,
         accepted_media_types: &[&str],
     ) -> Result<(bytes::Bytes, String), BlobFetchError> {
-        let auth = self.inner.resolve_auth(upstream, repository).await?;
+        // タグ・ダイジェストのどちらか一方が必ず設定されている
+        // （`Reference::with_tag` / `with_digest` でしか組み立てないため）。
+        let object_ref = reference.tag().or_else(|| reference.digest()).unwrap_or("");
+        let object_path = format!("manifests/{object_ref}");
+        // ghcr.io は `Accept` の無い確認用 `HEAD`/`GET` に対して、本来
+        // 許可されるはずのマニフェストでも 404 を返す（実機で確認）ため、
+        // 実際の取得と同じ Accept を匿名アクセス確認にも渡す
+        // （`resolve_auth` 参照。セキュリティレビュー2回目の指摘）。
+        let auth = self
+            .inner
+            .resolve_auth(
+                upstream,
+                repository,
+                &object_path,
+                Some(accepted_media_types),
+            )
+            .await?;
         let (client, _registry) = self.inner.client_and_registry(upstream)?;
 
         // `oci_client::Client` はトークンを `(registry, repository, operation)`
