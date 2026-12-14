@@ -77,6 +77,10 @@ pub enum DenyError {
     ReasonTooLong,
     #[error("拒否リストの保存に失敗しました: {0}")]
     Storage(#[from] redb::Error),
+    /// 保存済みの行を解釈できない。読み飛ばすと、その対象の配信が気付かない
+    /// うちに再開される（REQ-0062）ため、起動を止める。
+    #[error("拒否リスト（denylist.redb）の行 '{0}' を解釈できません。配信が再開されないよう、起動を中止しました")]
+    Corrupt(String),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -92,28 +96,26 @@ pub struct DenyIndex {
 
 impl DenyIndex {
     /// `path` の redb を開き（無ければ作り）、登録済みの全件を読み込む。
-    pub fn open(path: impl AsRef<Path>) -> Result<Self, redb::Error> {
-        let db = Database::create(path)?;
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, DenyError> {
+        let db = Database::create(path).map_err(redb::Error::from)?;
         let mut entries = BTreeMap::new();
         {
             // 初回起動で表が無い場合に備えて、書き込みで表を作ってから読む。
-            let write_txn = db.begin_write()?;
-            write_txn.open_table(DENY_TABLE)?;
-            write_txn.commit()?;
-            let read_txn = db.begin_read()?;
-            let table = read_txn.open_table(DENY_TABLE)?;
-            for item in table.iter()? {
-                let (key, value) = item?;
+            let write_txn = db.begin_write().map_err(redb::Error::from)?;
+            write_txn
+                .open_table(DENY_TABLE)
+                .map_err(redb::Error::from)?;
+            write_txn.commit().map_err(redb::Error::from)?;
+            let read_txn = db.begin_read().map_err(redb::Error::from)?;
+            let table = read_txn.open_table(DENY_TABLE).map_err(redb::Error::from)?;
+            for item in table.iter().map_err(redb::Error::from)? {
+                let (key, value) = item.map_err(redb::Error::from)?;
                 let key = key.value();
-                let Some((kind, target)) = key.split_once(':') else {
-                    continue;
-                };
-                let Some(kind) = DenyKind::parse(kind) else {
-                    continue;
-                };
-                let Ok(stored) = serde_json::from_str::<StoredValue>(value.value()) else {
-                    continue;
-                };
+                let corrupt = || DenyError::Corrupt(key.to_string());
+                let (kind, target) = key.split_once(':').ok_or_else(corrupt)?;
+                let kind = DenyKind::parse(kind).ok_or_else(corrupt)?;
+                let stored =
+                    serde_json::from_str::<StoredValue>(value.value()).map_err(|_| corrupt())?;
                 entries.insert(
                     (kind, target.to_string()),
                     DenyEntry {
@@ -370,6 +372,27 @@ mod tests {
             );
         }
         assert!(index.list().is_empty());
+    }
+
+    #[test]
+    fn unreadable_row_fails_startup_instead_of_being_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("denylist.redb");
+        {
+            let db = Database::create(&path).unwrap();
+            let txn = db.begin_write().unwrap();
+            {
+                let mut table = txn.open_table(DENY_TABLE).unwrap();
+                table
+                    .insert("repository:library/nginx", "not json")
+                    .unwrap();
+            }
+            txn.commit().unwrap();
+        }
+        assert!(matches!(
+            DenyIndex::open(&path),
+            Err(DenyError::Corrupt(key)) if key == "repository:library/nginx"
+        ));
     }
 
     #[test]

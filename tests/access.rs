@@ -356,9 +356,23 @@ async fn admin_operations_not_available_on_client_listener() {
         serde_json::from_slice::<serde_json::Value>(&list).unwrap(),
         serde_json::json!([])
     );
-    // 管理画面の静的資産もクライアント向けでは配信しない
-    let (status, _, _) = send(&apps.client, "GET", "/admin.html", None, None).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    // 管理画面の静的資産もクライアント向けでは配信しない。パスの表記を変えても
+    // （デバッグビルドの rust-embed はファイルシステムを正規化して読むため、
+    // 文字列でパスを弾く実装では `/./admin.html` が通っていた）配信しない
+    for uri in [
+        "/admin.html",
+        "/admin.js",
+        "/./admin.html",
+        "/.//admin.js",
+        "/x/../admin.html",
+        "//admin.html",
+        "/ADMIN.html",
+        "/%61dmin.html",
+        "/admin/api/denylist/",
+    ] {
+        let (status, _, _) = send(&apps.client, "GET", uri, None, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
+    }
 }
 
 /// REQ-0064: トークンを示さない要求は 401 を返し、何も変更しない。
@@ -491,9 +505,76 @@ async fn admin_ui_offers_denylist_controls() {
     ] {
         assert!(html.contains(role), "管理画面に {role} が無い");
     }
+    // 管理用待ち受けは、クライアント向けの画面（index.html など）を配信しない
+    // が、共通の style.css は配信する
+    let (status, _, _) = send(&apps.admin, "GET", "/index.html", None, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = send(&apps.admin, "GET", "/style.css", None, None).await;
+    assert_eq!(status, StatusCode::OK);
     let (status, _, js) = send(&apps.admin, "GET", "/admin.js", None, None).await;
     assert_eq!(status, StatusCode::OK);
     let js = String::from_utf8(js).unwrap();
     assert!(js.contains("/admin/api/denylist"));
     assert!(js.contains("DELETE"));
+}
+
+/// REQ-0060: 拒否リストに登録されたリポジトリ参照は、認証のない
+/// `POST /api/refresh` からも上流から取り直させない（保存も、カタログへの
+/// 記録もしない）。取り直した結果が拒否ダイジェストを指す場合も返さない。
+#[tokio::test]
+async fn denied_repository_cannot_be_refreshed() {
+    let server = MockServer::start().await;
+    let content = manifest_bytes();
+    let digest = digest_of(&content);
+    register_anonymous_v2(&server).await;
+    register_manifest(&server, REPO, "latest", &content).await;
+    let apps = build_apps(&server.uri());
+    let refresh = |repository: &str| serde_json::json!({"upstream": "docker.io", "repository": repository, "tag": "latest"});
+
+    // 拒否前は取り直せる（比較対象）
+    let (status, _, _) = send(
+        &apps.client,
+        "POST",
+        "/api/refresh",
+        None,
+        Some(refresh(REPO)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    assert_eq!(deny(&apps.admin, "repository", REPO).await, StatusCode::OK);
+    let requests_before = server.received_requests().await.unwrap().len();
+    let (status, _, body) = send(
+        &apps.client,
+        "POST",
+        "/api/refresh",
+        None,
+        Some(refresh(REPO)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(!String::from_utf8_lossy(&body).contains(&digest));
+    assert_eq!(
+        server.received_requests().await.unwrap().len(),
+        requests_before,
+        "拒否中のリポジトリ参照のために上流へ問い合わせた"
+    );
+
+    // 取り直した結果が拒否ダイジェストを指す場合（新しい状態から確かめる）
+    let apps = build_apps(&server.uri());
+    assert_eq!(deny(&apps.admin, "digest", &digest).await, StatusCode::OK);
+    let (status, _, body) = send(
+        &apps.client,
+        "POST",
+        "/api/refresh",
+        None,
+        Some(refresh(REPO)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(!String::from_utf8_lossy(&body).contains(&digest));
+    // カタログにも記録されていない
+    let (_, _, catalog) = send(&apps.client, "GET", "/api/catalog", None, None).await;
+    let catalog: serde_json::Value = serde_json::from_slice(&catalog).unwrap();
+    assert_eq!(catalog, serde_json::json!([]));
 }

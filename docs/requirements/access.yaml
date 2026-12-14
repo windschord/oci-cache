@@ -27,6 +27,8 @@ requirements:
         ref: tests/access.rs::denied_digest_is_not_served_even_when_cached
       - kind: test
         ref: tests/access.rs::tag_resolving_to_denied_digest_is_not_served
+      - kind: test
+        ref: tests/access.rs::denied_repository_cannot_be_refreshed
 
   - id: REQ-0061
     title: 拒否の即時反映

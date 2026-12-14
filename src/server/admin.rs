@@ -71,6 +71,12 @@ async fn require_token(
     if authorized {
         next.run(request).await
     } else {
+        // 総当たりの兆候を運用者が追えるよう、失敗を記録する（トークンの値は
+        // 記録しない）。
+        tracing::warn!(
+            path = %request.uri().path(),
+            "管理用待ち受けで認証に失敗しました"
+        );
         (
             StatusCode::UNAUTHORIZED,
             [(header::WWW_AUTHENTICATE, "Bearer realm=\"oci-cache-admin\"")],
@@ -105,11 +111,18 @@ async fn add_to_denylist(
     State(admin): State<Arc<AdminState>>,
     Json(request): Json<AddRequest>,
 ) -> Response {
-    match admin
-        .app
-        .deny()
-        .add(request.kind, &request.value, &request.reason)
-    {
+    // redb への書き込み（fsync）は同期 I/O のため、非同期のワーカーを塞がない
+    // ように専用のスレッドで行う。
+    let app = admin.app.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        app.deny()
+            .add(request.kind, &request.value, &request.reason)
+    })
+    .await;
+    let Ok(result) = result else {
+        return error_json(StatusCode::INTERNAL_SERVER_ERROR, "内部エラー");
+    };
+    match result {
         Ok(entry) => {
             tracing::warn!(
                 kind = ?entry.kind,
@@ -139,7 +152,13 @@ async fn remove_from_denylist(
     let Some(value) = params.get("value") else {
         return error_json(StatusCode::BAD_REQUEST, "value が必要です");
     };
-    match admin.app.deny().remove(kind, value) {
+    let app = admin.app.clone();
+    let target = value.clone();
+    let result = tokio::task::spawn_blocking(move || app.deny().remove(kind, &target)).await;
+    let Ok(result) = result else {
+        return error_json(StatusCode::INTERNAL_SERVER_ERROR, "内部エラー");
+    };
+    match result {
         Ok(true) => {
             tracing::warn!(kind = ?kind, value = %value, "拒否リストから解除しました");
             StatusCode::NO_CONTENT.into_response()
@@ -156,8 +175,8 @@ fn deny_error_response(err: DenyError) -> Response {
         }
         // 永続化に失敗した時は主記憶も変えていない（`DenyIndex` 参照）。
         // 内部の詳細は応答へ出さず、運用者がログで追えるようにする。
-        DenyError::Storage(source) => {
-            tracing::error!(error = %source, "拒否リストの保存に失敗しました");
+        DenyError::Storage(_) | DenyError::Corrupt(_) => {
+            tracing::error!(error = %err, "拒否リストの保存に失敗しました");
             error_json(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "拒否リストの保存に失敗しました",

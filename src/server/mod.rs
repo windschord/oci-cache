@@ -396,12 +396,10 @@ fn split_v2_path(rest: &str) -> Option<(&str, &str, &str)> {
     Some((repository, verb, reference))
 }
 
-/// マニフェストへの参照がダイジェスト（`sha256:...`）かタグかを判別する。
-/// タグは `:` を含めない文法のため、`:` の有無で区別できる。
 /// REQ-0060: 拒否リストに該当する要求への応答。OCI Distribution
 /// Specification のエラー封筒（コード `DENIED`）を HTTP 403 で返す。理由や
 /// 登録の内容は利用者へ明かさない。
-fn denied_response() -> Response {
+pub(crate) fn denied_response() -> Response {
     (
         StatusCode::FORBIDDEN,
         [(CONTENT_TYPE, "application/json")],
@@ -410,6 +408,8 @@ fn denied_response() -> Response {
         .into_response()
 }
 
+/// マニフェストへの参照がダイジェスト（`sha256:...`）かタグかを判別する。
+/// タグは `:` を含めない文法のため、`:` の有無で区別できる。
 fn is_digest(reference: &str) -> bool {
     reference.contains(':')
 }
