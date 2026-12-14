@@ -8,7 +8,6 @@ requirements:
     type: constraint
     status: active
     priority: must
-    stories: [US-003]
     terms: [OCI Image Layout]
     tags: [storage]
     rationale:

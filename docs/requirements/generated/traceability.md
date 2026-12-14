@@ -24,11 +24,11 @@
 | US-002 | REQ-0030 | システムは OCI Distribution Specification が定める取得系エンドポイントに準拠して応答しなければならない | test:tests/conformance.rs::oci_distribution_spec_pull_suite |
 | US-002 | REQ-0032 | システムはマニフェストの応答に Docker-Content-Digest ヘッダを含め、その値を応答本文から計算したダイジェストと一致させなければならない | test:tests/conformance.rs::content_digest_header_matches_body |
 | US-002 | REQ-0033 | クライアントが Accept ヘッダで受け入れ可能なメディアタイプを指定した時、システムは指定された範囲に含まれるメディアタイプでマニフェストを返さなければならない | test:tests/conformance.rs::manifest_media_type_negotiation |
+| US-002 | REQ-0034 | 要求されたマニフェストがマニフェストリストである時、システムはプラットフォームの選択を行わずマニフェストリストのまま返さなければならない | test:tests/conformance.rs::manifest_list_passed_through_unmodified |
 | US-002 | REQ-0035 | クライアントが Range ヘッダを指定して blob を要求した時、システムは指定された範囲のみを返さなければならない | test:tests/conformance.rs::range_request_returns_partial_content |
 | US-003 | REQ-0009 | 運用者が上流レジストリの識別子を順序付きで設定した時、システムは設定された順序を上流レジストリへの問い合わせ順序として使用しなければならない | test:tests/routing.rs::configured_upstream_order_is_used |
 | US-003 | REQ-0017 | 利用者が Web UI から再取得を指示した時、システムは有効期間の残りにかかわらず上流レジストリへ問い合わせ、保存内容を更新しなければならない | test:tests/ui.rs::force_refresh_bypasses_remaining_ttl |
 | US-003 | REQ-0018 | 運用者がタグ参照マニフェストまたはネガティブキャッシュの有効期間を設定した時、システムは既定値ではなく設定された値を有効期間として使用しなければならない | test:tests/cache.rs::configured_ttl_overrides_default |
-| US-003 | REQ-0020 | システムは保存するデータの配置を OCI Image Layout 仕様に準拠させなければならない | test:tests/storage.rs::layout_conforms_to_oci_image_layout |
 | US-003 | REQ-0022 | システムは保存するタグの情報を上流レジストリごとに分離して管理しなければならない | test:tests/storage.rs::tag_namespace_is_separated_per_upstream |
 | US-003 | REQ-0040 | 利用者が Web UI を開いた時、システムは保存済みのリポジトリ参照とタグの一覧を表示しなければならない | test:tests/ui.rs::catalog_lists_stored_repositories |
 | US-003 | REQ-0041 | Web UI が保存済みのイメージを表示する時、システムはその取得元である上流レジストリを併せて表示しなければならない | test:tests/ui.rs::image_entry_shows_source_upstream |
@@ -68,6 +68,7 @@
 
 ## ストーリー未紐付けの有効要求
 
+- REQ-0020: システムは保存するデータの配置を OCI Image Layout 仕様に準拠させなければならない
 - REQ-0031: システムは OCI Distribution Specification が定める書き込み系エンドポイントを実装してはならない
 - REQ-0036: クライアントが書き込み系エンドポイントへ要求を送信した時、システムは HTTP 405 Method Not Allowed を返さなければならない
 

@@ -82,7 +82,7 @@ requirements:
     type: constraint
     status: active
     priority: must
-    stories: [US-001]
+    stories: [US-001, US-002]
     depends_on: [REQ-0030]
     terms: [マニフェスト, マニフェストリスト]
     tags: [api, conformance]
