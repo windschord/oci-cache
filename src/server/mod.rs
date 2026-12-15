@@ -111,7 +111,8 @@ impl AppState {
     }
 
     /// REQ-0027: 既定値（保存先ファイルシステムの全容量の50%）ではなく、運用者が
-    /// 設定した保存領域の上限を使う。
+    /// 設定した保存領域の上限を使う。組み立ての途中（`spawn_maintenance` など、
+    /// 保存領域を共有する操作より前）で呼ぶこと。
     pub fn with_storage_capacity(mut self, capacity_bytes: u64) -> Self {
         self.layout.set_capacity_bytes(capacity_bytes);
         self
@@ -310,7 +311,7 @@ async fn handle_v2_request(
                         state.stats.record_blob(true);
                         // REQ-0023: 命中も最終参照時刻を更新する。
                         if let Some(size) = size {
-                            state.layout.record_hit(reference, size);
+                            state.layout.record_hit(reference, size).await;
                         }
                     }
                     return response;
@@ -461,11 +462,6 @@ async fn manifest_response(
     if state.deny.is_digest_denied(&response.digest) {
         return denied_response();
     }
-    // REQ-0023: 配信するマニフェストの最終参照時刻を更新する（マニフェスト
-    // 自体の保存は `ManifestCache` が行うため、ここでは参照だけを記録する）。
-    state
-        .layout
-        .record_hit(&response.digest, response.content.len() as u64);
     // REQ-0042: 命中・不命中を記録する。
     state.stats.record_manifest(response.hit);
     // REQ-0040 / REQ-0041: タグ参照が解決できた時に、保持内容の一覧
@@ -486,6 +482,13 @@ async fn manifest_response(
             return denied_response();
         }
     }
+    // REQ-0023: 配信するマニフェストの最終参照時刻を更新する（マニフェスト
+    // 自体の保存は `ManifestCache` が行うため、ここでは参照だけを記録する）。
+    // 拒否して返さない応答は記録しない。
+    state
+        .layout
+        .record_hit(&response.digest, response.content.len() as u64)
+        .await;
     let content_type = response
         .media_type
         .unwrap_or_else(|| DEFAULT_MANIFEST_MEDIA_TYPE.to_string());

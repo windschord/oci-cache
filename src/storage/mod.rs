@@ -174,9 +174,19 @@ impl Layout {
     /// 保存済みの内容（blob・マニフェスト）を配信したことを記録する（REQ-0023）。
     /// ファイルを開いた側がサイズを知っているため、問い合わせ直さない。保存
     /// 自体は `BlobCache` / `ManifestCache` が行うので、ここでは参照だけを記録する。
-    pub fn record_hit(&self, digest: &str, size: u64) {
+    ///
+    /// 開いてから記録するまでの間に退避・回収で実体が消えていることがある。
+    /// 索引に記録が無い時は、実体がまだあることを確かめてから記録する
+    /// （実体の無い記録を作ると、使用量の合計が実際より大きくなる）。
+    pub async fn record_hit(&self, digest: &str, size: u64) {
         if !self.access.touch_known(digest) {
-            self.access.touch(digest, size);
+            let exists = match self.blobs.blob_path(digest) {
+                Ok(path) => tokio::fs::try_exists(&path).await.unwrap_or(false),
+                Err(_) => false,
+            };
+            if exists {
+                self.access.touch(digest, size);
+            }
         }
         self.request_maintenance_if_over_capacity();
     }
