@@ -128,11 +128,12 @@ function renderTags() {
       const box = document.createElement("input");
       box.type = "checkbox";
       box.value = image.tag;
-      box.disabled = image.denied;
       label.append(box, ` ${image.tag}`);
       if (image.denied) {
         const note = document.createElement("small");
-        note.textContent = "（拒否中）";
+        // 拒否中でも選べる。登録し直すと、「config と層も止める」の指定を後から
+        // 加えられる（解除して配信が再開される間を作らずに済む）。
+        note.textContent = "（拒否中。選ぶと登録し直します）";
         label.append(note);
       }
       label.append(" ");
@@ -168,7 +169,13 @@ function setReloadFailedMessage(done) {
 }
 
 async function removeEntry(entry, button) {
-  if (!window.confirm(`拒否を解除します。${entry.value}`)) return;
+  // 直接登録とタグ由来を兼ねるダイジェストは、直接登録の分だけが外れ、タグの
+  // 拒否が続く間は止まったままになる。操作の前に知らせる。
+  const alsoBy =
+    entry.kind === "digest" && entry.sources.length > 0
+      ? `\nこのダイジェストは次のタグの拒否にも由来するため、拒否は続きます: ${entry.sources.join(", ")}`
+      : "";
+  if (!window.confirm(`拒否を解除します。${entry.value}${alsoBy}`)) return;
   button.disabled = true;
   try {
     const query = new URLSearchParams({ kind: entry.kind, value: entry.value });

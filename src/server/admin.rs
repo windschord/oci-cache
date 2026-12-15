@@ -193,6 +193,21 @@ async fn add_tag(
     if request.include_layers {
         digests.extend(contents.blobs);
     }
+    // 上流が置いた内容に sha256 以外のダイジェストがあっても、タグの拒否そのものは
+    // 成立させる（緊急の停止が、上流の内容次第で使えなくなってはならない）。
+    // sha256 以外は取得の経路が受け付けず、配信されないので、止めなくても穴
+    // にならない。
+    digests.retain(|digest| {
+        let supported = validate_value(DenyKind::Digest, digest).is_ok();
+        if !supported {
+            tracing::warn!(
+                digest = %digest,
+                tag = %request.value,
+                "sha256 以外のダイジェストは拒否の対象にしませんでした（配信されません）"
+            );
+        }
+        supported
+    });
     let (repository, tag, reason) = (
         repository.to_string(),
         tag.to_string(),

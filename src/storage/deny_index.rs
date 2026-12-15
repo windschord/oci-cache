@@ -31,12 +31,6 @@ const DENY_TABLE: TableDefinition<&str, &str> = TableDefinition::new("denylist")
 
 /// 理由として受け付ける最大の文字数。
 pub const MAX_REASON_CHARS: usize = 500;
-/// リポジトリ参照として受け付ける最大の長さ（OCI Distribution Specification
-/// の `<name>` は 255 文字まで）。
-const MAX_REPOSITORY_LEN: usize = 255;
-/// タグとして受け付ける最大の長さ（OCI Distribution Specification の
-/// `<reference>` は 128 文字まで）。
-const MAX_TAG_LEN: usize = 128;
 
 /// 拒否の対象の種類。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -449,15 +443,7 @@ pub fn validate_value(kind: DenyKind, value: &str) -> Result<(), DenyError> {
                 "タグは リポジトリ参照:タグ の形で指定してください",
             ))?;
             validate_repository(repository)?;
-            // OCI Distribution Specification の `<reference>`:
-            //   [a-zA-Z0-9_][a-zA-Z0-9._-]{0,127}
-            let mut chars = tag.chars();
-            let valid = chars
-                .next()
-                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
-                && chars.all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
-                && tag.len() <= MAX_TAG_LEN;
-            if valid {
+            if crate::names::is_valid_tag(tag) {
                 Ok(())
             } else {
                 Err(DenyError::InvalidValue(
@@ -468,23 +454,14 @@ pub fn validate_value(kind: DenyKind, value: &str) -> Result<(), DenyError> {
     }
 }
 
+/// 取得要求が通る形式（`crate::names`）と同じものだけを受け付ける。要求の経路で
+/// 退けられる形式（`a/./b` など）を登録して「止めたつもり」になることを避ける。
 fn validate_repository(value: &str) -> Result<(), DenyError> {
-    // OCI Distribution Specification の `<name>`:
-    //   [a-z0-9]+((\.|_|__|-+)[a-z0-9]+)*(/[a-z0-9]+((\.|_|__|-+)[a-z0-9]+)*)*
-    // 厳密な正規表現ではなく、使える文字と区切りの位置だけを見る。
-    let valid_chars = value
-        .bytes()
-        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-/".contains(&b));
-    let valid_shape = !value.is_empty()
-        && value.len() <= MAX_REPOSITORY_LEN
-        && !value.starts_with(['/', '.', '_', '-'])
-        && !value.ends_with(['/', '.', '_', '-'])
-        && !value.contains("//");
-    if valid_chars && valid_shape {
+    if crate::names::is_valid_repository_name(value) {
         Ok(())
     } else {
         Err(DenyError::InvalidValue(
-            "リポジトリ参照は小文字英数字と . _ - / だけで、255 文字以内にしてください",
+            "リポジトリ参照は OCI の文法（小文字英数字と . _ - を区切りとし、/ で階層を分ける）で、255 文字以内にしてください",
         ))
     }
 }

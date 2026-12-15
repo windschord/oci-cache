@@ -1,6 +1,6 @@
 //! 拒否リストと管理用待ち受けのテスト。
 //!
-//! 対象要求: REQ-0060 〜 REQ-0068（`docs/requirements/access.yaml`）。
+//! 対象要求: REQ-0060 〜 REQ-0073（`docs/requirements/access.yaml`）。
 //! テスト名は同ファイルの `verification.ref` と一致させてある。
 
 use std::sync::Arc;
@@ -1370,4 +1370,226 @@ async fn well_formed_names_are_still_served() {
 
 async fn status_of(app: &axum::Router, uri: &str) -> StatusCode {
     send(app, "GET", uri, None, None).await.0
+}
+
+/// REQ-0072: 運用者が直接登録したダイジェストが、タグの拒否にも由来している時、
+/// 直接登録の分だけを解除しても、タグが拒否されている間は止まったままになる。
+#[tokio::test]
+async fn lifting_a_direct_digest_denial_keeps_the_tag_derived_denial() {
+    let server = MockServer::start().await;
+    register_anonymous_v2(&server).await;
+    let nginx = image("c", "l");
+    publish(&server, REPO, "1.27", &nginx).await;
+    publish(&server, "library/alias", "x", &nginx).await;
+    let apps = build_apps(&server.uri());
+    cache_image(&apps.client, REPO, "1.27", &nginx).await;
+    let alias = format!(
+        "/v2/library/alias/manifests/{}?ns=docker.io",
+        nginx.manifest_digest
+    );
+
+    // タグ → 直接登録 → 直接登録だけを解除、の順
+    assert_eq!(
+        deny_tag(&apps.admin, &format!("{REPO}:1.27"), false)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        deny(&apps.admin, "digest", &nginx.manifest_digest).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        lift(&apps.admin, "digest", &nginx.manifest_digest).await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        get_status(&apps.client, &alias).await,
+        StatusCode::FORBIDDEN,
+        "タグの拒否が続いているのに、導出したダイジェストが外れた"
+    );
+
+    // タグを解除すると、ようやく外れる
+    assert_eq!(
+        lift(&apps.admin, "tag", &format!("{REPO}:1.27")).await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(get_status(&apps.client, &alias).await, StatusCode::OK);
+}
+
+/// REQ-0071: タグが Image Index を指す場合、config と層も止める指定は、子の
+/// マニフェストが指す config・層まで及ぶ（子を辿って導出する）。
+#[tokio::test]
+async fn layer_denial_follows_image_index_children() {
+    let server = MockServer::start().await;
+    register_anonymous_v2(&server).await;
+    let (amd64, arm64) = (image("c-a", "l-a"), image("c-b", "l-b"));
+    let index = serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.index.v1+json",
+        "manifests": [
+            {"mediaType": "application/vnd.oci.image.manifest.v1+json",
+             "digest": amd64.manifest_digest, "size": amd64.manifest.len()},
+            {"mediaType": "application/vnd.oci.image.manifest.v1+json",
+             "digest": arm64.manifest_digest, "size": arm64.manifest.len()},
+        ],
+    })
+    .to_string()
+    .into_bytes();
+    register_manifest(&server, REPO, "1.27", &index).await;
+    publish(&server, REPO, "amd64", &amd64).await;
+    publish(&server, REPO, "arm64", &arm64).await;
+    let apps = build_apps(&server.uri());
+    // インデックスと、その子（マニフェストと config・層）を保存させる
+    assert_eq!(
+        get_status(
+            &apps.client,
+            &format!("/v2/{REPO}/manifests/1.27?ns=docker.io")
+        )
+        .await,
+        StatusCode::OK
+    );
+    for child in [&amd64, &arm64] {
+        for uri in [
+            format!(
+                "/v2/{REPO}/manifests/{}?ns=docker.io",
+                child.manifest_digest
+            ),
+            format!("/v2/{REPO}/blobs/{}?ns=docker.io", child.config_digest),
+            format!("/v2/{REPO}/blobs/{}?ns=docker.io", child.layer_digest),
+        ] {
+            assert_eq!(
+                get_status(&apps.client, &uri).await,
+                StatusCode::OK,
+                "{uri}"
+            );
+        }
+    }
+
+    assert_eq!(
+        deny_tag(&apps.admin, &format!("{REPO}:1.27"), true).await.0,
+        StatusCode::OK
+    );
+    for child in [&amd64, &arm64] {
+        for digest in [&child.config_digest, &child.layer_digest] {
+            assert_eq!(
+                get_status(
+                    &apps.client,
+                    &format!("/v2/library/alias/blobs/{digest}?ns=docker.io")
+                )
+                .await,
+                StatusCode::FORBIDDEN,
+                "{digest}"
+            );
+        }
+    }
+}
+
+/// REQ-0070: 同じ `リポジトリ:タグ` が複数の上流に別の内容で記録されている時、
+/// どちらの内容も拒否する（タグ空間は上流ごとだが、拒否はパスの名前に掛かる）。
+#[tokio::test]
+async fn tag_denial_covers_every_upstream_that_holds_the_tag() {
+    let (docker, ghcr) = (MockServer::start().await, MockServer::start().await);
+    let (from_docker, from_ghcr) = (image("c-d", "l-d"), image("c-g", "l-g"));
+    register_anonymous_v2(&docker).await;
+    register_anonymous_v2(&ghcr).await;
+    publish(&docker, REPO, "1.27", &from_docker).await;
+    publish(&ghcr, REPO, "1.27", &from_ghcr).await;
+    publish(&docker, "library/alias", "x", &from_docker).await;
+    publish(&docker, "library/alias", "y", &from_ghcr).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = RoutingConfig {
+        upstreams: vec![
+            Upstream::new("docker.io", docker.uri()),
+            Upstream::new("ghcr.io", ghcr.uri()),
+        ],
+        probe_timeout: Duration::from_secs(5),
+        ..Default::default()
+    };
+    let state = Arc::new(AppState::new(config, dir.path()));
+    let client = build_router_shared(state.clone());
+    let admin = build_admin_router(state, TOKEN);
+    for ns in ["docker.io", "ghcr.io"] {
+        assert_eq!(
+            get_status(&client, &format!("/v2/{REPO}/manifests/1.27?ns={ns}")).await,
+            StatusCode::OK,
+            "{ns}"
+        );
+    }
+
+    assert_eq!(
+        deny_tag(&admin, &format!("{REPO}:1.27"), false).await.0,
+        StatusCode::OK
+    );
+    for digest in [&from_docker.manifest_digest, &from_ghcr.manifest_digest] {
+        assert_eq!(
+            get_status(
+                &client,
+                &format!("/v2/library/alias/manifests/{digest}?ns=docker.io")
+            )
+            .await,
+            StatusCode::FORBIDDEN,
+            "{digest}"
+        );
+    }
+    // 画面の一覧は、どの上流のタグかを示す
+    let (_, _, body) = send(&admin, "GET", "/admin/api/images", Some(TOKEN), None).await;
+    let list: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let mut upstreams: Vec<String> = list[0]["upstreams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|u| u.as_str().unwrap().to_string())
+        .collect();
+    upstreams.sort();
+    assert_eq!(upstreams, ["docker.io", "ghcr.io"]);
+}
+
+/// REQ-0069: 上流の内容に sha256 以外のダイジェストが含まれていても、タグの
+/// 拒否は成立する（緊急の停止が、上流の内容次第で使えなくなってはならない）。
+/// sha256 のダイジェストは通常どおり導出して拒否する。
+#[tokio::test]
+async fn tag_denial_succeeds_when_the_index_lists_a_non_sha256_digest() {
+    let server = MockServer::start().await;
+    register_anonymous_v2(&server).await;
+    let child = image("c", "l");
+    let sha512 = format!("sha512:{}", "a".repeat(128));
+    let index = serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.index.v1+json",
+        "manifests": [
+            {"mediaType": "application/vnd.oci.image.manifest.v1+json",
+             "digest": child.manifest_digest, "size": child.manifest.len()},
+            {"mediaType": "application/vnd.oci.image.manifest.v1+json",
+             "digest": sha512, "size": 1},
+        ],
+    })
+    .to_string()
+    .into_bytes();
+    register_manifest(&server, REPO, "1.27", &index).await;
+    publish(&server, "library/alias", "x", &child).await;
+    let apps = build_apps(&server.uri());
+    assert_eq!(
+        get_status(
+            &apps.client,
+            &format!("/v2/{REPO}/manifests/1.27?ns=docker.io")
+        )
+        .await,
+        StatusCode::OK
+    );
+
+    let (status, _) = deny_tag(&apps.admin, &format!("{REPO}:1.27"), false).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        get_status(
+            &apps.client,
+            &format!(
+                "/v2/library/alias/manifests/{}?ns=docker.io",
+                child.manifest_digest
+            )
+        )
+        .await,
+        StatusCode::FORBIDDEN
+    );
 }

@@ -35,6 +35,9 @@ use crate::routing::Upstream;
 
 const IMAGE_LAYOUT_VERSION: &str = "1.0.0";
 
+/// 参照を辿るために読み込むマニフェストの最大の大きさ（バイト）。
+const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
+
 /// 保存領域全体を束ねる。blob の取得・保存（REQ-0010 / REQ-0051 は
 /// `crate::cache` が担う）に加えて、容量に基づく退避（REQ-0023）、
 /// 上流ごとのタグ管理（REQ-0022）、参照されない blob の回収（REQ-0025）を
@@ -418,6 +421,13 @@ impl Layout {
         let Ok(path) = self.blobs.blob_path(manifest_digest) else {
             return ReferencedDigests::default();
         };
+        // マニフェストは小さい（レジストリは 4 MiB 程度で拒否する）。Image Index が
+        // 子として巨大な blob を指していても、それを丸ごと主記憶に載せない
+        // （REQ-0051 の趣旨）。上限を超えるものは、参照を辿れないものとして扱う。
+        match tokio::fs::metadata(&path).await {
+            Ok(meta) if meta.len() <= MAX_MANIFEST_BYTES => {}
+            _ => return ReferencedDigests::default(),
+        }
         let Ok(bytes) = tokio::fs::read(&path).await else {
             return ReferencedDigests::default();
         };
