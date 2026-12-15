@@ -95,7 +95,7 @@ tests/storage.rs      REQ-0020 〜 0029
 tests/conformance.rs  REQ-0030 〜 0036
 tests/ui.rs           REQ-0040 〜 0047
 tests/platform.rs     REQ-0050 〜 0055
-tests/access.rs       REQ-0060 〜 0068
+tests/access.rs       REQ-0060 〜 0073
 ```
 
 テストを実装したら `validate --check-tests` が通るようになる。全テストが揃った時点で `.github/workflows/req-lint.yml` の `--check-tests` を有効化する。

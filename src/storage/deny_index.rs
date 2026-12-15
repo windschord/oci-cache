@@ -1,6 +1,6 @@
-//! 拒否リスト（REQ-0060 〜 REQ-0062）。
+//! 拒否リスト（REQ-0060 〜 REQ-0062 / REQ-0069 〜 REQ-0072）。
 //!
-//! 運用者が登録した、配信してはならないリポジトリ参照とダイジェストの
+//! 運用者が登録した、配信してはならないリポジトリ参照・タグ・ダイジェストの
 //! 一覧。永続化は redb（`<root>/denylist.redb`）で行い、起動時に全件を
 //! 主記憶へ読み込む。取得要求のたびに照合するため、照合は主記憶上の
 //! 集合だけで済ませ、上流へも redb へも問い合わせない（REQ-0010 / 0012
@@ -12,6 +12,12 @@
 //! に失敗した時は主記憶を変えず、呼び出し側へ誤りを返す。これにより
 //! 「応答を返した時点で有効」（REQ-0061）と「再起動後も有効」（REQ-0062）
 //! が食い違わない。
+//!
+//! タグの拒否（`Tag`）は、タグ名そのものに加えて、その時点でタグが指して
+//! いた内容のダイジェストも拒否する（REQ-0070）。後者は「由来」として元の
+//! タグを記録し、タグの解除でまとめて外せるようにする（REQ-0072）。タグの
+//! 登録と導出したダイジェストの登録は 1 回の書き込みにまとめ、途中の状態が
+//! 永続化されない（再起動後に一部だけが有効になる）ようにする。
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -25,9 +31,6 @@ const DENY_TABLE: TableDefinition<&str, &str> = TableDefinition::new("denylist")
 
 /// 理由として受け付ける最大の文字数。
 pub const MAX_REASON_CHARS: usize = 500;
-/// リポジトリ参照として受け付ける最大の長さ（OCI Distribution Specification
-/// の `<name>` は 255 文字まで）。
-const MAX_REPOSITORY_LEN: usize = 255;
 
 /// 拒否の対象の種類。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -39,6 +42,9 @@ pub enum DenyKind {
     /// ダイジェスト（例: `sha256:...`）。どのリポジトリ参照経由でも対象に
     /// なる（blob はリポジトリ間で共有されるため）。
     Digest,
+    /// リポジトリ参照とタグの組（例: `library/nginx:1.27`）。そのタグ名での
+    /// マニフェスト取得が対象になる。
+    Tag,
 }
 
 impl DenyKind {
@@ -46,6 +52,7 @@ impl DenyKind {
         match self {
             DenyKind::Repository => "repository",
             DenyKind::Digest => "digest",
+            DenyKind::Tag => "tag",
         }
     }
 
@@ -53,6 +60,7 @@ impl DenyKind {
         match s {
             "repository" => Some(DenyKind::Repository),
             "digest" => Some(DenyKind::Digest),
+            "tag" => Some(DenyKind::Tag),
             _ => None,
         }
     }
@@ -66,6 +74,11 @@ pub struct DenyEntry {
     pub reason: String,
     /// 登録した時刻（UNIX 時刻の秒）。
     pub registered_at: u64,
+    /// 運用者が直接登録した対象か（`false` は、タグの拒否から導出しただけ）。
+    pub manual: bool,
+    /// この対象を拒否している理由となるタグ（`リポジトリ:タグ`）。ダイジェスト
+    /// だけが持つ。空でなければ、タグの解除で一緒に外れる（REQ-0072）。
+    pub sources: Vec<String>,
 }
 
 /// 登録・解除で起こりうる誤り。
@@ -75,6 +88,11 @@ pub enum DenyError {
     InvalidValue(&'static str),
     #[error("理由は {MAX_REASON_CHARS} 文字以内にしてください")]
     ReasonTooLong,
+    /// タグの拒否に由来するだけのダイジェストを、単独では解除できない
+    /// （タグの解除で外れる）。解除の取りこぼしを避けるため、黙って部分的
+    /// に外すことはしない。
+    #[error("このダイジェストは次のタグの拒否に由来します（{0}）。タグの拒否を解除してください")]
+    DerivedFromTag(String),
     #[error("拒否リストの保存に失敗しました: {0}")]
     Storage(#[from] redb::Error),
     /// 保存済みの行を解釈できない。読み飛ばすと、その対象の配信が気付かない
@@ -83,10 +101,26 @@ pub enum DenyError {
     Corrupt(String),
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Serialize, Deserialize)]
 struct StoredValue {
     reason: String,
     registered_at: u64,
+    /// 以前の版が保存した行（このフィールドが無い）は、運用者が直接登録した
+    /// ものとして読む。
+    #[serde(default = "default_true")]
+    manual: bool,
+    #[serde(default)]
+    sources: Vec<String>,
+}
+
+/// 1 回の書き込みにまとめる変更。
+enum Change {
+    Put(DenyEntry),
+    Delete(DenyKind, String),
 }
 
 pub struct DenyIndex {
@@ -128,6 +162,8 @@ impl DenyIndex {
                         value: target.to_string(),
                         reason: stored.reason,
                         registered_at: stored.registered_at,
+                        manual: stored.manual,
+                        sources: stored.sources,
                     },
                 );
             }
@@ -147,6 +183,11 @@ impl DenyIndex {
     /// `digest` が拒否されているか（主記憶のみで判定する）。
     pub fn is_digest_denied(&self, digest: &str) -> bool {
         self.contains(DenyKind::Digest, digest)
+    }
+
+    /// `repository` の `tag` が拒否されているか（主記憶のみで判定する）。
+    pub fn is_tag_denied(&self, repository: &str, tag: &str) -> bool {
+        self.contains(DenyKind::Tag, &tag_ref(repository, tag))
     }
 
     fn contains(&self, kind: DenyKind, value: &str) -> bool {
@@ -174,75 +215,245 @@ impl DenyIndex {
         all
     }
 
-    /// 登録する。同じ対象が既にあれば理由を更新する（登録時刻は保つ）。
+    /// 運用者が直接登録する。同じ対象が既にあれば理由を更新する（登録時刻は
+    /// 保つ）。`Tag` はタグ名だけを登録する（導出したダイジェストを伴う
+    /// 登録は [`DenyIndex::add_tag`]）。
     pub fn add(&self, kind: DenyKind, value: &str, reason: &str) -> Result<DenyEntry, DenyError> {
         validate_value(kind, value)?;
-        if reason.chars().count() > MAX_REASON_CHARS {
-            return Err(DenyError::ReasonTooLong);
-        }
-        // 登録・解除を直列にし、永続化と主記憶の反映の間に他の登録・解除を
-        // 挟まないようにする。照合（読み取り）は、この間も待たせない。
-        let _writer = self.writer.lock().expect("拒否リストのロックが汚染された");
-        let registered_at = self
-            .entries
-            .read()
-            .expect("拒否リストのロックが汚染された")
-            .get(&(kind, value.to_string()))
-            .map(|e| e.registered_at)
-            .unwrap_or_else(now_secs);
-        let stored = serde_json::to_string(&StoredValue {
-            reason: reason.to_string(),
-            registered_at,
-        })
-        .expect("StoredValue は直列化できる");
-        let key = format!("{}:{}", kind.as_str(), value);
-        let write_txn = self.db.begin_write().map_err(redb::Error::from)?;
-        {
-            let mut table = write_txn
-                .open_table(DENY_TABLE)
-                .map_err(redb::Error::from)?;
-            table
-                .insert(key.as_str(), stored.as_str())
-                .map_err(redb::Error::from)?;
-        }
-        write_txn.commit().map_err(redb::Error::from)?;
-
-        let entry = DenyEntry {
-            kind,
-            value: value.to_string(),
-            reason: reason.to_string(),
-            registered_at,
-        };
-        // 永続化に成功してから、書き込みロックを一瞬だけ取って反映する。成功を
-        // 返すより前なので、REQ-0061（応答の時点以降は有効）は保たれる。
-        self.entries
-            .write()
-            .expect("拒否リストのロックが汚染された")
-            .insert((kind, value.to_string()), entry.clone());
+        validate_reason(reason)?;
+        let _writer = self.lock_writer();
+        let entry = self.manual_entry(kind, value, reason);
+        self.commit(vec![Change::Put(entry.clone())])?;
         Ok(entry)
     }
 
-    /// 解除する。登録されていなければ `Ok(false)`。
-    pub fn remove(&self, kind: DenyKind, value: &str) -> Result<bool, DenyError> {
-        let _writer = self.writer.lock().expect("拒否リストのロックが汚染された");
-        if !self.contains(kind, value) {
+    /// タグ（`repository:tag`）を拒否し、その時点でタグが指していた内容の
+    /// ダイジェスト `digests` も、このタグに由来するものとして拒否する
+    /// （REQ-0070）。1 回の書き込みで行い、途中の状態は永続化されない。
+    pub fn add_tag(
+        &self,
+        repository: &str,
+        tag: &str,
+        digests: &[String],
+        reason: &str,
+    ) -> Result<DenyEntry, DenyError> {
+        let reference = tag_ref(repository, tag);
+        validate_value(DenyKind::Tag, &reference)?;
+        validate_reason(reason)?;
+        for digest in digests {
+            validate_value(DenyKind::Digest, digest)?;
+        }
+        let _writer = self.lock_writer();
+        let tag_entry = self.manual_entry(DenyKind::Tag, &reference, reason);
+        let mut changes = vec![Change::Put(tag_entry.clone())];
+        changes.extend(self.derive_changes(&reference, digests));
+        self.commit(changes)?;
+        Ok(tag_entry)
+    }
+
+    /// 既に拒否されているタグ（`repository:tag`）に、`digests` を由来として加える。
+    /// 取得している間にタグが拒否され、その要求が解決した内容を止めるために使う。
+    /// タグが拒否されていなければ何もせず `Ok(false)`。
+    pub fn extend_tag(
+        &self,
+        repository: &str,
+        tag: &str,
+        digests: &[String],
+    ) -> Result<bool, DenyError> {
+        let reference = tag_ref(repository, tag);
+        for digest in digests {
+            validate_value(DenyKind::Digest, digest)?;
+        }
+        let _writer = self.lock_writer();
+        if self.get(DenyKind::Tag, &reference).is_none() {
             return Ok(false);
         }
-        let key = format!("{}:{}", kind.as_str(), value);
+        self.commit(self.derive_changes(&reference, digests))?;
+        Ok(true)
+    }
+
+    /// `digests` を、タグ `reference` に由来するものとして拒否する変更を作る。既に
+    /// 拒否されているものには由来を加える。由来だけの行の理由は、現在の由来から
+    /// 組み立てる（解除されたタグの名前を残さない）。
+    fn derive_changes(&self, reference: &str, digests: &[String]) -> Vec<Change> {
+        let now = now_secs();
+        digests
+            .iter()
+            .map(|digest| {
+                let mut entry = self
+                    .get(DenyKind::Digest, digest)
+                    .unwrap_or_else(|| DenyEntry {
+                        kind: DenyKind::Digest,
+                        value: digest.clone(),
+                        reason: String::new(),
+                        registered_at: now,
+                        manual: false,
+                        sources: Vec::new(),
+                    });
+                if !entry.sources.iter().any(|s| s == reference) {
+                    entry.sources.push(reference.to_string());
+                }
+                if !entry.manual {
+                    entry.reason = derived_reason(&entry.sources);
+                }
+                Change::Put(entry)
+            })
+            .collect()
+    }
+
+    /// 解除する。登録されていなければ `Ok(false)`。
+    ///
+    /// - `Tag`: タグ名と、このタグだけに由来するダイジェストをまとめて外す。
+    ///   他のタグや運用者の直接登録でも拒否しているダイジェストは残す。
+    /// - `Digest`: タグの拒否に由来するだけのものは外せない
+    ///   （[`DenyError::DerivedFromTag`]）。運用者の直接登録でもあり、かつ
+    ///   タグにも由来するものは、直接登録の分だけを外して拒否は続ける。
+    pub fn remove(&self, kind: DenyKind, value: &str) -> Result<bool, DenyError> {
+        let _writer = self.lock_writer();
+        let Some(existing) = self.get(kind, value) else {
+            return Ok(false);
+        };
+        let mut changes = Vec::new();
+        match kind {
+            DenyKind::Repository => changes.push(Change::Delete(kind, value.to_string())),
+            DenyKind::Digest => {
+                if existing.sources.is_empty() {
+                    changes.push(Change::Delete(kind, value.to_string()));
+                } else if existing.manual {
+                    // 直接登録の理由は外れるので、由来だけの理由に改める
+                    changes.push(Change::Put(DenyEntry {
+                        manual: false,
+                        reason: derived_reason(&existing.sources),
+                        ..existing
+                    }));
+                } else {
+                    return Err(DenyError::DerivedFromTag(existing.sources.join(", ")));
+                }
+            }
+            DenyKind::Tag => {
+                changes.push(Change::Delete(kind, value.to_string()));
+                let derived: Vec<DenyEntry> = self
+                    .entries
+                    .read()
+                    .expect("拒否リストのロックが汚染された")
+                    .values()
+                    .filter(|e| e.kind == DenyKind::Digest && e.sources.iter().any(|s| s == value))
+                    .cloned()
+                    .collect();
+                for mut entry in derived {
+                    entry.sources.retain(|s| s != value);
+                    if entry.sources.is_empty() && !entry.manual {
+                        changes.push(Change::Delete(DenyKind::Digest, entry.value));
+                    } else {
+                        if !entry.manual {
+                            entry.reason = derived_reason(&entry.sources);
+                        }
+                        changes.push(Change::Put(entry));
+                    }
+                }
+            }
+        }
+        self.commit(changes)?;
+        Ok(true)
+    }
+
+    fn lock_writer(&self) -> std::sync::MutexGuard<'_, ()> {
+        // 登録・解除を直列にし、永続化と主記憶の反映の間に他の登録・解除を
+        // 挟まないようにする。照合（読み取り）は、この間も待たせない。
+        self.writer.lock().expect("拒否リストのロックが汚染された")
+    }
+
+    fn get(&self, kind: DenyKind, value: &str) -> Option<DenyEntry> {
+        self.entries
+            .read()
+            .expect("拒否リストのロックが汚染された")
+            .get(&(kind, value.to_string()))
+            .cloned()
+    }
+
+    /// 運用者が直接登録する 1 件を作る。既にあれば登録時刻と由来を引き継ぐ。
+    fn manual_entry(&self, kind: DenyKind, value: &str, reason: &str) -> DenyEntry {
+        let existing = self.get(kind, value);
+        DenyEntry {
+            kind,
+            value: value.to_string(),
+            reason: reason.to_string(),
+            registered_at: existing
+                .as_ref()
+                .map(|e| e.registered_at)
+                .unwrap_or_else(now_secs),
+            manual: true,
+            sources: existing.map(|e| e.sources).unwrap_or_default(),
+        }
+    }
+
+    /// 変更を 1 回の書き込みで永続化し、成功してから主記憶へ反映する。成功を
+    /// 返すより前なので、REQ-0061（応答の時点以降は有効）は保たれる。
+    /// 呼び出し側は `writer` を持っていること。
+    fn commit(&self, changes: Vec<Change>) -> Result<(), DenyError> {
         let write_txn = self.db.begin_write().map_err(redb::Error::from)?;
         {
             let mut table = write_txn
                 .open_table(DENY_TABLE)
                 .map_err(redb::Error::from)?;
-            table.remove(key.as_str()).map_err(redb::Error::from)?;
+            for change in &changes {
+                match change {
+                    Change::Put(entry) => {
+                        let stored = serde_json::to_string(&StoredValue {
+                            reason: entry.reason.clone(),
+                            registered_at: entry.registered_at,
+                            manual: entry.manual,
+                            sources: entry.sources.clone(),
+                        })
+                        .expect("StoredValue は直列化できる");
+                        let key = format!("{}:{}", entry.kind.as_str(), entry.value);
+                        table
+                            .insert(key.as_str(), stored.as_str())
+                            .map_err(redb::Error::from)?;
+                    }
+                    Change::Delete(kind, value) => {
+                        let key = format!("{}:{}", kind.as_str(), value);
+                        table.remove(key.as_str()).map_err(redb::Error::from)?;
+                    }
+                }
+            }
         }
         write_txn.commit().map_err(redb::Error::from)?;
-        self.entries
+
+        // 永続化に成功してから、書き込みロックを一瞬だけ取って反映する。
+        let mut entries = self
+            .entries
             .write()
-            .expect("拒否リストのロックが汚染された")
-            .remove(&(kind, value.to_string()));
-        Ok(true)
+            .expect("拒否リストのロックが汚染された");
+        for change in changes {
+            match change {
+                Change::Put(entry) => {
+                    entries.insert((entry.kind, entry.value.clone()), entry);
+                }
+                Change::Delete(kind, value) => {
+                    entries.remove(&(kind, value));
+                }
+            }
+        }
+        Ok(())
     }
+}
+
+/// タグの拒否に由来するだけのダイジェストの理由。現在の由来から組み立てる。
+fn derived_reason(sources: &[String]) -> String {
+    format!("{} の拒否に由来", sources.join(", "))
+}
+
+/// `リポジトリ参照:タグ`。拒否リストでのタグの表記。
+pub fn tag_ref(repository: &str, tag: &str) -> String {
+    format!("{repository}:{tag}")
+}
+
+fn validate_reason(reason: &str) -> Result<(), DenyError> {
+    if reason.chars().count() > MAX_REASON_CHARS {
+        return Err(DenyError::ReasonTooLong);
+    }
+    Ok(())
 }
 
 fn now_secs() -> u64 {
@@ -266,26 +477,33 @@ pub fn validate_value(kind: DenyKind, value: &str) -> Result<(), DenyError> {
                 ))
             }
         }
-        DenyKind::Repository => {
-            // OCI Distribution Specification の `<name>`:
-            //   [a-z0-9]+((\.|_|__|-+)[a-z0-9]+)*(/[a-z0-9]+((\.|_|__|-+)[a-z0-9]+)*)*
-            // 厳密な正規表現ではなく、使える文字と区切りの位置だけを見る。
-            let valid_chars = value
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-/".contains(&b));
-            let valid_shape = !value.is_empty()
-                && value.len() <= MAX_REPOSITORY_LEN
-                && !value.starts_with(['/', '.', '_', '-'])
-                && !value.ends_with(['/', '.', '_', '-'])
-                && !value.contains("//");
-            if valid_chars && valid_shape {
+        DenyKind::Repository => validate_repository(value),
+        DenyKind::Tag => {
+            // タグ名は `:` を含まないので、最後の `:` で分ければ一意に戻せる。
+            let (repository, tag) = value.rsplit_once(':').ok_or(DenyError::InvalidValue(
+                "タグは リポジトリ参照:タグ の形で指定してください",
+            ))?;
+            validate_repository(repository)?;
+            if crate::names::is_valid_tag(tag) {
                 Ok(())
             } else {
                 Err(DenyError::InvalidValue(
-                    "リポジトリ参照は小文字英数字と . _ - / だけで、255 文字以内にしてください",
+                    "タグは英数字と . _ - だけで、128 文字以内にしてください",
                 ))
             }
         }
+    }
+}
+
+/// 取得要求が通る形式（`crate::names`）と同じものだけを受け付ける。要求の経路で
+/// 退けられる形式（`a/./b` など）を登録して「止めたつもり」になることを避ける。
+fn validate_repository(value: &str) -> Result<(), DenyError> {
+    if crate::names::is_valid_repository_name(value) {
+        Ok(())
+    } else {
+        Err(DenyError::InvalidValue(
+            "リポジトリ参照は OCI の文法（小文字英数字と . _ - を区切りとし、/ で階層を分ける）で、255 文字以内にしてください",
+        ))
     }
 }
 
@@ -429,6 +647,196 @@ mod tests {
         }
         assert_eq!(reader.join().unwrap(), (true, false, 1));
         drop(held);
+    }
+
+    #[test]
+    fn tag_denial_carries_derived_digests_and_lifts_them_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = DenyIndex::open(dir.path().join("denylist.redb")).unwrap();
+        index
+            .add_tag("library/nginx", "1.27", &[digest('a'), digest('b')], "理由")
+            .unwrap();
+        assert!(index.is_tag_denied("library/nginx", "1.27"));
+        assert!(!index.is_tag_denied("library/nginx", "1.28"));
+        assert!(!index.is_tag_denied("library/other", "1.27"));
+        assert!(index.is_digest_denied(&digest('a')));
+        let derived = index
+            .list()
+            .into_iter()
+            .find(|e| e.value == digest('a'))
+            .unwrap();
+        assert!(!derived.manual);
+        assert_eq!(derived.sources, vec!["library/nginx:1.27".to_string()]);
+
+        assert!(index.remove(DenyKind::Tag, "library/nginx:1.27").unwrap());
+        assert!(!index.is_tag_denied("library/nginx", "1.27"));
+        assert!(!index.is_digest_denied(&digest('a')));
+        assert!(index.list().is_empty());
+        assert!(!index.remove(DenyKind::Tag, "library/nginx:1.27").unwrap());
+    }
+
+    #[test]
+    fn digest_shared_by_two_tags_stays_until_both_are_lifted() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = DenyIndex::open(dir.path().join("denylist.redb")).unwrap();
+        index.add_tag("a/b", "x", &[digest('a')], "").unwrap();
+        index.add_tag("a/b", "y", &[digest('a')], "").unwrap();
+        index.remove(DenyKind::Tag, "a/b:x").unwrap();
+        assert!(index.is_digest_denied(&digest('a')));
+        index.remove(DenyKind::Tag, "a/b:y").unwrap();
+        assert!(!index.is_digest_denied(&digest('a')));
+    }
+
+    #[test]
+    fn manually_registered_digest_outlives_the_tag_and_derived_one_cannot_be_lifted_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = DenyIndex::open(dir.path().join("denylist.redb")).unwrap();
+        index.add_tag("a/b", "x", &[digest('a')], "").unwrap();
+        // タグに由来するだけの間は、単独では解除できない
+        assert!(matches!(
+            index.remove(DenyKind::Digest, &digest('a')),
+            Err(DenyError::DerivedFromTag(_))
+        ));
+        assert!(index.is_digest_denied(&digest('a')));
+        // 運用者が直接登録すると、タグを解除しても残る
+        index.add(DenyKind::Digest, &digest('a'), "直接").unwrap();
+        index.remove(DenyKind::Tag, "a/b:x").unwrap();
+        assert!(index.is_digest_denied(&digest('a')));
+        // 直接登録の分は解除できる
+        assert!(index.remove(DenyKind::Digest, &digest('a')).unwrap());
+        assert!(!index.is_digest_denied(&digest('a')));
+    }
+
+    #[test]
+    fn tag_entries_and_provenance_survive_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("denylist.redb");
+        {
+            let index = DenyIndex::open(&path).unwrap();
+            index.add_tag("a/b", "x", &[digest('a')], "理由").unwrap();
+        }
+        let index = DenyIndex::open(&path).unwrap();
+        assert!(index.is_tag_denied("a/b", "x"));
+        assert!(matches!(
+            index.remove(DenyKind::Digest, &digest('a')),
+            Err(DenyError::DerivedFromTag(_))
+        ));
+        index.remove(DenyKind::Tag, "a/b:x").unwrap();
+        assert!(index.list().is_empty());
+    }
+
+    /// 由来を記録する前の版が保存した行（`manual` / `sources` が無い）は、運用者が
+    /// 直接登録したものとして読む。
+    #[test]
+    fn rows_saved_before_provenance_are_read_as_manual() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("denylist.redb");
+        {
+            let db = Database::create(&path).unwrap();
+            let txn = db.begin_write().unwrap();
+            {
+                let mut table = txn.open_table(DENY_TABLE).unwrap();
+                table
+                    .insert(
+                        "repository:library/nginx",
+                        r#"{"reason":"旧","registered_at":7}"#,
+                    )
+                    .unwrap();
+            }
+            txn.commit().unwrap();
+        }
+        let index = DenyIndex::open(&path).unwrap();
+        let entry = index.list().remove(0);
+        assert!(entry.manual);
+        assert!(entry.sources.is_empty());
+        assert_eq!(entry.registered_at, 7);
+    }
+
+    /// タグに由来するだけの行の理由は、現在の由来から組み立てる。解除したタグの名前や、
+    /// 外した直接登録の理由を残さない。
+    #[test]
+    fn derived_reason_follows_the_remaining_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = DenyIndex::open(dir.path().join("denylist.redb")).unwrap();
+        let reason_of = |index: &DenyIndex| {
+            index
+                .list()
+                .into_iter()
+                .find(|e| e.value == digest('a'))
+                .map(|e| e.reason)
+        };
+        index.add_tag("a/b", "x", &[digest('a')], "").unwrap();
+        index.add_tag("a/b", "y", &[digest('a')], "").unwrap();
+        index.remove(DenyKind::Tag, "a/b:x").unwrap();
+        let reason = reason_of(&index).unwrap();
+        assert!(
+            reason.contains("a/b:y") && !reason.contains("a/b:x"),
+            "{reason}"
+        );
+
+        // 直接登録の理由は、直接登録が有効な間だけ保つ
+        index
+            .add(DenyKind::Digest, &digest('a'), "運用者の理由")
+            .unwrap();
+        assert_eq!(reason_of(&index).unwrap(), "運用者の理由");
+        index.remove(DenyKind::Digest, &digest('a')).unwrap();
+        let reason = reason_of(&index).unwrap();
+        assert!(
+            !reason.contains("運用者の理由") && reason.contains("a/b:y"),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn extend_tag_adds_digests_only_to_a_denied_tag() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = DenyIndex::open(dir.path().join("denylist.redb")).unwrap();
+        // 拒否されていないタグには加えない
+        assert!(!index.extend_tag("a/b", "x", &[digest('a')]).unwrap());
+        assert!(!index.is_digest_denied(&digest('a')));
+
+        index.add_tag("a/b", "x", &[digest('b')], "").unwrap();
+        assert!(index.extend_tag("a/b", "x", &[digest('a')]).unwrap());
+        assert!(index.is_digest_denied(&digest('a')));
+        // タグの解除で、後から加えた分も外れる
+        index.remove(DenyKind::Tag, "a/b:x").unwrap();
+        assert!(index.list().is_empty());
+        assert!(matches!(
+            index.extend_tag("a/b", "x", &["sha256:xyz".to_string()]),
+            Err(DenyError::InvalidValue(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_malformed_tags() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = DenyIndex::open(dir.path().join("denylist.redb")).unwrap();
+        for (repository, tag) in [
+            ("a/b", ""),
+            ("a/b", "-x"),
+            ("a/b", ".x"),
+            ("a/b", "x y"),
+            ("a/b", "x:y"),
+            ("A/b", "x"),
+            ("", "x"),
+        ] {
+            assert!(
+                matches!(
+                    index.add_tag(repository, tag, &[], ""),
+                    Err(DenyError::InvalidValue(_))
+                ),
+                "{repository}:{tag}"
+            );
+        }
+        assert!(matches!(
+            index.add_tag("a/b", "x", &["sha256:xyz".to_string()], ""),
+            Err(DenyError::InvalidValue(_))
+        ));
+        // 不正な導出ダイジェストを含む登録は、タグ名も含めて何も残さない
+        assert!(index.list().is_empty());
+        assert!(index.add_tag("a/b", &"x".repeat(128), &[], "").is_ok());
+        assert!(index.add_tag("a/b", &"x".repeat(129), &[], "").is_err());
+        assert!(index.add_tag("a/b", "_ok-1.2", &[], "").is_ok());
     }
 
     #[test]

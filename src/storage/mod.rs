@@ -22,7 +22,7 @@ mod deny_index;
 mod tag_index;
 
 pub use access_index::AccessIndex;
-pub use deny_index::{DenyEntry, DenyError, DenyIndex, DenyKind};
+pub use deny_index::{tag_ref, validate_value, DenyEntry, DenyError, DenyIndex, DenyKind};
 pub use tag_index::TagIndex;
 
 use std::collections::HashSet;
@@ -34,6 +34,9 @@ use crate::cache::{BlobCache, BlobFetchError, OciBlobSource};
 use crate::routing::Upstream;
 
 const IMAGE_LAYOUT_VERSION: &str = "1.0.0";
+
+/// 参照を辿るために読み込むマニフェストの最大の大きさ（バイト）。
+const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 
 /// 保存領域全体を束ねる。blob の取得・保存（REQ-0010 / REQ-0051 は
 /// `crate::cache` が担う）に加えて、容量に基づく退避（REQ-0023）、
@@ -207,7 +210,30 @@ impl Layout {
         tag: &str,
         digest: &str,
     ) -> Result<(), BlobFetchError> {
+        self.put_tag_unless(upstream_id, repository, tag, digest, || false)
+            .await
+            .map(|_| ())
+    }
+
+    /// タグ索引の更新を、他のタグ索引の更新・タグの拒否の登録（[`Layout::lock_tags`]）
+    /// と直列にしたうえで、`denied()` が真なら記録せず `Ok(false)` を返す。
+    ///
+    /// 取得している間にそのタグが拒否された要求が、拒否の登録の後でタグ索引を新しい
+    /// 内容へ更新してしまうと、拒否の登録が導出したダイジェストに、その新しい内容が
+    /// 含まれない。判定と記録を同じ排他の中で行い、登録の前なら登録が新しい内容を
+    /// 読み、後なら記録しないことで、どちらの順でも取りこぼさない（REQ-0070）。
+    pub async fn put_tag_unless(
+        &self,
+        upstream_id: &str,
+        repository: &str,
+        tag: &str,
+        digest: &str,
+        denied: impl FnOnce() -> bool,
+    ) -> Result<bool, BlobFetchError> {
         let _guard = self.tag_write_lock.lock().await;
+        if denied() {
+            return Ok(false);
+        }
         let index = self.tag_index(upstream_id)?;
         let previous = index
             .put(repository, tag, digest)
@@ -216,7 +242,13 @@ impl Layout {
         if previous.is_some() {
             self.collect_garbage().await?;
         }
-        Ok(())
+        Ok(true)
+    }
+
+    /// タグ索引の更新と直列にするための排他。タグの拒否の登録は、これを持った
+    /// まま「タグが指す内容を読む → 拒否を確定する」を行う（[`Layout::put_tag_unless`]）。
+    pub async fn lock_tags(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.tag_write_lock.lock().await
     }
 
     pub async fn remove_tag(
@@ -307,6 +339,63 @@ impl Layout {
         Ok(entries)
     }
 
+    /// `repository:tag` が指す内容を、どの上流に記録されたものも合わせて辿る
+    /// （REQ-0070 / REQ-0071 のタグ拒否が、止めるダイジェストを導出するのに
+    /// 使う）。どの上流にも記録が無ければ `None`。
+    ///
+    /// マニフェスト（Image Index とその子を含む）と、config・layers を分けて
+    /// 返す。後者は他のイメージと共有されやすく、止めると巻き添えが出る
+    /// ため、呼び出し側が止めるかどうかを選べるようにする。保存済みの
+    /// マニフェストを読めなかった場合は、そこから先を辿れないだけで、
+    /// 辿れた分を返す。
+    pub async fn tag_contents(
+        &self,
+        repository: &str,
+        tag: &str,
+    ) -> Result<Option<TagContents>, BlobFetchError> {
+        let mut roots = Vec::new();
+        for upstream_id in self.list_upstream_ids().await? {
+            if let Some(digest) = self
+                .tag_index(&upstream_id)?
+                .get(repository, tag)
+                .await
+                .map_err(BlobFetchError::Io)?
+            {
+                roots.push(digest);
+            }
+        }
+        if roots.is_empty() {
+            return Ok(None);
+        }
+        let mut manifests = std::collections::BTreeSet::new();
+        let mut blobs = std::collections::BTreeSet::new();
+        let mut queue = Vec::new();
+        for root in roots {
+            if manifests.insert(root.clone()) {
+                queue.push(root);
+            }
+        }
+        while let Some(digest) = queue.pop() {
+            // タグから導出する範囲だけに、読み込みの上限を掛ける。
+            let referenced = self
+                .referenced_digests(&digest, Some(MAX_MANIFEST_BYTES))
+                .await;
+            blobs.extend(referenced.leaves);
+            for child in referenced.children {
+                if manifests.insert(child.clone()) {
+                    queue.push(child);
+                }
+            }
+        }
+        // マニフェストと config・layers が同じダイジェストになることは
+        // ないが、万一重なっても、止める範囲を広げないよう前者を優先する。
+        blobs.retain(|digest| !manifests.contains(digest));
+        Ok(Some(TagContents {
+            manifests: manifests.into_iter().collect(),
+            blobs: blobs.into_iter().collect(),
+        }))
+    }
+
     /// 現在どの上流のどのタグからも（直接・間接に）辿れるダイジェストの集合。
     ///
     /// タグが直接指すダイジェストだけでなく、そこから `referenced_digests`
@@ -333,7 +422,8 @@ impl Layout {
         }
 
         while let Some(digest) = queue.pop() {
-            let referenced = self.referenced_digests(&digest).await;
+            // GC は上限を掛けない。読み飛ばすと、その子が未参照に見えて回収される。
+            let referenced = self.referenced_digests(&digest, None).await;
             // config・layers はマニフェストが指す葉であり、OCI の仕様上
             // それ自体がさらに他の blob を参照することは無いため、live へ
             // 加えるだけでキューには積まない。積んでしまうと、次の周回で
@@ -360,10 +450,24 @@ impl Layout {
     /// マニフェストの内容が参照するダイジェストを、キューに積んでよいか
     /// どうかで分けて返す。読めない・解釈できない場合は両方とも空
     /// （そのマニフェスト自身は呼び出し元が既に live 集合へ加えている）。
-    async fn referenced_digests(&self, manifest_digest: &str) -> ReferencedDigests {
+    async fn referenced_digests(
+        &self,
+        manifest_digest: &str,
+        max_bytes: Option<u64>,
+    ) -> ReferencedDigests {
         let Ok(path) = self.blobs.blob_path(manifest_digest) else {
             return ReferencedDigests::default();
         };
+        // マニフェストは小さい（レジストリは 4 MiB 程度で拒否する）。Image Index が
+        // 子として巨大な blob を指していても、それを丸ごと主記憶に載せない
+        // （REQ-0051 の趣旨）。上限を超えるものは、参照を辿れないものとして扱う。
+        // 上限を掛けるのは、辿れなくても害の小さい呼び出し（拒否の導出）だけ。
+        if let Some(max_bytes) = max_bytes {
+            match tokio::fs::metadata(&path).await {
+                Ok(meta) if meta.len() <= max_bytes => {}
+                _ => return ReferencedDigests::default(),
+            }
+        }
         let Ok(bytes) = tokio::fs::read(&path).await else {
             return ReferencedDigests::default();
         };
@@ -407,6 +511,15 @@ impl Layout {
 struct ReferencedDigests {
     leaves: Vec<String>,
     children: Vec<String>,
+}
+
+/// [`Layout::tag_contents`] の戻り値。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TagContents {
+    /// タグが指すマニフェスト。Image Index なら、その子マニフェストも含む。
+    pub manifests: Vec<String>,
+    /// マニフェストが指す config と layers。
+    pub blobs: Vec<String>,
 }
 
 /// 保存済みのリポジトリ参照・タグ1件（REQ-0040 / REQ-0041）。

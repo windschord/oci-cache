@@ -191,3 +191,127 @@ requirements:
     verification:
       - kind: test
         ref: tests/access.rs::admin_ui_offers_denylist_controls
+
+  - id: REQ-0069
+    title: タグを指定した拒否
+    statement: 運用者がキャッシュ済みのイメージのリポジトリ参照とタグを指定して拒否リストへ登録した時、システムはそのタグ名でのマニフェスト取得要求に、保存済みの内容が保持期限内であっても内容を返さず、上流レジストリへも問い合わせずに HTTP 403 Forbidden を返さなければならない。キャッシュにないタグ、および形式が正しくないタグは登録を受け付けない
+    type: functional
+    status: active
+    priority: must
+    stories: [US-007]
+    depends_on: [REQ-0060]
+    terms: [拒否リスト]
+    tags: [security, ui]
+    design_refs: [https://github.com/windschord/oci-cache/pull/25]
+    rationale:
+      why: 運用者が配信を止めたいのは「このイメージのこのタグ」であり、ダイジェストは運用者が普段意識する単位ではない。ダイジェストを調べて登録させる方式では、緊急時に操作を誤り、止めたつもりのタグが配信され続ける。タグ名そのものを拒否し、指す先が後から変わっても拒否を続けることで、運用者の認識と動作が一致する。キャッシュ済みのタグに限るのは、導出に上流への問い合わせが要らないようにするため
+      source: 2026-12-15 運用者の指示（Issue 22。選択したイメージと、ブロックしたいタグを指定する形にしてほしい。既定案で進めるという確認あり）
+      decided_at: 2026-12-15
+      alternatives_rejected:
+        - 運用者がダイジェストを一覧から選んで登録する方式（ダイジェストは運用者の認識の単位ではない）
+        - 未取得のタグも上流へ問い合わせて導出する方式（拒否の操作が上流へ要求を起こす）
+    verification:
+      - kind: test
+        ref: tests/access.rs::denied_tag_is_not_served_even_when_cached
+      - kind: test
+        ref: tests/access.rs::tag_that_is_not_cached_or_malformed_is_rejected
+      - kind: test
+        ref: tests/access.rs::denied_tag_stays_denied_after_it_points_elsewhere
+      - kind: test
+        ref: tests/access.rs::tag_denial_covers_sha512_and_skips_unsupported_digests
+      - kind: test
+        ref: tests/access.rs::tag_denied_while_a_fetch_is_in_flight_denies_what_it_resolved
+
+  - id: REQ-0070
+    title: タグの拒否に伴うマニフェストの拒否
+    statement: 運用者がタグを拒否リストへ登録した時、システムはその時点でそのタグが指しているマニフェスト（マニフェストリストの場合は子のマニフェストを含む）のダイジェストも、そのタグに由来するものとして拒否しなければならない。タグ名と導出したダイジェストは 1 回の書き込みで登録し、途中の状態を永続化してはならず、再起動後も同じ状態を保たなければならない
+    type: functional
+    status: active
+    priority: must
+    stories: [US-007]
+    depends_on: [REQ-0069, REQ-0062]
+    terms: [拒否リスト, ダイジェスト]
+    tags: [security]
+    design_refs: [https://github.com/windschord/oci-cache/pull/25]
+    rationale:
+      why: キャッシュはダイジェスト単位で共有されており、リポジトリ参照やタグ名の照合だけでは、別のリポジトリ参照とダイジェストを指定した取得で、止めたはずの内容が返る（Issue 22）。クライアントは層の名前を知るためにマニフェストを必ず取得するので、マニフェストを止めれば通常の取得は成立しない。マニフェストは他のイメージと共有されることがほとんど無いので、巻き添えも出にくい
+      source: 2026-12-15 運用者の指示（Issue 22 の対策として、タグを指定する形で進める）
+      decided_at: 2026-12-15
+      alternatives_rejected:
+        - ダイジェスト参照のキャッシュ命中時に、保存時のリポジトリ参照との出所を照合する方式（保存の記録構造の変更が大きい）
+    verification:
+      - kind: test
+        ref: tests/access.rs::denying_a_tag_also_denies_its_manifest_digests
+      - kind: test
+        ref: tests/access.rs::denying_an_image_index_tag_denies_its_child_manifests
+      - kind: test
+        ref: tests/access.rs::tag_denial_and_derived_digests_survive_restart
+      - kind: test
+        ref: tests/storage.rs::tag_contents_does_not_read_manifests_larger_than_the_limit
+      - kind: test
+        ref: tests/access.rs::tag_denial_covers_every_upstream_that_holds_the_tag
+
+  - id: REQ-0071
+    title: config と層の拒否は運用者が選んだ時だけ
+    statement: システムはタグの拒否で、そのタグが指す config と層（layer）のダイジェストを、運用者が指定した場合に限って拒否しなければならない。指定しない場合、他のイメージと共有されている層の取得を妨げてはならない
+    type: functional
+    status: active
+    priority: must
+    stories: [US-007]
+    depends_on: [REQ-0070]
+    terms: [拒否リスト, ダイジェスト]
+    tags: [security]
+    design_refs: [https://github.com/windschord/oci-cache/pull/25]
+    rationale:
+      why: 層はベースイメージなどとして他のイメージと共有されることが多く、既定で止めると、運用者が意図していない無関係なイメージの取得が 403 になる。一方、内容そのものを配信してはならない場合（マルウェアなど）は層も止める必要があるので、運用者が選べるようにする
+      source: 2026-12-15 運用者の指示（Issue 22。既定案で進める）
+      decided_at: 2026-12-15
+    verification:
+      - kind: test
+        ref: tests/access.rs::layers_are_denied_only_when_requested
+      - kind: test
+        ref: tests/access.rs::layer_denial_follows_image_index_children
+
+  - id: REQ-0072
+    title: タグの拒否の解除
+    statement: 運用者がタグの拒否を解除した時、システムはそのタグだけに由来する拒否もまとめて解除しなければならない。他のタグの拒否や運用者の直接登録でも拒否されているダイジェストは、拒否を続けなければならない。タグに由来するだけのダイジェストを、タグを解除せずに単独で解除する操作は受け付けてはならない
+    type: functional
+    status: active
+    priority: must
+    stories: [US-007]
+    depends_on: [REQ-0070]
+    terms: [拒否リスト, ダイジェスト]
+    tags: [security]
+    design_refs: [https://github.com/windschord/oci-cache/pull/25]
+    rationale:
+      why: 導出したダイジェストを運用者が個別に外す手間と取りこぼしを避けるため、解除はタグ単位で行えなければならない。同時に、他の登録で止めている内容まで外れると、止めたはずの内容が配信される。単独解除を許すと、タグだけが残ってダイジェストが外れた中途半端な状態になる
+      source: 2026-12-15 運用者の指示（Issue 22。既定案で進める）
+      decided_at: 2026-12-15
+    verification:
+      - kind: test
+        ref: tests/access.rs::lifting_a_tag_denial_keeps_digests_denied_by_other_entries
+      - kind: test
+        ref: tests/access.rs::derived_digest_cannot_be_lifted_on_its_own
+      - kind: test
+        ref: tests/access.rs::lifting_a_direct_digest_denial_keeps_the_tag_derived_denial
+
+  - id: REQ-0073
+    title: イメージとタグを選んで拒否する管理画面
+    statement: 運用者が管理用待ち受けで Web UI を開いた時、システムはキャッシュ済みのイメージとタグの一覧を提示し、選んだタグの拒否と、その解除の操作を提供しなければならない。タグ以外の対象は、運用者が選ぶ操作と分けて提供しなければならない
+    type: functional
+    status: active
+    priority: should
+    stories: [US-007]
+    depends_on: [REQ-0068, REQ-0069]
+    terms: [拒否リスト, 管理用待ち受け]
+    tags: [ui, security]
+    design_refs: [https://github.com/windschord/oci-cache/pull/25]
+    rationale:
+      why: 配信を止める場面は緊急であることが多く、ダイジェストや書式を手で組み立てる手間は操作の遅れと誤りにつながる。キャッシュ済みの中から選べれば、存在しないタグを入力する誤りも避けられる。ダイジェストなどの直接登録は例外的な操作なので、普段の選択操作と分けて誤用を避ける
+      source: 2026-12-15 運用者の指示（Issue 22。選択したイメージと、ブロックしたいタグを指定する形にしてほしい）
+      decided_at: 2026-12-15
+    verification:
+      - kind: test
+        ref: tests/access.rs::admin_images_lists_cached_tags
+      - kind: test
+        ref: tests/access.rs::admin_ui_offers_tag_selection

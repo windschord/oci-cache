@@ -309,7 +309,11 @@ pub(crate) async fn post_refresh(
     // REQ-0060: 拒否リストに登録されたリポジトリ参照は、上流から取り直して
     // 保存することもさせない（認証のない経路から、止めた対象の再取得と
     // 上流への問い合わせを起こせてしまうため）。
-    if state.deny().is_repository_denied(&request.repository) {
+    if state.deny().is_repository_denied(&request.repository)
+        || state
+            .deny()
+            .is_tag_denied(&request.repository, &request.tag)
+    {
         return crate::server::denied_response();
     }
     let key = (
@@ -339,15 +343,32 @@ pub(crate) async fn post_refresh(
             // カタログに反映する。保存自体は force_refresh が既に行って
             // いるため、ここはタグ→ダイジェストの記録だけを更新する
             // （REQ-0040 / REQ-0041）。
-            let _ = state
+            // 取り直している間にこのタグが拒否されていたら、記録せず、解決した内容の
+            // ダイジェストを拒否に加えて止める（REQ-0069 / 0070）。
+            let recorded = state
                 .layout()
-                .put_tag(
+                .put_tag_unless(
                     &request.upstream,
+                    &request.repository,
+                    &request.tag,
+                    &response.digest,
+                    || {
+                        state
+                            .deny()
+                            .is_tag_denied(&request.repository, &request.tag)
+                    },
+                )
+                .await;
+            if matches!(recorded, Ok(false)) {
+                crate::server::deny_resolved_digest(
+                    &state,
                     &request.repository,
                     &request.tag,
                     &response.digest,
                 )
                 .await;
+                return crate::server::denied_response();
+            }
             axum::Json(serde_json::json!({ "digest": response.digest })).into_response()
         }
         Err(_) => StatusCode::BAD_GATEWAY.into_response(),

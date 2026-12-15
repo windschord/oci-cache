@@ -405,6 +405,70 @@ async fn gc_preserves_layers_referenced_through_image_index() {
     );
 }
 
+/// 4 MiB を超える Image Index（正常な内容だが、注釈で大きくしたもの）と、その子。
+async fn store_oversized_index(layout: &Layout) -> (String, String) {
+    let child = serde_json::to_vec(&serde_json::json!({
+        "schemaVersion": 2,
+        "config": {"digest": digest_of(b"c"), "mediaType": "x", "size": 0},
+        "layers": [],
+    }))
+    .unwrap();
+    let child_digest = digest_of(&child);
+    let index = serde_json::to_vec(&serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.index.v1+json",
+        "annotations": {"padding": "a".repeat(5 * 1024 * 1024)},
+        "manifests": [{"digest": child_digest, "mediaType": "application/vnd.oci.image.manifest.v1+json", "size": 0}],
+    }))
+    .unwrap();
+    let index_digest = digest_of(&index);
+    layout.store_blob(&child_digest, &child).await.unwrap();
+    layout.store_blob(&index_digest, &index).await.unwrap();
+    layout
+        .put_tag("docker.io", "library/big", "1", &index_digest)
+        .await
+        .unwrap();
+    (index_digest, child_digest)
+}
+
+/// REQ-0025: 拒否の導出のために掛ける読み込みの上限（4 MiB）は、GC には掛けない。
+/// 掛けると、上限を超える正常な Image Index の子が未参照に見えて回収される。
+#[tokio::test]
+async fn gc_still_follows_an_image_index_larger_than_the_derivation_limit() {
+    let root = tempdir().unwrap();
+    let layout = Layout::new(root.path(), Some(u64::MAX)).unwrap();
+    let (_, child_digest) = store_oversized_index(&layout).await;
+
+    layout.collect_garbage().await.unwrap();
+
+    assert!(
+        root.path()
+            .join("blobs/sha256")
+            .join(child_digest.strip_prefix("sha256:").unwrap())
+            .exists(),
+        "上限を超える Image Index の子が GC で回収された"
+    );
+}
+
+/// REQ-0051 / REQ-0070: タグの拒否のためにタグから内容を辿る時は、巨大なファイルを
+/// 主記憶に載せない。上限を超えるマニフェストは、辿れないものとして扱う
+/// （タグが指すダイジェスト自体は返す）。
+#[tokio::test]
+async fn tag_contents_does_not_read_manifests_larger_than_the_limit() {
+    let root = tempdir().unwrap();
+    let layout = Layout::new(root.path(), Some(u64::MAX)).unwrap();
+    let (index_digest, child_digest) = store_oversized_index(&layout).await;
+
+    let contents = layout
+        .tag_contents("library/big", "1")
+        .await
+        .unwrap()
+        .expect("タグは記録されている");
+    assert_eq!(contents.manifests, vec![index_digest]);
+    assert!(!contents.manifests.contains(&child_digest));
+    assert!(contents.blobs.is_empty());
+}
+
 /// REQ-0022（続き）: タグ索引（`index.json`）が壊れている（解析できない）
 /// 場合、空の索引として黙って読み替えず、エラーとして伝える（CodeRabbit
 /// レビュー指摘: 黙って読み替えると、以降の書き込みが既存のタグ記録を
