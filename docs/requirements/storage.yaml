@@ -87,6 +87,10 @@ requirements:
         ref: tests/storage.rs::tag_referenced_manifest_is_not_evicted
       - kind: test
         ref: tests/storage.rs::eviction_skips_a_blob_referenced_after_it_was_selected
+      - kind: test
+        ref: tests/cache.rs::served_manifest_and_blob_are_recorded_in_the_storage_index
+      - kind: test
+        ref: tests/cache.rs::a_cache_hit_through_the_server_keeps_the_blob_from_eviction
 
   - id: REQ-0024
     title: 取得内容の整合性検証
@@ -189,6 +193,8 @@ requirements:
     verification:
       - kind: test
         ref: tests/storage.rs::evicted_blob_is_refetched_on_demand
+      - kind: test
+        ref: tests/cache.rs::evicted_blob_is_refetched_by_the_server
 
   - id: REQ-0029
     title: マニフェストの整合性検証

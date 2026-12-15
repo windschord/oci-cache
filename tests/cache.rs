@@ -1978,3 +1978,130 @@ async fn expired_tag_manifest_is_served_stale_when_the_refetch_hangs() {
         started.elapsed()
     );
 }
+
+// ---------------------------------------------------------------------------
+// 保存領域（`storage::Layout`）との結線。Issue #14
+//
+// 配信した内容の参照が `Layout` の索引へ記録され、容量による退避が実際の
+// 配信経路で効くことを、HTTP 要求として確かめる。
+// ---------------------------------------------------------------------------
+
+/// 上限を指定して `AppState` を組み立てる。
+fn capped_server_state(root: &std::path::Path, upstream_uri: &str, capacity: u64) -> Arc<AppState> {
+    let config = RoutingConfig {
+        upstreams: vec![Upstream::new("docker.io", upstream_uri.to_string())],
+        probe_timeout: Duration::from_secs(2),
+        ..Default::default()
+    };
+    Arc::new(AppState::new(config, root).with_storage_capacity(capacity))
+}
+
+async fn mount_blob(upstream: &MockServer, content: &[u8]) {
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/v2/{SERVER_REPO}/blobs/{}",
+            digest_of(content)
+        )))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(content.to_vec()))
+        .mount(upstream)
+        .await;
+}
+
+fn blob_uri(content: &[u8]) -> String {
+    format!("/v2/{SERVER_REPO}/blobs/{}", digest_of(content))
+}
+
+/// REQ-0023: 配信したマニフェストと blob の参照が、保存領域の索引に記録される
+/// （記録が無いと容量の合計にも退避の対象にも入らない）。
+#[tokio::test]
+async fn served_manifest_and_blob_are_recorded_in_the_storage_index() {
+    let manifest = server_manifest();
+    let blob = b"layer-bytes".to_vec();
+    let upstream = serving_upstream(&manifest, &blob).await;
+    let dir = tempdir().unwrap();
+    let state = server_state(dir.path(), &upstream.uri(), None);
+    let app = build_router_shared(Arc::clone(&state));
+
+    assert_eq!(
+        server_get(&app, &format!("/v2/{SERVER_REPO}/manifests/latest"))
+            .await
+            .0,
+        axum::http::StatusCode::OK
+    );
+    assert_eq!(
+        server_get(&app, &blob_uri(&blob)).await.0,
+        axum::http::StatusCode::OK
+    );
+
+    assert_eq!(
+        state.layout().stored_bytes(),
+        (manifest.len() + blob.len()) as u64
+    );
+}
+
+/// REQ-0023 / REQ-0028: 上限を超えると、維持管理が最も古い blob を退避し、
+/// 次の要求ではサーバが上流から取得し直して返す。
+#[tokio::test]
+async fn evicted_blob_is_refetched_by_the_server() {
+    let manifest = server_manifest();
+    let (a, b) = (vec![0xAAu8; 100], vec![0xBBu8; 100]);
+    let upstream = serving_upstream(&manifest, &a).await;
+    mount_blob(&upstream, &b).await;
+    let dir = tempdir().unwrap();
+    let state = capped_server_state(dir.path(), &upstream.uri(), 150);
+    let app = build_router_shared(Arc::clone(&state));
+
+    assert_eq!(
+        server_get(&app, &blob_uri(&a)).await.0,
+        axum::http::StatusCode::OK
+    );
+    assert_eq!(
+        server_get(&app, &blob_uri(&b)).await.0,
+        axum::http::StatusCode::OK
+    );
+    state.layout().run_maintenance_once().await.unwrap();
+    let on_disk = |content: &[u8]| {
+        dir.path()
+            .join("blobs/sha256")
+            .join(digest_of(content).strip_prefix("sha256:").unwrap())
+            .exists()
+    };
+    assert!(!on_disk(&a), "上限を超えたのに最も古い blob が残っている");
+    assert!(on_disk(&b));
+
+    let (status, _, body) = server_get(&app, &blob_uri(&a)).await;
+
+    assert_eq!((status, body), (axum::http::StatusCode::OK, a.clone()));
+    assert!(on_disk(&a), "退避された blob が取得し直されていない");
+}
+
+/// REQ-0023: 保存済みの blob への命中（上流へ問い合わせない配信）も最終参照
+/// 時刻を更新する。最近命中した blob は、保存の順が古くても退避されない。
+#[tokio::test]
+async fn a_cache_hit_through_the_server_keeps_the_blob_from_eviction() {
+    let manifest = server_manifest();
+    let (a, b, c) = (vec![1u8; 100], vec![2u8; 100], vec![3u8; 100]);
+    let upstream = serving_upstream(&manifest, &a).await;
+    mount_blob(&upstream, &b).await;
+    mount_blob(&upstream, &c).await;
+    let dir = tempdir().unwrap();
+    let state = capped_server_state(dir.path(), &upstream.uri(), 250);
+    let app = build_router_shared(Arc::clone(&state));
+
+    for content in [&a, &b] {
+        server_get(&app, &blob_uri(content)).await;
+    }
+    server_get(&app, &blob_uri(&a)).await; // 命中。a が b より新しくなる
+    server_get(&app, &blob_uri(&c)).await;
+    state.layout().run_maintenance_once().await.unwrap();
+
+    let on_disk = |content: &[u8]| {
+        dir.path()
+            .join("blobs/sha256")
+            .join(digest_of(content).strip_prefix("sha256:").unwrap())
+            .exists()
+    };
+    assert!(on_disk(&a), "命中した blob が退避された");
+    assert!(!on_disk(&b), "最も古い blob が残っている");
+    assert!(on_disk(&c));
+}

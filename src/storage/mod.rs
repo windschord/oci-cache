@@ -166,6 +166,26 @@ impl Layout {
         }
     }
 
+    /// 保存先のパス（存在の有無は問わない）。ダイジェストの形式が不正なら誤り。
+    pub fn blob_path(&self, digest: &str) -> Result<PathBuf, BlobFetchError> {
+        self.blobs.blob_path(digest)
+    }
+
+    /// 保存済みの内容（blob・マニフェスト）を配信したことを記録する（REQ-0023）。
+    /// ファイルを開いた側がサイズを知っているため、問い合わせ直さない。保存
+    /// 自体は `BlobCache` / `ManifestCache` が行うので、ここでは参照だけを記録する。
+    pub fn record_hit(&self, digest: &str, size: u64) {
+        if !self.access.touch_known(digest) {
+            self.access.touch(digest, size);
+        }
+        self.request_maintenance_if_over_capacity();
+    }
+
+    /// REQ-0027: 上限を差し替える（組み立て時の設定の反映に使う）。
+    pub fn set_capacity_bytes(&mut self, capacity_bytes: u64) {
+        self.capacity_bytes = capacity_bytes;
+    }
+
     /// 保存済みデータの合計サイズが上限を超えた時に完了する。バックグラウンドの
     /// 維持管理が、定期の起動に加えて待つ（超過を放置しないため）。
     pub async fn wait_for_maintenance_request(&self) {

@@ -21,7 +21,7 @@ use metrics_exporter_prometheus::PrometheusHandle;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use crate::cache::{
-    BlobCache, BlobFetchError, ManifestCache, ManifestFetchError, ManifestReference, OciBlobSource,
+    BlobFetchError, ManifestCache, ManifestFetchError, ManifestReference, OciBlobSource,
 };
 use crate::routing::{
     HttpUpstreamProbe, InMemoryRoutingMemo, Router as UpstreamRouter, RoutingConfig, RoutingError,
@@ -53,15 +53,13 @@ const DEFAULT_MANIFEST_MEDIA_TYPE: &str = oci_client::manifest::OCI_IMAGE_MEDIA_
 
 /// クライアントからの要求を捌くのに必要な状態一式。
 ///
-/// `layout`（REQ-0020〜0029）はカタログ（REQ-0040 / 0041）のタグ記録と
-/// GC のためだけに使う。blob・マニフェストの実際の取得・保存は引き続き
-/// `blob_cache` / `manifest_cache` が担う（同じ `root` を指すため、
-/// blob の保存先自体は共有される。容量による退避を実際の配信経路に
-/// 載せる結線は別途行う）。
+/// `layout`（REQ-0020〜0029）は blob の取得・保存、参照の記録（REQ-0023 の
+/// 退避の根拠）、カタログ（REQ-0040 / 0041）のタグ記録、GC を担う。
+/// マニフェストの取得・保存は `manifest_cache` が担い（同じ `root` を指す
+/// ため blob の保存先は共有される）、配信した内容の参照は `layout` へ記録する。
 pub struct AppState {
     router: UpstreamRouter<HttpUpstreamProbe, Arc<InMemoryRoutingMemo>>,
     upstreams: RoutingConfig,
-    blob_cache: BlobCache<Arc<OciBlobSource>>,
     manifest_cache: ManifestCache,
     layout: Layout,
     /// REQ-0060 〜 0062: 運用者が登録した拒否リスト。
@@ -80,7 +78,6 @@ impl AppState {
         let router = UpstreamRouter::new(config.clone(), probe, memo);
         // 上流ごとの認証状態は取得元が持つため、3つの取得経路で1つを共有する。
         let source = Arc::new(OciBlobSource::new());
-        let blob_cache = BlobCache::new(root.clone(), Arc::clone(&source));
         let manifest_cache = ManifestCache::new(root.clone(), Arc::clone(&source));
         let layout = crate::ui::new_layout(root.clone(), source);
         let deny = DenyIndex::open(root.join("denylist.redb"))
@@ -88,7 +85,6 @@ impl AppState {
         Self {
             router,
             upstreams: config,
-            blob_cache,
             manifest_cache,
             layout,
             deny,
@@ -114,6 +110,13 @@ impl AppState {
         self
     }
 
+    /// REQ-0027: 既定値（保存先ファイルシステムの全容量の50%）ではなく、運用者が
+    /// 設定した保存領域の上限を使う。
+    pub fn with_storage_capacity(mut self, capacity_bytes: u64) -> Self {
+        self.layout.set_capacity_bytes(capacity_bytes);
+        self
+    }
+
     pub(crate) fn upstreams(&self) -> &RoutingConfig {
         &self.upstreams
     }
@@ -126,7 +129,7 @@ impl AppState {
         &self.deny
     }
 
-    pub(crate) fn layout(&self) -> &Layout {
+    pub fn layout(&self) -> &Layout {
         &self.layout
     }
 
@@ -209,9 +212,9 @@ async fn handle_v2_request(
     // が無い要求では `router.resolve` がまず上流への到達性を確かめる
     // ため、ここで検証しないと形式が不正な参照でも上流が不通なだけで
     // 502（上流障害）を返してしまい、要求自体が不正であることが伝わらない
-    // （CodeRabbit レビュー指摘）。`blob_cache.blob_path` はマニフェスト・
+    // （CodeRabbit レビュー指摘）。`layout.blob_path` はマニフェスト・
     // blob のいずれのダイジェストにも同じ形式検証を使う。
-    if is_digest(reference) && state.blob_cache.blob_path(reference).is_err() {
+    if is_digest(reference) && state.layout.blob_path(reference).is_err() {
         return StatusCode::NOT_FOUND.into_response();
     }
 
@@ -290,7 +293,7 @@ async fn handle_v2_request(
             }
         }
         "blobs" => {
-            if let Ok(path) = state.blob_cache.blob_path(reference) {
+            if let Ok(path) = state.layout.blob_path(reference) {
                 // 存在確認と開く操作を分けると、その間に退避・回収で消えた
                 // 時に500になる（REQ-0028）。開けなければ保存されていない
                 // ものとして、下の上流からの取得へ進める。
@@ -300,10 +303,15 @@ async fn handle_v2_request(
                     let range = headers
                         .get(axum::http::header::RANGE)
                         .and_then(|value| value.to_str().ok());
+                    let size = file.metadata().await.map(|m| m.len()).ok();
                     let response = serve_file(file, range).await;
                     // 返せなかった応答は命中として数えない
                     if response.status().is_success() {
                         state.stats.record_blob(true);
+                        // REQ-0023: 命中も最終参照時刻を更新する。
+                        if let Some(size) = size {
+                            state.layout.record_hit(reference, size);
+                        }
                     }
                     return response;
                 }
@@ -402,7 +410,7 @@ async fn handle_v2_request(
             let mut attempts = 0;
             loop {
                 attempts += 1;
-                match state.blob_cache.get(upstream, repository, reference).await {
+                match state.layout.get_blob(upstream, repository, reference).await {
                     Ok(path) => match tokio::fs::File::open(&path).await {
                         Ok(file) => {
                             state.stats.record_blob(false);
@@ -453,6 +461,11 @@ async fn manifest_response(
     if state.deny.is_digest_denied(&response.digest) {
         return denied_response();
     }
+    // REQ-0023: 配信するマニフェストの最終参照時刻を更新する（マニフェスト
+    // 自体の保存は `ManifestCache` が行うため、ここでは参照だけを記録する）。
+    state
+        .layout
+        .record_hit(&response.digest, response.content.len() as u64);
     // REQ-0042: 命中・不命中を記録する。
     state.stats.record_manifest(response.hit);
     // REQ-0040 / REQ-0041: タグ参照が解決できた時に、保持内容の一覧
