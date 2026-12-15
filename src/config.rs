@@ -37,7 +37,7 @@ pub enum ConfigError {
     IncompleteTls,
     #[error("設定ファイル '{0}' が見つかりません")]
     NotFound(PathBuf),
-    #[error("[admin] token は {MIN_ADMIN_TOKEN_CHARS} 文字以上で、空白と制御文字を含まないものにしてください（REQ-0067）")]
+    #[error("[admin] token は {MIN_ADMIN_TOKEN_CHARS} 文字以上の、空白を含まない可視 ASCII 文字だけにしてください（REQ-0067）")]
     AdminTokenTooShort,
 }
 
@@ -103,10 +103,12 @@ impl Config {
         let admin = match raw.admin.token.as_deref() {
             None => None,
             Some(token) => {
-                // 空白や制御文字を含むトークンは、ヘッダで正しく送れなかったり、
-                // 貼り付けの際の改行の混入だったりするため受け付けない。
+                // `Authorization` ヘッダで送れるのは可視 ASCII だけ（`HeaderValue::to_str`
+                // は非 ASCII を拒否する）。非 ASCII のトークンを設定で通すと、正しい値を
+                // 送っても常に 401 になり、原因が分からない。空白や制御文字も、貼り付け
+                // の際の改行の混入になりやすいため受け付けない。
                 let valid = token.chars().count() >= MIN_ADMIN_TOKEN_CHARS
-                    && !token.chars().any(|c| c.is_whitespace() || c.is_control());
+                    && token.chars().all(|c| c.is_ascii_graphic());
                 if !valid {
                     return Err(ConfigError::AdminTokenTooShort);
                 }

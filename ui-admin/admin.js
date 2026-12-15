@@ -67,6 +67,7 @@ function renderRow(entry) {
   return tr;
 }
 
+// 一覧を読み込む。成否を返し、失敗した時はその理由を画面に残す。
 async function reload() {
   setMessage("読み込み中...");
   try {
@@ -75,9 +76,17 @@ async function reload() {
     table.hidden = entries.length === 0;
     empty.hidden = entries.length !== 0;
     setMessage("");
+    return true;
   } catch (err) {
     setMessage(err.message);
+    return false;
   }
+}
+
+// 登録・解除そのものは成功したが、一覧の更新に失敗した時の表示。成功の通知で
+// 一覧更新のエラーを上書きしない。「一覧を読み込む」で回復できる。
+function setReloadFailedMessage(done) {
+  setMessage(`${done}ただし一覧の更新に失敗しました（${message.textContent}）。「一覧を読み込む」で再試行してください。`);
 }
 
 async function removeEntry(entry, button) {
@@ -86,10 +95,15 @@ async function removeEntry(entry, button) {
   try {
     const query = new URLSearchParams({ kind: entry.kind, value: entry.value });
     await api("DELETE", `${API}?${query}`);
-    await reload();
   } catch (err) {
     button.disabled = false;
     setMessage(err.message);
+    return;
+  }
+  if (!(await reload())) {
+    // 一覧が古いまま残るので、同じ行を操作できる状態に戻す（解除済みなら 404）
+    button.disabled = false;
+    setReloadFailedMessage("解除しました。");
   }
 }
 
@@ -106,10 +120,14 @@ form.addEventListener("submit", async (event) => {
     });
     valueInput.value = "";
     reasonInput.value = "";
-    await reload();
-    setMessage("登録しました。この時点から配信されません。");
   } catch (err) {
     setMessage(err.message);
+    return;
+  }
+  if (await reload()) {
+    setMessage("登録しました。この時点から配信されません。");
+  } else {
+    setReloadFailedMessage("登録しました。この時点から配信されません。");
   }
 });
 

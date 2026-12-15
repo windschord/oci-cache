@@ -483,6 +483,26 @@ fn admin_token_shorter_than_16_characters_is_rejected() {
         &format!("[admin]\ntoken = \"{ok}\"\n"),
     ))
     .is_ok());
+
+    // `Authorization` ヘッダで送れない非 ASCII のトークンは、長さが足りていても
+    // 設定で拒否する（通すと、正しい値を送っても常に 401 になる）
+    let non_ascii = "あ".repeat(16);
+    assert!(matches!(
+        Config::load(&write_config(
+            dir.path(),
+            &format!("[admin]\ntoken = \"{non_ascii}\"\n"),
+        )),
+        Err(ConfigError::AdminTokenTooShort)
+    ));
+    // 空白を含むものも拒否する
+    let spaced = "a".repeat(8) + " " + &"b".repeat(8);
+    assert!(matches!(
+        Config::load(&write_config(
+            dir.path(),
+            &format!("[admin]\ntoken = \"{spaced}\"\n"),
+        )),
+        Err(ConfigError::AdminTokenTooShort)
+    ));
 }
 
 /// REQ-0068: 管理用待ち受けの Web UI は、拒否リストの一覧と、登録・解除の

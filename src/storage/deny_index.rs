@@ -15,7 +15,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::RwLock;
+use std::sync::{Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
@@ -91,6 +91,11 @@ struct StoredValue {
 
 pub struct DenyIndex {
     db: Database,
+    /// 登録・解除を直列にする。redb への書き込み（fsync）の間は、これだけを
+    /// 持つ。`entries` の書き込みロックは、書き込みが成功した後の反映の一瞬
+    /// だけ取る。永続化の間も取得要求の照合（`entries` の読み取り）が待たされ
+    /// ないようにするため。
+    writer: Mutex<()>,
     entries: RwLock<BTreeMap<(DenyKind, String), DenyEntry>>,
 }
 
@@ -129,6 +134,7 @@ impl DenyIndex {
         }
         Ok(Self {
             db,
+            writer: Mutex::new(()),
             entries: RwLock::new(entries),
         })
     }
@@ -174,13 +180,13 @@ impl DenyIndex {
         if reason.chars().count() > MAX_REASON_CHARS {
             return Err(DenyError::ReasonTooLong);
         }
-        // 書き込みを直列にし、永続化と主記憶の反映が間に他の登録・解除を
-        // 挟まないようにする。
-        let mut entries = self
+        // 登録・解除を直列にし、永続化と主記憶の反映の間に他の登録・解除を
+        // 挟まないようにする。照合（読み取り）は、この間も待たせない。
+        let _writer = self.writer.lock().expect("拒否リストのロックが汚染された");
+        let registered_at = self
             .entries
-            .write()
-            .expect("拒否リストのロックが汚染された");
-        let registered_at = entries
+            .read()
+            .expect("拒否リストのロックが汚染された")
             .get(&(kind, value.to_string()))
             .map(|e| e.registered_at)
             .unwrap_or_else(now_secs);
@@ -207,17 +213,19 @@ impl DenyIndex {
             reason: reason.to_string(),
             registered_at,
         };
-        entries.insert((kind, value.to_string()), entry.clone());
+        // 永続化に成功してから、書き込みロックを一瞬だけ取って反映する。成功を
+        // 返すより前なので、REQ-0061（応答の時点以降は有効）は保たれる。
+        self.entries
+            .write()
+            .expect("拒否リストのロックが汚染された")
+            .insert((kind, value.to_string()), entry.clone());
         Ok(entry)
     }
 
     /// 解除する。登録されていなければ `Ok(false)`。
     pub fn remove(&self, kind: DenyKind, value: &str) -> Result<bool, DenyError> {
-        let mut entries = self
-            .entries
-            .write()
-            .expect("拒否リストのロックが汚染された");
-        if !entries.contains_key(&(kind, value.to_string())) {
+        let _writer = self.writer.lock().expect("拒否リストのロックが汚染された");
+        if !self.contains(kind, value) {
             return Ok(false);
         }
         let key = format!("{}:{}", kind.as_str(), value);
@@ -229,7 +237,10 @@ impl DenyIndex {
             table.remove(key.as_str()).map_err(redb::Error::from)?;
         }
         write_txn.commit().map_err(redb::Error::from)?;
-        entries.remove(&(kind, value.to_string()));
+        self.entries
+            .write()
+            .expect("拒否リストのロックが汚染された")
+            .remove(&(kind, value.to_string()));
         Ok(true)
     }
 }
@@ -393,6 +404,38 @@ mod tests {
             DenyIndex::open(&path),
             Err(DenyError::Corrupt(key)) if key == "repository:library/nginx"
         ));
+    }
+
+    /// 永続化の間（`writer` を保持している間）も、照合は待たされない。
+    /// `commit()` の fsync を待つ間に、無関係な取得要求が止まらないようにする。
+    #[test]
+    fn lookups_do_not_wait_while_a_writer_is_persisting() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = std::sync::Arc::new(DenyIndex::open(dir.path().join("denylist.redb")).unwrap());
+        index.add(DenyKind::Repository, "a/b", "").unwrap();
+
+        let held = index.writer.lock().unwrap();
+        let reader = {
+            let index = index.clone();
+            std::thread::spawn(move || {
+                (
+                    index.is_repository_denied("a/b"),
+                    index.is_repository_denied("c/d"),
+                    index.list().len(),
+                )
+            })
+        };
+        // 書き込み側が `writer` を持ったままでも、読み取りは完了する
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !reader.is_finished() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "照合が永続化の完了を待っている"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(reader.join().unwrap(), (true, false, 1));
+        drop(held);
     }
 
     #[test]
