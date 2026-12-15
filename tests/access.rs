@@ -1275,3 +1275,99 @@ async fn denied_tag_stays_denied_after_it_points_elsewhere() {
         "拒否中のタグのために上流へ問い合わせた"
     );
 }
+/// REQ-0060: リポジトリ参照の拒否は、パスの書き方を変えても回避できない。
+/// 上流への取得は URL を組み立てる際に `.` / `..` / `%2e` の区切りを畳むため、
+/// 文字列のまま照合すると、別の文字列が同じリポジトリを指してしまう。形式が
+/// 正しくないリポジトリ参照・タグは、照合や上流への問い合わせより前に 404 で
+/// 退ける。
+#[tokio::test]
+async fn path_spellings_cannot_bypass_a_repository_denial() {
+    let server = MockServer::start().await;
+    register_anonymous_v2(&server).await;
+    // 拒否前は、どの書き方でも上流の同じリポジトリへ届いてしまう（比較対象）
+    register_manifest(&server, REPO, "latest", &manifest_bytes()).await;
+    let apps = build_apps(&server.uri());
+    assert_eq!(deny(&apps.admin, "repository", REPO).await, StatusCode::OK);
+    let requests_before = server.received_requests().await.unwrap().len();
+
+    for uri in [
+        "/v2/library/%2e/nginx/manifests/latest?ns=docker.io",
+        "/v2/library/%2E/nginx/manifests/latest?ns=docker.io",
+        "/v2/library/./nginx/manifests/latest?ns=docker.io",
+        "/v2/x/../library/nginx/manifests/latest?ns=docker.io",
+        "/v2/x/%2e%2e/library/nginx/manifests/latest?ns=docker.io",
+        "/v2/library%5cnginx/manifests/latest?ns=docker.io",
+        "/v2/library/ng%09inx/manifests/latest?ns=docker.io",
+        "/v2/library/ng%0ainx/manifests/latest?ns=docker.io",
+        "/v2/Library/Nginx/manifests/latest?ns=docker.io",
+        "/v2/library/nginx/manifests/lat%09est?ns=docker.io",
+        "/v2/library/nginx/manifests/%2e%2e?ns=docker.io",
+    ] {
+        let status = status_of(&apps.client, uri).await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "{uri}: 形式の誤りは 404 で退ける"
+        );
+    }
+    assert_eq!(
+        server.received_requests().await.unwrap().len(),
+        requests_before,
+        "形式の誤った参照のために上流へ問い合わせた"
+    );
+
+    // 取り直しの経路も、形式の誤りを上流へ渡さない
+    for (repository, tag) in [("library/./nginx", "latest"), ("library/nginx", "la\test")] {
+        let (status, _, _) = send(
+            &apps.client,
+            "POST",
+            "/api/refresh",
+            None,
+            Some(
+                serde_json::json!({"upstream": "docker.io", "repository": repository, "tag": tag}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{repository}:{tag}");
+    }
+    assert_eq!(
+        server.received_requests().await.unwrap().len(),
+        requests_before
+    );
+}
+
+/// 形式が正しいリポジトリ参照・タグは、これまでどおり扱う（誤って退けない）。
+#[tokio::test]
+async fn well_formed_names_are_still_served() {
+    let server = MockServer::start().await;
+    register_anonymous_v2(&server).await;
+    for (repository, tag) in [
+        ("library/nginx", "latest"),
+        ("a/b/c", "v1.2.3-rc_1"),
+        ("my-org/my_repo.name", "_x"),
+        ("a__b/c--d", "1"),
+    ] {
+        register_manifest(&server, repository, tag, &manifest_bytes()).await;
+    }
+    let apps = build_apps(&server.uri());
+    for (repository, tag) in [
+        ("library/nginx", "latest"),
+        ("a/b/c", "v1.2.3-rc_1"),
+        ("my-org/my_repo.name", "_x"),
+        ("a__b/c--d", "1"),
+    ] {
+        assert_eq!(
+            status_of(
+                &apps.client,
+                &format!("/v2/{repository}/manifests/{tag}?ns=docker.io")
+            )
+            .await,
+            StatusCode::OK,
+            "{repository}:{tag}"
+        );
+    }
+}
+
+async fn status_of(app: &axum::Router, uri: &str) -> StatusCode {
+    send(app, "GET", uri, None, None).await.0
+}

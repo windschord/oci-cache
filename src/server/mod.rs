@@ -190,6 +190,17 @@ async fn handle_v2_request(
         return StatusCode::NOT_FOUND.into_response();
     };
 
+    // リポジトリ参照とタグの形式を、拒否リストの照合や上流への問い合わせより前に
+    // 検証する。上流への取得は URL を組み立てる際に `.` / `..` / `%2e` の区切りを
+    // 畳み、`\` を `/` に読み替え、タブや改行を除くため、文字列のまま照合
+    // すると、拒否したリポジトリやタグを別の書き方で指せてしまう（REQ-0060）。
+    // ダイジェスト参照の形式は、次の検証が確かめる。
+    if !crate::names::is_valid_repository_name(repository)
+        || !(is_digest(reference) || crate::names::is_valid_tag(reference))
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+
     // ダイジェスト参照の形式検証は上流への問い合わせより前に行う。`?ns=`
     // が無い要求では `router.resolve` がまず上流への到達性を確かめる
     // ため、ここで検証しないと形式が不正な参照でも上流が不通なだけで

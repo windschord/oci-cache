@@ -5,6 +5,7 @@
 
 pub mod cache;
 pub mod config;
+pub mod names;
 mod registry_auth;
 pub mod routing;
 pub mod server;

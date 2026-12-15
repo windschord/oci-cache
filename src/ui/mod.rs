@@ -299,6 +299,13 @@ pub(crate) async fn post_refresh(
     let Some(upstream) = state.upstreams().find(&request.upstream) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
+    // 形式の誤った参照は、拒否リストの照合をすり抜けて上流へ届きうるので、
+    // 照合より前に退ける（`crate::names` 参照）。
+    if !crate::names::is_valid_repository_name(&request.repository)
+        || !crate::names::is_valid_tag(&request.tag)
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
     // REQ-0060: 拒否リストに登録されたリポジトリ参照は、上流から取り直して
     // 保存することもさせない（認証のない経路から、止めた対象の再取得と
     // 上流への問い合わせを起こせてしまうため）。
