@@ -57,6 +57,22 @@ fn is_valid_name_component(component: &str) -> bool {
     }
 }
 
+/// ダイジェストが正規形か。`sha256:` + 小文字 16 進 64 桁、または `sha512:` + 小文字
+/// 16 進 128 桁（OCI Image Specification が定める 2 つのアルゴリズム）。
+///
+/// 取得の経路（保存先のパスの組み立て）は、これ以外の書き方（大文字の 16 進、
+/// 長さの違い、他のアルゴリズム名）も通してしまう。拒否リストの照合は文字列の
+/// 完全一致なので、同じ内容を指す別の書き方（大文字の 16 進など）で照合を
+/// すり抜けられないよう、取得と拒否の両方で、この正規形だけを受け付ける。
+pub fn is_valid_digest(digest: &str) -> bool {
+    let is_lower_hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+    match digest.split_once(':') {
+        Some(("sha256", hex)) => hex.len() == 64 && hex.bytes().all(is_lower_hex),
+        Some(("sha512", hex)) => hex.len() == 128 && hex.bytes().all(is_lower_hex),
+        _ => false,
+    }
+}
+
 /// タグが `[a-zA-Z0-9_][a-zA-Z0-9._-]{0,127}` に合うか。
 pub fn is_valid_tag(tag: &str) -> bool {
     let mut chars = tag.chars();
@@ -114,6 +130,31 @@ mod tests {
             &"a".repeat(256),
         ] {
             assert!(!is_valid_repository_name(name), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn digest_canonical_forms() {
+        let sha256 = format!("sha256:{}", "a1".repeat(32));
+        let sha512 = format!("sha512:{}", "0f".repeat(64));
+        assert!(is_valid_digest(&sha256));
+        assert!(is_valid_digest(&sha512));
+        for bad in [
+            "",
+            "sha256:",
+            "sha256:ABC",
+            &format!("sha256:{}", "A1".repeat(32)),
+            &format!("sha256:{}", "a".repeat(63)),
+            &format!("sha256:{}", "a".repeat(65)),
+            &format!("sha512:{}", "a".repeat(64)),
+            &format!("sha384:{}", "a".repeat(96)),
+            &format!("blake3:{}", "a".repeat(64)),
+            &format!("SHA256:{}", "a".repeat(64)),
+            &"a".repeat(64),
+            &format!("{sha256}\n"),
+            &format!("sha256:{}g", "a".repeat(63)),
+        ] {
+            assert!(!is_valid_digest(bad), "{bad:?}");
         }
     }
 

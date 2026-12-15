@@ -709,3 +709,74 @@ async fn well_formed_names_are_still_served() {
 async fn status_of(app: &axum::Router, uri: &str) -> StatusCode {
     send(app, "GET", uri, None, None).await.0
 }
+
+/// REQ-0060: ダイジェストは正規形（小文字 16 進。sha256 は 64 桁、sha512 は 128 桁）だけを
+/// 受け付ける。取得の経路は保存先のパスを組み立てるだけで、大文字の 16 進などの
+/// 別の書き方も通してしまうため、文字列の完全一致で照合する拒否リストを、同じ
+/// 内容を指す別の書き方ですり抜けられる。sha512 も、取得できる以上は拒否できる。
+#[tokio::test]
+async fn digests_are_matched_in_canonical_form_only() {
+    let server = MockServer::start().await;
+    register_anonymous_v2(&server).await;
+    let apps = build_apps(&server.uri());
+    let sha256 = format!("sha256:{}", "ab".repeat(32));
+    let sha512 = format!("sha512:{}", "cd".repeat(64));
+
+    // sha512 も登録でき、取得を止める
+    assert_eq!(deny(&apps.admin, "digest", &sha256).await, StatusCode::OK);
+    assert_eq!(deny(&apps.admin, "digest", &sha512).await, StatusCode::OK);
+    for digest in [&sha256, &sha512] {
+        for verb in ["blobs", "manifests"] {
+            assert_eq!(
+                status_of(
+                    &apps.client,
+                    &format!("/v2/{REPO}/{verb}/{digest}?ns=docker.io")
+                )
+                .await,
+                StatusCode::FORBIDDEN,
+                "{verb} {digest}"
+            );
+        }
+    }
+
+    // 正規形でない書き方は、照合の前に退ける（上流へも問い合わせない）
+    let requests_before = server.received_requests().await.unwrap().len();
+    for digest in [
+        format!("sha256:{}", "AB".repeat(32)),
+        format!("sha512:{}", "CD".repeat(64)),
+        format!("sha256:{}", "ab".repeat(31)),
+        format!("sha512:{}", "cd".repeat(32)),
+        format!("sha384:{}", "ab".repeat(48)),
+        format!("blake3:{}", "ab".repeat(32)),
+    ] {
+        for verb in ["blobs", "manifests"] {
+            assert_eq!(
+                status_of(
+                    &apps.client,
+                    &format!("/v2/{REPO}/{verb}/{digest}?ns=docker.io")
+                )
+                .await,
+                StatusCode::NOT_FOUND,
+                "{verb} {digest}"
+            );
+        }
+    }
+    assert_eq!(
+        server.received_requests().await.unwrap().len(),
+        requests_before,
+        "正規形でないダイジェストのために上流へ問い合わせた"
+    );
+
+    // 正規形でない値は、拒否リストへも登録できない（止めたつもりを避ける）
+    for bad in [
+        format!("sha256:{}", "AB".repeat(32)),
+        format!("sha512:{}", "cd".repeat(32)),
+        format!("blake3:{}", "ab".repeat(32)),
+    ] {
+        assert_eq!(
+            deny(&apps.admin, "digest", &bad).await,
+            StatusCode::BAD_REQUEST,
+            "{bad}"
+        );
+    }
+}

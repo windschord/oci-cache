@@ -194,10 +194,14 @@ async fn handle_v2_request(
     // 検証する。上流への取得は URL を組み立てる際に `.` / `..` / `%2e` の区切りを
     // 畳み、`\` を `/` に読み替え、タブや改行を除くため、文字列のまま照合
     // すると、拒否したリポジトリやタグを別の書き方で指せてしまう（REQ-0060）。
-    // ダイジェスト参照の形式は、次の検証が確かめる。
-    if !crate::names::is_valid_repository_name(repository)
-        || !(is_digest(reference) || crate::names::is_valid_tag(reference))
-    {
+    // ダイジェスト参照は正規形（小文字 16 進）だけを通す。拒否リストの照合は文字列の
+    // 完全一致なので、大文字の 16 進などの別の書き方で照合をすり抜けさせない。
+    let valid_reference = if is_digest(reference) {
+        crate::names::is_valid_digest(reference)
+    } else {
+        crate::names::is_valid_tag(reference)
+    };
+    if !crate::names::is_valid_repository_name(repository) || !valid_reference {
         return StatusCode::NOT_FOUND.into_response();
     }
 

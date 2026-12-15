@@ -258,14 +258,11 @@ fn now_secs() -> u64 {
 pub fn validate_value(kind: DenyKind, value: &str) -> Result<(), DenyError> {
     match kind {
         DenyKind::Digest => {
-            let ok = value
-                .strip_prefix("sha256:")
-                .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(is_lower_hex));
-            if ok {
+            if crate::names::is_valid_digest(value) {
                 Ok(())
             } else {
                 Err(DenyError::InvalidValue(
-                    "ダイジェストは sha256: に続く小文字 16 進 64 桁にしてください",
+                    "ダイジェストは sha256: に続く小文字 16 進 64 桁、または sha512: に続く小文字 16 進 128 桁にしてください",
                 ))
             }
         }
@@ -290,10 +287,6 @@ pub fn validate_value(kind: DenyKind, value: &str) -> Result<(), DenyError> {
             }
         }
     }
-}
-
-fn is_lower_hex(b: u8) -> bool {
-    b.is_ascii_digit() || (b'a'..=b'f').contains(&b)
 }
 
 #[cfg(test)]

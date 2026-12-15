@@ -32,6 +32,8 @@ requirements:
         ref: tests/access.rs::denied_repository_cannot_be_refreshed
       - kind: test
         ref: tests/access.rs::path_spellings_cannot_bypass_a_repository_denial
+      - kind: test
+        ref: tests/access.rs::digests_are_matched_in_canonical_form_only
 
   - id: REQ-0061
     title: 拒否の即時反映
