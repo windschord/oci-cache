@@ -70,8 +70,32 @@ pub struct AppState {
     root: PathBuf,
 }
 
+/// 起動時の組み立てで保存先を開けなかったときのエラー。別のプロセスが
+/// 保存先を開いている場合などに、panic ではなく原因の分かる終了にする（#23 L5）。
+#[derive(Debug, thiserror::Error)]
+pub enum StartupError {
+    #[error("保存領域（{path}）を初期化できませんでした: {source}")]
+    Storage {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("拒否リスト（{path}）を開けませんでした: {source}")]
+    DenyList {
+        path: PathBuf,
+        #[source]
+        source: crate::storage::DenyError,
+    },
+}
+
 impl AppState {
+    /// 組み立てに失敗したら panic する。テストなど、失敗を扱わない呼び出し用。
+    /// 実行ファイルは [`AppState::try_new`] を使う。
     pub fn new(config: RoutingConfig, root: impl Into<PathBuf>) -> Self {
+        Self::try_new(config, root).expect("AppState の組み立てに失敗した")
+    }
+
+    pub fn try_new(config: RoutingConfig, root: impl Into<PathBuf>) -> Result<Self, StartupError> {
         let root = root.into();
         let probe = HttpUpstreamProbe::new(reqwest::Client::new());
         let memo = Arc::new(InMemoryRoutingMemo::default());
@@ -79,10 +103,18 @@ impl AppState {
         // 上流ごとの認証状態は取得元が持つため、3つの取得経路で1つを共有する。
         let source = Arc::new(OciBlobSource::new());
         let manifest_cache = ManifestCache::new(root.clone(), Arc::clone(&source));
-        let layout = crate::ui::new_layout(root.clone(), source);
-        let deny = DenyIndex::open(root.join("denylist.redb"))
-            .expect("拒否リスト（denylist.redb）を開けなかった");
-        Self {
+        let layout = crate::ui::new_layout(root.clone(), source).map_err(|source| {
+            StartupError::Storage {
+                path: root.clone(),
+                source,
+            }
+        })?;
+        let deny_path = root.join("denylist.redb");
+        let deny = DenyIndex::open(&deny_path).map_err(|source| StartupError::DenyList {
+            path: deny_path,
+            source,
+        })?;
+        Ok(Self {
             router,
             upstreams: config,
             manifest_cache,
@@ -92,20 +124,20 @@ impl AppState {
             refresh_gate: RefreshGate::default(),
             prometheus_handle: crate::ui::prometheus_handle(),
             root,
-        }
+        })
     }
 
     /// 読み込み済みの設定から組み立てる（`main` の組み立てと、その検証が同じ
     /// 経路を通るようにする）。保存領域の上限は、設定が無ければ REQ-0026 の
     /// 既定（全容量の 50 パーセント）のまま。
-    pub fn from_config(config: &crate::config::Config) -> Self {
-        let mut state = Self::new(config.routing.clone(), config.storage_path.clone())
+    pub fn from_config(config: &crate::config::Config) -> Result<Self, StartupError> {
+        let mut state = Self::try_new(config.routing.clone(), config.storage_path.clone())?
             .with_tag_manifest_ttl(config.tag_manifest_ttl)
             .with_refresh_cooldown(config.force_refresh_cooldown);
         if let Some(capacity) = config.storage_capacity {
             state = state.with_storage_capacity(capacity);
         }
-        state
+        Ok(state)
     }
 
     /// REQ-0046: 既定値ではなく運用者が設定した抑止時間を使う

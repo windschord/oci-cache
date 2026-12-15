@@ -1270,7 +1270,7 @@ fn storage_capacity_from_the_config_file_is_applied() {
     let config = Config::load(&config_path).unwrap();
     assert_eq!(config.storage_capacity, Some(3 << 20));
 
-    let state = AppState::from_config(&config);
+    let state = AppState::from_config(&config).unwrap();
     assert_eq!(state.layout().capacity_bytes(), 3 << 20);
 
     std::fs::write(
@@ -1281,7 +1281,7 @@ fn storage_capacity_from_the_config_file_is_applied() {
         ),
     )
     .unwrap();
-    let default_state = AppState::from_config(&Config::load(&config_path).unwrap());
+    let default_state = AppState::from_config(&Config::load(&config_path).unwrap()).unwrap();
     assert_eq!(
         default_state.layout().capacity_bytes(),
         filesystem_capacity(dir.path()).unwrap() / 2
@@ -1344,4 +1344,23 @@ async fn housekeeping_runs_the_index_compaction() {
         .len();
     assert!(report.index_compacted, "最適化が行われていない");
     assert!(after < before, "ファイルが縮んでいない: {before} → {after}");
+}
+
+/// #23 L5: 保存先を別の担い手が開いているとき、組み立ては panic ではなく
+/// 原因の分かるエラーを返す（実行ファイルはこれをエラー終了にする）。
+#[test]
+fn assembling_state_on_a_locked_storage_root_returns_an_error() {
+    use oci_cache::routing::RoutingConfig;
+    use oci_cache::server::{AppState, StartupError};
+
+    let dir = tempfile::tempdir().unwrap();
+    let _first =
+        AppState::try_new(RoutingConfig::default(), dir.path()).expect("最初の組み立ては成功する");
+
+    let second = AppState::try_new(RoutingConfig::default(), dir.path());
+    match second {
+        Err(StartupError::Storage { path, .. }) => assert_eq!(path, dir.path()),
+        Err(other) => panic!("保存領域のエラーを期待した: {other}"),
+        Ok(_) => panic!("同じ保存先を二重に開けてはならない"),
+    }
 }
