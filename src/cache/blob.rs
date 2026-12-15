@@ -87,6 +87,26 @@ pub trait BlobSource: Send + Sync {
         W: AsyncWrite + Send + Unpin;
 }
 
+/// 取得元を共有するための委譲実装。
+///
+/// 上流ごとのトークンや認証方式の判定結果は取得元が内部に持つため、
+/// blob 用・マニフェスト用・保存領域用に別々に作ると同じ上流へ
+/// 認証と判定を重複して行う。`Arc` で1つを共有できるようにする。
+impl<T: BlobSource + ?Sized> BlobSource for std::sync::Arc<T> {
+    fn fetch_into<W>(
+        &self,
+        upstream: &Upstream,
+        repository: &str,
+        digest: &str,
+        writer: W,
+    ) -> impl Future<Output = Result<(), BlobFetchError>> + Send
+    where
+        W: AsyncWrite + Send + Unpin,
+    {
+        (**self).fetch_into(upstream, repository, digest, writer)
+    }
+}
+
 /// 上流ごとの認証方式（`GET /v2/` の応答から判明する範囲）。
 ///
 /// `realm` / `service` は上流ごとに固定なので使い回してよいが、`scope` は

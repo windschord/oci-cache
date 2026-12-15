@@ -114,6 +114,10 @@ requirements:
         ref: tests/storage.rs::unreferenced_blob_is_collected
       - kind: test
         ref: tests/storage.rs::gc_still_follows_an_image_index_larger_than_the_derivation_limit
+      - kind: test
+        ref: tests/storage.rs::gc_skips_temp_files_in_the_blob_directory
+      - kind: test
+        ref: tests/storage.rs::startup_removes_leftover_temp_files
 
   - id: REQ-0026
     title: 保存領域の既定上限
@@ -189,3 +193,41 @@ requirements:
     verification:
       - kind: test
         ref: tests/storage.rs::manifest_digest_mismatch_rejects_and_does_not_store
+
+  # --- 保存領域の維持管理（#14）。実装は段階的な PR で入れるため、検証手段が揃うまで draft ---
+  - id: REQ-0074
+    title: 保存領域の定期メンテナンス
+    statement: システムは容量超過の blob の退避、参照されなくなったマニフェストと blob の回収、取得途中の残骸の削除、アクセス記録の永続化を、クライアントからの要求の処理とは別に定期的に実行しなければならない
+    type: functional
+    status: draft
+    priority: should
+    stories: [US-005]
+    depends_on: [REQ-0023, REQ-0025]
+    terms: [blob, マニフェスト]
+    tags: [storage]
+    rationale:
+      why: 退避や回収を要求の処理の中で同期的に行うと、保存領域全体の走査や索引の書き込みが応答の遅延に直結するため。また要求が途絶えている間も、容量や残骸を放置せず整えておく必要があるため
+      source: 2026-12-15 #14 の設計相談。運用者の指示（マニフェストの回収は blob の退避と同じ周期でなくてよく、メンテナンスを定期的に行いたい）
+      decided_at: 2026-12-15
+      alternatives_rejected:
+        - 要求の処理の中で毎回、退避と回収を同期的に行う
+    verification:
+      - kind: test
+        ref: tests/storage.rs::maintenance_evicts_over_capacity_blobs_and_collects_garbage
+
+  - id: REQ-0075
+    title: 索引の定期的な最適化
+    statement: システムはアクセス記録・ルーティングメモ・統計を保持する索引ファイルの肥大化を抑える最適化を、定期的に実行しなければならない
+    type: quality
+    status: draft
+    priority: should
+    stories: [US-005]
+    depends_on: [REQ-0074]
+    tags: [storage]
+    rationale:
+      why: 索引は退避や更新のたびに書き換えられ、長期間の運用で未使用の領域が溜まってファイルが肥大する。保存領域の容量を制御する目的（REQ-0023）に対し、索引自身が領域を食い続けるのは本末転倒であるため
+      source: 2026-12-15 #14 の設計相談。運用者の指示（メンテナンスや最適化を定期的に行いたい）
+      decided_at: 2026-12-15
+    verification:
+      - kind: test
+        ref: tests/storage.rs::maintenance_compacts_the_access_index

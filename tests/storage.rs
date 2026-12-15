@@ -615,3 +615,49 @@ async fn tag_index_put_skips_write_when_digest_unchanged() {
         "ダイジェストが変わらない put で index.json が書き直されている"
     );
 }
+
+/// REQ-0025: 取得途中の一時ファイル（`<hex>.tmp.<pid>.<n>`）が `blobs/sha256/` に
+/// あっても、参照されない blob の回収は失敗せず、その一時ファイルにも触れない
+/// （取得中のものを消すと取得が壊れる）。
+#[tokio::test]
+async fn gc_skips_temp_files_in_the_blob_directory() {
+    let root = tempdir().unwrap();
+    let layout = Layout::new(root.path(), Some(u64::MAX)).unwrap();
+
+    let content = b"orphan blob for gc test".to_vec();
+    let digest = digest_of(&content);
+    layout.store_blob(&digest, &content).await.unwrap();
+
+    let temp = root.path().join("blobs").join("sha256").join(format!(
+        "{}.tmp.1.0",
+        hex::encode(Sha256::digest(b"partial"))
+    ));
+    std::fs::write(&temp, b"partial download").unwrap();
+
+    let removed = layout.collect_garbage().await.unwrap();
+
+    assert_eq!(removed, vec![digest]);
+    assert!(temp.exists(), "取得途中の一時ファイルは回収の対象外");
+}
+
+/// REQ-0025: 前回の終了時に取得の途中だった一時ファイルは、起動時に片付ける
+/// （残ると保存領域を使い続けるが、どの索引にも載らず退避の対象にならない）。
+#[tokio::test]
+async fn startup_removes_leftover_temp_files() {
+    let root = tempdir().unwrap();
+    let blobs = root.path().join("blobs").join("sha256");
+    std::fs::create_dir_all(&blobs).unwrap();
+    let kept_content = b"completed blob".to_vec();
+    let kept = blobs.join(hex::encode(Sha256::digest(&kept_content)));
+    std::fs::write(&kept, &kept_content).unwrap();
+    let leftover = blobs.join(format!(
+        "{}.tmp.7.3",
+        hex::encode(Sha256::digest(b"interrupted"))
+    ));
+    std::fs::write(&leftover, b"interrupted download").unwrap();
+
+    let _layout = Layout::new(root.path(), Some(u64::MAX)).unwrap();
+
+    assert!(!leftover.exists(), "一時ファイルの残骸が消えていない");
+    assert!(kept.exists(), "完成した blob を消してはならない");
+}
