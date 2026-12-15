@@ -111,6 +111,8 @@ requirements:
     verification:
       - kind: test
         ref: tests/conformance.rs::range_request_returns_partial_content
+      - kind: test
+        ref: tests/cache.rs::range_request_on_a_stored_blob_returns_partial_content_without_the_upstream
 
   - id: REQ-0036
     title: 書き込み系エンドポイントへの応答

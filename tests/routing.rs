@@ -714,3 +714,61 @@ fn concurrent_activate_order_calls_yield_distinct_generations() {
 
     assert_eq!(generations.len(), fingerprints.len());
 }
+
+/// 存在確認の応答は、上流の一時的な不調（5xx・429）と、拒否・想定外の応答
+/// （401・403・その他の 4xx）を区別する。後者は保存済みの内容を stale として
+/// 返す根拠にしない（Issue #13）。
+#[tokio::test]
+async fn probe_separates_transient_failure_from_denial() {
+    for (status, expected) in [
+        (200, ProbeOutcome::Found),
+        (404, ProbeOutcome::NotFound),
+        (500, ProbeOutcome::Unreachable),
+        (503, ProbeOutcome::Unreachable),
+        (429, ProbeOutcome::Unreachable),
+        (401, ProbeOutcome::Denied), // 認証の方式を示さない 401
+        (403, ProbeOutcome::Denied),
+        (410, ProbeOutcome::Denied),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v2/library/nginx/tags/list"))
+            .respond_with(ResponseTemplate::new(status))
+            .mount(&server)
+            .await;
+        let upstream = Upstream::new("docker.io", server.uri());
+        assert_eq!(
+            probe().probe(&upstream, "library/nginx").await,
+            expected,
+            "HTTP {status}"
+        );
+    }
+}
+
+/// 拒否した上流が1件でもあれば、別の上流が一時的に不調でも、解決は `Denied` を報告する。
+#[tokio::test]
+async fn fallback_reports_denied_over_unreachable() {
+    let (docker, docker_server) = spawn_upstream("docker.io").await;
+    let (ghcr, ghcr_server) = spawn_upstream("ghcr.io").await;
+    let repo = "library/nginx";
+    Mock::given(method("GET"))
+        .and(path(format!("/v2/{repo}/tags/list")))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&docker_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/v2/{repo}/tags/list")))
+        .respond_with(ResponseTemplate::new(403))
+        .mount(&ghcr_server)
+        .await;
+    let config = RoutingConfig {
+        upstreams: vec![docker, ghcr],
+        probe_timeout: Duration::from_secs(2),
+        ..Default::default()
+    };
+    let router = Router::new(config, probe(), InMemoryRoutingMemo::default());
+
+    let error = router.resolve(repo, None).await.unwrap_err();
+
+    assert!(matches!(error, RoutingError::Denied(_)), "{error:?}");
+}

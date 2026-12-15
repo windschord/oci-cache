@@ -24,6 +24,8 @@ pub enum RoutingError {
     UnknownUpstream(String),
     #[error("上流レジストリ '{0}' への問い合わせに失敗しました")]
     Unreachable(String),
+    #[error("上流レジストリ '{0}' が問い合わせを拒否した、または想定外の応答を返しました")]
+    Denied(String),
     #[error("設定されたすべての上流レジストリでリポジトリ参照が見つかりませんでした")]
     NotFoundOnAnyUpstream,
 }
@@ -93,6 +95,9 @@ where
                     ProbeOutcome::Unreachable => {
                         return Err(RoutingError::Unreachable(upstream.id.clone()));
                     }
+                    ProbeOutcome::Denied => {
+                        return Err(RoutingError::Denied(upstream.id.clone()));
+                    }
                 },
                 // 記録された上流が現在の設定から取り除かれている
                 None => self.memo.discard(repository),
@@ -139,6 +144,7 @@ where
             .ok_or_else(|| RoutingError::UnknownUpstream(hint.to_string()))?;
         match self.probe_with_timeout(upstream, repository).await {
             ProbeOutcome::Unreachable => Err(RoutingError::Unreachable(upstream.id.clone())),
+            ProbeOutcome::Denied => Err(RoutingError::Denied(upstream.id.clone())),
             ProbeOutcome::Found | ProbeOutcome::NotFound => Ok(Resolution {
                 upstream: upstream.id.clone(),
                 source: ResolutionSource::NsHint,
@@ -153,6 +159,7 @@ where
     /// `NotFoundOnAnyUpstream` ではなく `Unreachable` を返す。
     async fn resolve_via_fallback(&self, repository: &str) -> Result<Resolution, RoutingError> {
         let mut unreachable_upstream: Option<String> = None;
+        let mut denied_upstream: Option<String> = None;
         for upstream in &self.config.upstreams {
             match self.probe_with_timeout(upstream, repository).await {
                 ProbeOutcome::Found => {
@@ -165,8 +172,16 @@ where
                 ProbeOutcome::Unreachable => {
                     unreachable_upstream.get_or_insert_with(|| upstream.id.clone());
                 }
+                ProbeOutcome::Denied => {
+                    denied_upstream.get_or_insert_with(|| upstream.id.clone());
+                }
                 ProbeOutcome::NotFound => {}
             }
+        }
+        // 拒否が1件でもあれば、一時的な不調より優先して報告する（保存済みの内容を
+        // stale として返す根拠にさせない）
+        if let Some(id) = denied_upstream {
+            return Err(RoutingError::Denied(id));
         }
         match unreachable_upstream {
             Some(id) => Err(RoutingError::Unreachable(id)),

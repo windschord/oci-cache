@@ -611,10 +611,10 @@ fn is_unauthorized_or_denied(err: &OciDistributionError) -> bool {
             .iter()
             .any(|e| matches!(e.code, OciErrorCode::Unauthorized | OciErrorCode::Denied)),
         // 上流が OCI のエラー封筒ではない本文（空を含む）で 401 / 403 を返す場合、
-        // `oci-client` は封筒の解析に失敗して `ServerError` や `RequestError` に
-        // 落とす。本文の形式にかかわらず上流が認可を拒否したことに変わりは
-        // ないので、拒否として扱う。見落とすと、上流に届かない時の stale 応答
-        // （REQ-0014）が、非公開化された内容を配信し続ける抜け道になる。
+        // `oci-client` は封筒の解析に失敗して `ServerError` に落とす。本文の形式に
+        // かかわらず上流が認可を拒否したことに変わりはないので、拒否として扱う。
+        // `RequestError` は blob の取得（`error_for_status`）で現れる形で、マニフェスト
+        // の取得では通常現れないが、同じ判定を共有するので同様に扱う。
         OciDistributionError::ServerError { code, .. } => matches!(*code, 401 | 403),
         OciDistributionError::RequestError(err) => matches!(
             err.status(),

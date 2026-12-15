@@ -229,6 +229,10 @@ async fn handle_v2_request(
     }
 
     let ns_hint = params.get("ns").map(String::as_str);
+    // 保存済みの内容を先に返す経路でも、設定に無い上流の指定は従来どおり 400 にする。
+    if ns_hint.is_some_and(|hint| state.upstreams.find(hint).is_none()) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
 
     // REQ-0033: クライアントの Accept ヘッダが示す範囲に収まるメディアタイプ
     // だけを返す。ヘッダが無い、または `*/*` を含む場合は既定の全範囲を許容
@@ -288,13 +292,17 @@ async fn handle_v2_request(
         "blobs" => {
             if let Ok(path) = state.blob_cache.blob_path(reference) {
                 if tokio::fs::try_exists(&path).await.unwrap_or(false) {
-                    state.stats.record_blob(true);
                     // REQ-0035: クライアントが Range を指定した場合は、
                     // その範囲だけを返す。
                     let range = headers
                         .get(axum::http::header::RANGE)
                         .and_then(|value| value.to_str().ok());
-                    return serve_file(&path, range).await;
+                    let response = serve_file(&path, range).await;
+                    // 返せなかった（確認の後に消えた等）応答は命中として数えない
+                    if response.status().is_success() {
+                        state.stats.record_blob(true);
+                    }
+                    return response;
                 }
             }
         }
@@ -317,7 +325,9 @@ async fn handle_v2_request(
         {
             id
         }
-        Err(RoutingError::Unreachable(_)) => return StatusCode::BAD_GATEWAY.into_response(),
+        Err(RoutingError::Unreachable(_) | RoutingError::Denied(_)) => {
+            return StatusCode::BAD_GATEWAY.into_response();
+        }
     };
     let Some(upstream) = state.upstreams.find(&resolved_upstream) else {
         // ルーティングメモに記録された上流が設定から取り除かれている場合。
@@ -377,24 +387,21 @@ async fn handle_v2_request(
     }
 }
 
-/// 保存済みの内容を探す上流の優先順。`?ns=` があればそれだけ。無ければ、
-/// ルーティングメモが記録した上流、続いて設定順序（REQ-0007: 名前が衝突
-/// する場合は設定順序が先の上流が決定的に勝つ）。
+/// 保存済みのタグ参照を探す上流。ルーティング解決が選ぶはずの上流だけを返す。
+/// `?ns=` があればそれ、無ければルーティングメモが記録した上流。どちらも無い時は
+/// 空にして、通常の解決（設定順序の探索）へ進める。
+///
+/// 複数の上流から探すと、`?ns=` 付きの要求で別の上流の内容が保存されている時に、
+/// 名前が衝突するリポジトリで設定順序が後の上流の内容を返してしまう（REQ-0007）。
 fn cache_candidates(state: &AppState, repository: &str, ns_hint: Option<&str>) -> Vec<String> {
-    if let Some(hint) = ns_hint {
-        return vec![hint.to_string()];
+    match ns_hint {
+        Some(hint) => vec![hint.to_string()],
+        None => state
+            .router
+            .recorded_upstream(repository)
+            .into_iter()
+            .collect(),
     }
-    let mut ids: Vec<String> = state
-        .router
-        .recorded_upstream(repository)
-        .into_iter()
-        .collect();
-    for upstream in &state.upstreams.upstreams {
-        if !ids.contains(&upstream.id) {
-            ids.push(upstream.id.clone());
-        }
-    }
-    ids
 }
 
 /// 解決できたマニフェストをクライアントへ返す応答にする。統計・タグの記録・

@@ -1759,3 +1759,157 @@ async fn uncached_content_is_bad_gateway_while_upstream_is_down() {
         );
     }
 }
+
+/// `?ns=` で設定順序が後の上流の内容を保存した後、`?ns=` の無い要求は、従来どおり
+/// 設定順序が先の上流の内容を返す（REQ-0007）。保存済みの内容を先に探す時に、
+/// 後ろの上流の状態へ落ちてはいけない。
+#[tokio::test]
+async fn name_collision_keeps_the_configured_order_when_a_later_upstream_is_cached() {
+    let first_manifest = server_manifest();
+    let second_manifest = br#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:1111111111111111111111111111111111111111111111111111111111111111","size":0},"layers":[]}"#.to_vec();
+    let first = serving_upstream(&first_manifest, b"x").await;
+    let second = serving_upstream(&second_manifest, b"x").await;
+    let dir = tempdir().unwrap();
+    let config = RoutingConfig {
+        upstreams: vec![
+            Upstream::new("docker.io", first.uri()),
+            Upstream::new("ghcr.io", second.uri()),
+        ],
+        probe_timeout: Duration::from_secs(2),
+        ..Default::default()
+    };
+    let app = build_router_shared(Arc::new(AppState::new(config, dir.path())));
+
+    // 後ろの上流だけを `?ns=` で温める
+    let (status, _, body) = server_get(
+        &app,
+        &format!("/v2/{SERVER_REPO}/manifests/latest?ns=ghcr.io"),
+    )
+    .await;
+    assert_eq!(
+        (status, body),
+        (axum::http::StatusCode::OK, second_manifest)
+    );
+
+    let (status, _, body) = server_get(&app, &format!("/v2/{SERVER_REPO}/manifests/latest")).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(
+        body, first_manifest,
+        "設定順序が先の上流ではなく、`?ns=` で保存した後ろの上流の内容を返している"
+    );
+}
+
+/// 上流が停止ではなく拒否・不存在・想定外の応答を返す時に、保存済みの内容を stale
+/// として返さない。存在確認の失敗を「一時的な不調」と混同すると、非公開化された
+/// 内容を配信し続ける抜け道になる。
+#[tokio::test]
+async fn stale_is_not_served_when_the_probe_is_denied_and_the_fetch_is_missing_or_refused() {
+    // (存在確認の応答, マニフェスト取得の応答)
+    let cases: [(u16, &str, u16, &str); 3] = [
+        // 認証の方式を示さない 401、取得は「存在しない」で隠す
+        (
+            401,
+            "",
+            404,
+            r#"{"errors":[{"code":"NAME_UNKNOWN","message":"x"}]}"#,
+        ),
+        // 403、取得も OCI の封筒だが、認可系ではないコード
+        (
+            403,
+            "",
+            403,
+            r#"{"errors":[{"code":"TOOMANYREQUESTS","message":"x"}]}"#,
+        ),
+        // 想定外の 3xx 以外の 4xx
+        (410, "", 404, ""),
+    ];
+    for (probe_status, probe_body, fetch_status, fetch_body) in cases {
+        let manifest = server_manifest();
+        let upstream = serving_upstream(&manifest, b"x").await;
+        let dir = tempdir().unwrap();
+        let app = build_router_shared(server_state(
+            dir.path(),
+            &upstream.uri(),
+            Some(Duration::ZERO),
+        ));
+        let uri = format!("/v2/{SERVER_REPO}/manifests/latest");
+        assert_eq!(server_get(&app, &uri).await.0, axum::http::StatusCode::OK);
+
+        upstream.reset().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/v2/{SERVER_REPO}/tags/list")))
+            .respond_with(ResponseTemplate::new(probe_status).set_body_string(probe_body))
+            .mount(&upstream)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(fetch_status).set_body_string(fetch_body))
+            .mount(&upstream)
+            .await;
+
+        let (status, headers, body) = server_get(&app, &uri).await;
+        assert_ne!(
+            body, manifest,
+            "存在確認 {probe_status} / 取得 {fetch_status} で保存済みの内容を配信している: {status} {headers:?}"
+        );
+    }
+}
+
+/// 設定に無い上流を `?ns=` に指定した要求は、保存済みの内容があっても 400。
+#[tokio::test]
+async fn unknown_namespace_is_bad_request_even_when_the_content_is_stored() {
+    let manifest = server_manifest();
+    let blob = b"layer-bytes".to_vec();
+    let upstream = serving_upstream(&manifest, &blob).await;
+    let dir = tempdir().unwrap();
+    let app = build_router_shared(server_state(dir.path(), &upstream.uri(), None));
+    for uri in [
+        format!("/v2/{SERVER_REPO}/manifests/{}", digest_of(&manifest)),
+        format!("/v2/{SERVER_REPO}/blobs/{}", digest_of(&blob)),
+    ] {
+        assert_eq!(server_get(&app, &uri).await.0, axum::http::StatusCode::OK);
+        assert_eq!(
+            server_get(&app, &format!("{uri}?ns=nope.example")).await.0,
+            axum::http::StatusCode::BAD_REQUEST,
+            "{uri}"
+        );
+    }
+}
+
+/// REQ-0035: 保存済みの blob への Range 要求（上流へ問い合わせずに返す経路）も、
+/// 指定された範囲だけを 206 で返す。
+#[tokio::test]
+async fn range_request_on_a_stored_blob_returns_partial_content_without_the_upstream() {
+    let manifest = server_manifest();
+    let blob = b"0123456789".to_vec();
+    let upstream = serving_upstream(&manifest, &blob).await;
+    let dir = tempdir().unwrap();
+    let app = build_router_shared(server_state(dir.path(), &upstream.uri(), None));
+    let uri = format!("/v2/{SERVER_REPO}/blobs/{}", digest_of(&blob));
+    assert_eq!(server_get(&app, &uri).await.0, axum::http::StatusCode::OK);
+    let before = upstream.received_requests().await.unwrap().len();
+
+    let response = app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri(&uri)
+                .header("Range", "bytes=2-5")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        response
+            .headers()
+            .get("content-range")
+            .and_then(|value| value.to_str().ok()),
+        Some("bytes 2-5/10")
+    );
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(&body[..], b"2345");
+    assert_eq!(upstream.received_requests().await.unwrap().len(), before);
+}
