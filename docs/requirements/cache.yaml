@@ -107,6 +107,8 @@ requirements:
       - kind: test
         ref: tests/cache.rs::stale_is_not_served_when_the_probe_is_denied_and_the_fetch_is_missing_or_refused
       - kind: test
+        ref: tests/cache.rs::expired_tag_manifest_is_served_stale_when_the_refetch_hangs
+      - kind: test
         ref: tests/routing.rs::probe_separates_transient_failure_from_denial
 
   - id: REQ-0015

@@ -75,6 +75,8 @@ requirements:
     verification:
       - kind: test
         ref: tests/conformance.rs::manifest_media_type_negotiation
+      - kind: test
+        ref: tests/cache.rs::stored_tag_without_media_type_is_not_acceptable_for_a_disjoint_accept
 
   - id: REQ-0034
     title: マニフェストリストの透過

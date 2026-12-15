@@ -515,6 +515,16 @@ impl ManifestCache {
                 }))
             }
             ManifestReference::Tag(tag) => {
+                // REQ-0033: 提供できるメディアタイプと Accept の交差が空なら、保存済みの
+                // 内容の `mediaType` に依らず提供できない（`get_by_tag` と同じ判定）。
+                if let Some(requested) = accept {
+                    if !ACCEPTED_MEDIA_TYPES
+                        .iter()
+                        .any(|supported| requested.contains(supported))
+                    {
+                        return Err(ManifestFetchError::NotAcceptable);
+                    }
+                }
                 let now = tokio::time::Instant::now();
                 for upstream_id in upstream_ids {
                     let key = (
@@ -546,6 +556,36 @@ impl ManifestCache {
                 Ok(None)
             }
         }
+    }
+
+    /// 有効期間を過ぎていても、保存済みのタグ参照の内容を stale として返す
+    /// （REQ-0014）。上流への再取得が時間内に終わらなかった時に使う。Accept に
+    /// 適合しない内容は返さない。
+    pub async fn stale(
+        &self,
+        upstream_id: &str,
+        repository: &str,
+        tag: &str,
+        accept: Option<&[&str]>,
+    ) -> Option<ManifestResponse> {
+        let key = (
+            upstream_id.to_string(),
+            repository.to_string(),
+            tag.to_string(),
+        );
+        let state = self.tag_state.lock().unwrap().get(&key).cloned()?;
+        let content = self.read_stored(&state.digest).await.ok()?;
+        let media_type = parse_media_type(&content);
+        if !is_acceptable(media_type.as_deref(), accept) {
+            return None;
+        }
+        Some(ManifestResponse {
+            content,
+            digest: state.digest,
+            stale: true,
+            media_type,
+            hit: false,
+        })
     }
 
     /// タグ参照について、有効期間を過ぎていても保存済みの状態があるか。上流へ

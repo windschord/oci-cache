@@ -309,6 +309,8 @@ async fn handle_v2_request(
         _ => {}
     }
 
+    // 上流に届かないと判定された後の再取得か（下の `Unreachable` の経路）。
+    let mut after_unreachable = false;
     let resolved_upstream = match state.router.resolve(repository, ns_hint).await {
         Ok(resolution) => resolution.upstream,
         Err(RoutingError::NotFoundOnAnyUpstream) => return StatusCode::NOT_FOUND.into_response(),
@@ -323,6 +325,7 @@ async fn handle_v2_request(
                     .manifest_cache
                     .has_tag_state(&id, repository, reference) =>
         {
+            after_unreachable = true;
             id
         }
         Err(RoutingError::Unreachable(_) | RoutingError::Denied(_)) => {
@@ -343,16 +346,32 @@ async fn handle_v2_request(
             } else {
                 ManifestReference::Tag(reference.to_string())
             };
-            match state
-                .manifest_cache
-                .get_filtered(
-                    upstream,
-                    repository,
-                    &manifest_reference,
-                    accept_refs.as_deref(),
-                )
-                .await
-            {
+            let fetch = state.manifest_cache.get_filtered(
+                upstream,
+                repository,
+                &manifest_reference,
+                accept_refs.as_deref(),
+            );
+            let fetched = if after_unreachable {
+                // 存在確認が打ち切られた上流は、再取得の途中（トークンの要求など）でも
+                // 応答しないことがある。存在確認と同じ待ち時間で打ち切り、保存済みの
+                // 内容を stale として返す。時間内に失敗した場合の判定（認可の拒否は
+                // 返さない）は `ManifestCache` がそのまま行う。
+                match tokio::time::timeout(state.upstreams.probe_timeout, fetch).await {
+                    Ok(result) => result,
+                    Err(_) => match state
+                        .manifest_cache
+                        .stale(&upstream.id, repository, reference, accept_refs.as_deref())
+                        .await
+                    {
+                        Some(response) => Ok(response),
+                        None => return StatusCode::BAD_GATEWAY.into_response(),
+                    },
+                }
+            } else {
+                fetch.await
+            };
+            match fetched {
                 Ok(response) => {
                     manifest_response(
                         &state,

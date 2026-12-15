@@ -1913,3 +1913,68 @@ async fn range_request_on_a_stored_blob_returns_partial_content_without_the_upst
     assert_eq!(&body[..], b"2345");
     assert_eq!(upstream.received_requests().await.unwrap().len(), before);
 }
+
+/// REQ-0033: 保存済みの内容に `mediaType` が無くても、提供できるメディアタイプと
+/// `Accept` の交差が空なら 406 を返す（保存済みの内容を先に返す経路でも）。
+#[tokio::test]
+async fn stored_tag_without_media_type_is_not_acceptable_for_a_disjoint_accept() {
+    let manifest = br#"{"schemaVersion":2,"config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:0000000000000000000000000000000000000000000000000000000000000000","size":0},"layers":[]}"#.to_vec();
+    let upstream = serving_upstream(&manifest, b"x").await;
+    let dir = tempdir().unwrap();
+    let app = build_router_shared(server_state(dir.path(), &upstream.uri(), None));
+    let uri = format!("/v2/{SERVER_REPO}/manifests/latest");
+    assert_eq!(server_get(&app, &uri).await.0, axum::http::StatusCode::OK);
+
+    let response = app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri(&uri)
+                .header("Accept", "text/plain")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::NOT_ACCEPTABLE);
+}
+
+/// 存在確認が打ち切られた上流が、再取得の途中でも応答しない時は、再取得を存在確認と
+/// 同じ待ち時間で打ち切り、保存済みの内容を stale として返す。打ち切らないと、
+/// 保存済みの内容があっても応答が返らない。
+#[tokio::test]
+async fn expired_tag_manifest_is_served_stale_when_the_refetch_hangs() {
+    let manifest = server_manifest();
+    let upstream = serving_upstream(&manifest, b"x").await;
+    let dir = tempdir().unwrap();
+    let app = build_router_shared(server_state(
+        dir.path(),
+        &upstream.uri(),
+        Some(Duration::ZERO),
+    ));
+    let uri = format!("/v2/{SERVER_REPO}/manifests/latest");
+    assert_eq!(server_get(&app, &uri).await.0, axum::http::StatusCode::OK);
+
+    // 存在確認は 503、取得は接続を受け付けたまま応答しない
+    upstream.reset().await;
+    Mock::given(method("GET"))
+        .and(path(format!("/v2/{SERVER_REPO}/tags/list")))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&upstream)
+        .await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(60)))
+        .mount(&upstream)
+        .await;
+
+    let started = std::time::Instant::now();
+    let (status, headers, body) = server_get(&app, &uri).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(body, manifest);
+    assert!(headers.get("warning").is_some(), "{headers:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "再取得を打ち切っていない: {:?}",
+        started.elapsed()
+    );
+}

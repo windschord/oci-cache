@@ -12,7 +12,7 @@
 | US-001 | REQ-0008 | システムは docker.io、ghcr.io、quay.io の3つの上流レジストリへの問い合わせに対応しなければならない | test:tests/routing.rs::all_configured_upstreams_reachable |
 | US-001 | REQ-0009 | 運用者が上流レジストリの識別子を順序付きで設定した時、システムは設定された順序を上流レジストリへの問い合わせ順序として使用しなければならない | test:tests/routing.rs::configured_upstream_order_is_used |
 | US-001 | REQ-0030 | システムは OCI Distribution Specification が定める取得系エンドポイントに準拠して応答しなければならない | test:tests/conformance.rs::oci_distribution_spec_pull_suite |
-| US-001 | REQ-0033 | クライアントが Accept ヘッダで受け入れ可能なメディアタイプを指定した時、システムは指定された範囲に含まれるメディアタイプでマニフェストを返さなければならない | test:tests/conformance.rs::manifest_media_type_negotiation |
+| US-001 | REQ-0033 | クライアントが Accept ヘッダで受け入れ可能なメディアタイプを指定した時、システムは指定された範囲に含まれるメディアタイプでマニフェストを返さなければならない | test:tests/conformance.rs::manifest_media_type_negotiation, test:tests/cache.rs::stored_tag_without_media_type_is_not_acceptable_for_a_disjoint_accept |
 | US-001 | REQ-0034 | 要求されたマニフェストがマニフェストリストである時、システムはプラットフォームの選択を行わずマニフェストリストのまま返さなければならない | test:tests/conformance.rs::manifest_list_passed_through_unmodified |
 | US-001 | REQ-0054 | 運用者が証明書と秘密鍵を設定した時、システムは TLS による接続を受け付けなければならない | test:tests/platform.rs::tls_listener_accepts_configured_certificate |
 | US-001 | REQ-0056 | 記録された上流レジストリがリポジトリ参照に対して不存在を返した時、システムはその記録を破棄して順序フォールバックを再実行しなければならない | test:tests/routing.rs::routing_memo_discarded_when_recorded_upstream_misses |
@@ -23,7 +23,7 @@
 | US-002 | REQ-0006 | システムはクライアントが指定するイメージ参照に、上流レジストリを識別するための追加のパス要素を要求してはならない | test:tests/routing.rs::pull_path_has_no_upstream_prefix |
 | US-002 | REQ-0030 | システムは OCI Distribution Specification が定める取得系エンドポイントに準拠して応答しなければならない | test:tests/conformance.rs::oci_distribution_spec_pull_suite |
 | US-002 | REQ-0032 | システムはマニフェストの応答に Docker-Content-Digest ヘッダを含め、その値を応答本文から計算したダイジェストと一致させなければならない | test:tests/conformance.rs::content_digest_header_matches_body |
-| US-002 | REQ-0033 | クライアントが Accept ヘッダで受け入れ可能なメディアタイプを指定した時、システムは指定された範囲に含まれるメディアタイプでマニフェストを返さなければならない | test:tests/conformance.rs::manifest_media_type_negotiation |
+| US-002 | REQ-0033 | クライアントが Accept ヘッダで受け入れ可能なメディアタイプを指定した時、システムは指定された範囲に含まれるメディアタイプでマニフェストを返さなければならない | test:tests/conformance.rs::manifest_media_type_negotiation, test:tests/cache.rs::stored_tag_without_media_type_is_not_acceptable_for_a_disjoint_accept |
 | US-002 | REQ-0034 | 要求されたマニフェストがマニフェストリストである時、システムはプラットフォームの選択を行わずマニフェストリストのまま返さなければならない | test:tests/conformance.rs::manifest_list_passed_through_unmodified |
 | US-002 | REQ-0035 | クライアントが Range ヘッダを指定して blob を要求した時、システムは指定された範囲のみを返さなければならない | test:tests/conformance.rs::range_request_returns_partial_content, test:tests/cache.rs::range_request_on_a_stored_blob_returns_partial_content_without_the_upstream |
 | US-003 | REQ-0009 | 運用者が上流レジストリの識別子を順序付きで設定した時、システムは設定された順序を上流レジストリへの問い合わせ順序として使用しなければならない | test:tests/routing.rs::configured_upstream_order_is_used |
@@ -44,7 +44,7 @@
 | US-004 | REQ-0010 | 上流レジストリから blob を取得した時、システムはその blob をダイジェストを鍵として保存し、以降の同一ダイジェストへの要求に対して上流レジストリへ問い合わせずに応答しなければならない | test:tests/cache.rs::blob_served_from_store_without_upstream_call, test:tests/cache.rs::stored_blob_is_served_through_the_server_while_upstream_is_down, test:tests/cache.rs::cache_hits_through_the_server_make_no_upstream_requests |
 | US-004 | REQ-0011 | クライアントがタグを指定してマニフェストを要求し、かつ保存済みマニフェストの有効期間が経過している時、システムは上流レジストリへ再問い合わせしなければならない | test:tests/cache.rs::expired_tag_manifest_triggers_revalidation, test:tests/cache.rs::fresh_tag_manifest_is_served_through_the_server_while_upstream_is_down |
 | US-004 | REQ-0012 | クライアントがダイジェストを指定してマニフェストを要求した時、システムは保存済みマニフェストが存在すれば有効期間を確認せずに応答しなければならない | test:tests/cache.rs::digest_manifest_never_revalidated, test:tests/cache.rs::cache_hits_through_the_server_make_no_upstream_requests |
-| US-004 | REQ-0014 | 上流レジストリへの問い合わせが失敗した時、システムは保存済みの内容が存在すればそれを返し、その応答が再検証されていないことをクライアントへ示さなければならない | test:tests/cache.rs::stale_content_served_when_upstream_unreachable, test:tests/cache.rs::expired_tag_manifest_is_served_stale_through_the_server_while_upstream_is_down, test:tests/cache.rs::expired_tag_manifest_is_not_served_when_upstream_denies_access, test:tests/cache.rs::stale_is_not_served_when_the_probe_is_denied_and_the_fetch_is_missing_or_refused, test:tests/routing.rs::probe_separates_transient_failure_from_denial |
+| US-004 | REQ-0014 | 上流レジストリへの問い合わせが失敗した時、システムは保存済みの内容が存在すればそれを返し、その応答が再検証されていないことをクライアントへ示さなければならない | test:tests/cache.rs::stale_content_served_when_upstream_unreachable, test:tests/cache.rs::expired_tag_manifest_is_served_stale_through_the_server_while_upstream_is_down, test:tests/cache.rs::expired_tag_manifest_is_not_served_when_upstream_denies_access, test:tests/cache.rs::stale_is_not_served_when_the_probe_is_denied_and_the_fetch_is_missing_or_refused, test:tests/cache.rs::expired_tag_manifest_is_served_stale_when_the_refetch_hangs, test:tests/routing.rs::probe_separates_transient_failure_from_denial |
 | US-004 | REQ-0015 | システムはタグを指定して取得したマニフェストの既定の有効期間を30分としなければならない | test:tests/cache.rs::tag_manifest_default_ttl_is_30_minutes |
 | US-004 | REQ-0016 | 運用者が上流レジストリの認証情報を設定した時、システムは当該上流レジストリへの問い合わせにその認証情報を使用しなければならない | test:tests/cache.rs::configured_credentials_used_for_upstream_request |
 | US-004 | REQ-0017 | 利用者が Web UI から再取得を指示した時、システムは有効期間の残りにかかわらず上流レジストリへ問い合わせ、保存内容を更新しなければならない | test:tests/ui.rs::force_refresh_bypasses_remaining_ttl |
