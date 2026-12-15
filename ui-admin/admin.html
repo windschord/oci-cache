@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>oci-cache 管理</title>
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <header>
+      <h1>oci-cache 管理</h1>
+      <p class="note">
+        拒否リストに登録したリポジトリ参照とダイジェストは、保存済みでも配信されません（HTTP 403）。
+        この画面は管理用待ち受けだけが配信します。
+      </p>
+    </header>
+
+    <main>
+      <!-- REQ-0064: 操作には管理用トークンが要る。トークンはこのページの
+           メモリ上にだけ保持し、保存しない -->
+      <section id="auth">
+        <h2>管理用トークン</h2>
+        <label>
+          トークン
+          <input type="password" data-role="admin-token" autocomplete="off" />
+        </label>
+        <button type="button" data-role="denylist-reload">一覧を読み込む</button>
+        <p class="placeholder" data-role="admin-message" role="status"></p>
+      </section>
+
+      <!-- REQ-0068: 拒否リストの一覧・登録・解除 -->
+      <section id="denylist">
+        <h2>拒否リスト</h2>
+        <p class="placeholder" data-role="denylist-empty" hidden>登録された対象はありません。</p>
+        <table data-role="denylist-table" hidden>
+          <thead>
+            <tr>
+              <th>種類</th>
+              <th>対象</th>
+              <th>理由</th>
+              <th>登録日時</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody data-role="denylist-rows"></tbody>
+        </table>
+
+        <form data-role="denylist-form">
+          <h3>登録</h3>
+          <p class="note">
+            リポジトリ参照の拒否は、そのパスでの要求を止めます。同じ内容を別の名前とダイジェストで
+            取得する経路は止まりません。内容そのものを止めるには、ダイジェストも登録してください。
+          </p>
+          <label>
+            種類
+            <select data-role="denylist-kind">
+              <option value="repository">リポジトリ参照（例: library/nginx）</option>
+              <option value="digest">ダイジェスト（sha256:...）</option>
+            </select>
+          </label>
+          <label>
+            対象
+            <input type="text" data-role="denylist-value" required size="70" />
+          </label>
+          <label>
+            理由（任意）
+            <input type="text" data-role="denylist-reason" maxlength="500" size="70" />
+          </label>
+          <button type="submit">拒否リストへ登録</button>
+        </form>
+      </section>
+    </main>
+
+    <script src="./admin.js"></script>
+  </body>
+</html>

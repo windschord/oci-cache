@@ -95,6 +95,7 @@ tests/storage.rs      REQ-0020 〜 0029
 tests/conformance.rs  REQ-0030 〜 0036
 tests/ui.rs           REQ-0040 〜 0047
 tests/platform.rs     REQ-0050 〜 0055
+tests/access.rs       REQ-0060 〜 0068
 ```
 
 テストを実装したら `validate --check-tests` が通るようになる。全テストが揃った時点で `.github/workflows/req-lint.yml` の `--check-tests` を有効化する。
@@ -123,6 +124,7 @@ data/
 ### 越えてはいけない制約
 
 - **書き込み系エンドポイントを実装しない**（REQ-0031）
+  - 管理用待ち受けの `/admin/api/*`（拒否リストの操作）は OCI の書き込み系ではない。ただしクライアント向けの待ち受けには載せない（REQ-0063）
 - **認証情報なしで取得できないイメージを保存しない**（REQ-0013）— 認証情報は Docker Hub の要求回数制限を緩和する目的に限る（REQ-0016）
 - **blob 全体を主記憶に載せない**（REQ-0051）— `pull_blob_stream` / `pull_blob_stream_partial` を使う
 - **メモリ上限を自前で持たない**（REQ-0055）— OS またはコンテナ実行環境に委ねる

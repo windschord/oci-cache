@@ -37,6 +37,22 @@ pub enum ConfigError {
     IncompleteTls,
     #[error("設定ファイル '{0}' が見つかりません")]
     NotFound(PathBuf),
+    #[error("[admin] token は {MIN_ADMIN_TOKEN_CHARS} 文字以上の、空白を含まない可視 ASCII 文字だけにしてください（REQ-0067）")]
+    AdminTokenTooShort,
+}
+
+/// REQ-0067: 管理用トークンの最小の文字数。
+pub const MIN_ADMIN_TOKEN_CHARS: usize = 16;
+
+/// REQ-0066: 管理用待ち受けの既定の宛先（ループバック）。
+pub const DEFAULT_ADMIN_LISTEN: &str = "127.0.0.1:5001";
+
+/// 管理用待ち受けの設定（REQ-0063 〜 0066）。`[admin] token` が設定されて
+/// いる時だけ `Config::admin` に入る（REQ-0065）。
+#[derive(Debug, Clone)]
+pub struct AdminConfig {
+    pub listen: String,
+    pub token: String,
 }
 
 /// 起動に使う、読み込み済みの設定一式。
@@ -51,6 +67,9 @@ pub struct Config {
     pub force_refresh_cooldown: Duration,
     /// REQ-0020: OCI Image Layout の保存先。
     pub storage_path: PathBuf,
+    /// REQ-0063 〜 0066: 管理用待ち受け。トークン未設定なら `None`
+    /// （待ち受けを開始しない。REQ-0065）。
+    pub admin: Option<AdminConfig>,
 }
 
 impl Config {
@@ -81,6 +100,25 @@ impl Config {
             _ => return Err(ConfigError::IncompleteTls),
         };
 
+        let admin = match raw.admin.token.as_deref() {
+            None => None,
+            Some(token) => {
+                // `Authorization` ヘッダで送れるのは可視 ASCII だけ（`HeaderValue::to_str`
+                // は非 ASCII を拒否する）。非 ASCII のトークンを設定で通すと、正しい値を
+                // 送っても常に 401 になり、原因が分からない。空白や制御文字も、貼り付け
+                // の際の改行の混入になりやすいため受け付けない。
+                let valid = token.chars().count() >= MIN_ADMIN_TOKEN_CHARS
+                    && token.chars().all(|c| c.is_ascii_graphic());
+                if !valid {
+                    return Err(ConfigError::AdminTokenTooShort);
+                }
+                Some(AdminConfig {
+                    listen: raw.admin.listen.clone(),
+                    token: token.to_string(),
+                })
+            }
+        };
+
         Ok(Self {
             listen: raw.server.listen.clone(),
             tls,
@@ -94,6 +132,7 @@ impl Config {
                 &raw.ui.force_refresh_cooldown,
             )?,
             storage_path: PathBuf::from(&raw.storage.path),
+            admin,
         })
     }
 }
@@ -113,6 +152,7 @@ struct RawConfig {
     cache: RawCache,
     storage: RawStorage,
     ui: RawUi,
+    admin: RawAdmin,
     /// `[upstreams."<id>".auth]`（REQ-0016）。
     upstreams: HashMap<String, RawUpstreamEntry>,
 }
@@ -202,6 +242,25 @@ impl Default for RawUi {
     fn default() -> Self {
         Self {
             force_refresh_cooldown: "60s".to_string(),
+        }
+    }
+}
+
+/// `[admin]`（REQ-0063 〜 0067）。`token` が無ければ管理用待ち受けは無効。
+/// 環境変数 `OCI_CACHE_ADMIN__TOKEN` でも与えられる（トークンを設定
+/// ファイルに書かずに済む）。
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawAdmin {
+    listen: String,
+    token: Option<String>,
+}
+
+impl Default for RawAdmin {
+    fn default() -> Self {
+        Self {
+            listen: DEFAULT_ADMIN_LISTEN.to_string(),
+            token: None,
         }
     }
 }

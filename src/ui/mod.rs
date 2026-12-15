@@ -31,9 +31,18 @@ const RETRY_AFTER: &str = "Retry-After";
 /// `ui/` 配下の静的資産（REQ-0043）。実行ファイルへ埋め込む。デバッグ
 /// ビルドでは `rust-embed` の既定動作によりファイルシステムから都度読む
 /// ため、UI の見た目を調整するたびに再ビルドする必要が無い。
+///
+/// 管理画面（`ui-admin/`）はここに含めない。パスの文字列で弾くのではなく、
+/// 埋め込む対象のフォルダそのものを分けることで、パスの正規化の違い
+/// （`/./admin.html` など）で迂回される余地を無くす（REQ-0063）。
 #[derive(Embed)]
 #[folder = "ui/"]
 struct UiAssets;
+
+/// 管理用待ち受けだけが配信する静的資産（REQ-0068）。
+#[derive(Embed)]
+#[folder = "ui-admin/"]
+struct AdminAssets;
 
 /// 全要求の計測対象ごとの命中・不命中（REQ-0042）。`AppState` が1つ持ち、
 /// サーバーの生存期間だけ数える（再起動で失われる。永続化は要求されて
@@ -178,7 +187,24 @@ pub(crate) fn prometheus_handle() -> PrometheusHandle {
 pub(crate) async fn serve_asset(uri: Uri) -> Response {
     let path = uri.path().trim_start_matches('/');
     let path = if path.is_empty() { "index.html" } else { path };
-    match UiAssets::get(path) {
+    asset_response::<UiAssets>(path)
+}
+
+/// 管理用待ち受けの静的資産（REQ-0068）。ルート（`/`）は管理画面
+/// （`admin.html`）に読み替える。
+pub(crate) async fn serve_admin_asset(uri: Uri) -> Response {
+    let path = uri.path().trim_start_matches('/');
+    let path = if path.is_empty() { "admin.html" } else { path };
+    // 見た目は共通の `style.css` を使う。`ui/` から配信するのはこの1つだけで、
+    // クライアント向けの画面（`index.html` など）は管理用待ち受けへ出さない。
+    if path == "style.css" {
+        return asset_response::<UiAssets>(path);
+    }
+    asset_response::<AdminAssets>(path)
+}
+
+fn asset_response<E: Embed>(path: &str) -> Response {
+    match E::get(path) {
         Some(file) => {
             let mime = file.metadata.mimetype().to_string();
             ([(CONTENT_TYPE, mime)], file.data.into_owned()).into_response()
@@ -273,6 +299,19 @@ pub(crate) async fn post_refresh(
     let Some(upstream) = state.upstreams().find(&request.upstream) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
+    // 形式の誤った参照は、拒否リストの照合をすり抜けて上流へ届きうるので、
+    // 照合より前に退ける（`crate::names` 参照）。
+    if !crate::names::is_valid_repository_name(&request.repository)
+        || !crate::names::is_valid_tag(&request.tag)
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    // REQ-0060: 拒否リストに登録されたリポジトリ参照は、上流から取り直して
+    // 保存することもさせない（認証のない経路から、止めた対象の再取得と
+    // 上流への問い合わせを起こせてしまうため）。
+    if state.deny().is_repository_denied(&request.repository) {
+        return crate::server::denied_response();
+    }
     let key = (
         request.upstream.clone(),
         request.repository.clone(),
@@ -292,6 +331,11 @@ pub(crate) async fn post_refresh(
         .await
     {
         Ok(response) => {
+            // REQ-0060: 取り直した結果が拒否ダイジェストを指すなら、カタログへ
+            // 記録せず、ダイジェストも返さない。
+            if state.deny().is_digest_denied(&response.digest) {
+                return crate::server::denied_response();
+            }
             // カタログに反映する。保存自体は force_refresh が既に行って
             // いるため、ここはタグ→ダイジェストの記録だけを更新する
             // （REQ-0040 / REQ-0041）。
