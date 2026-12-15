@@ -72,6 +72,11 @@
 | US-007 | REQ-0066 | システムは管理用待ち受けの既定の宛先を、ループバックアドレスの 127.0.0.1:5001 としなければならない | test:tests/access.rs::admin_listen_defaults_to_loopback |
 | US-007 | REQ-0067 | システムは 16 文字に満たない管理用トークンを受け付けず、起動を失敗させなければならない | test:tests/access.rs::admin_token_shorter_than_16_characters_is_rejected |
 | US-007 | REQ-0068 | 運用者が管理用待ち受けで Web UI を開いた時、システムは拒否リストの一覧を表示し、登録と解除の操作を提供しなければならない | test:tests/access.rs::admin_ui_offers_denylist_controls |
+| US-007 | REQ-0069 | 運用者がキャッシュ済みのイメージのリポジトリ参照とタグを指定して拒否リストへ登録した時、システムはそのタグ名でのマニフェスト取得要求に、保存済みの内容が保持期限内であっても内容を返さず、上流レジストリへも問い合わせずに HTTP 403 Forbidden を返さなければならない。キャッシュにないタグ、および形式が正しくないタグは登録を受け付けない | test:tests/access.rs::denied_tag_is_not_served_even_when_cached, test:tests/access.rs::tag_that_is_not_cached_or_malformed_is_rejected, test:tests/access.rs::denied_tag_stays_denied_after_it_points_elsewhere |
+| US-007 | REQ-0070 | 運用者がタグを拒否リストへ登録した時、システムはその時点でそのタグが指しているマニフェスト（マニフェストリストの場合は子のマニフェストを含む）のダイジェストも、そのタグに由来するものとして拒否しなければならない。タグ名と導出したダイジェストは 1 回の書き込みで登録し、途中の状態を永続化してはならず、再起動後も同じ状態を保たなければならない | test:tests/access.rs::denying_a_tag_also_denies_its_manifest_digests, test:tests/access.rs::denying_an_image_index_tag_denies_its_child_manifests, test:tests/access.rs::tag_denial_and_derived_digests_survive_restart |
+| US-007 | REQ-0071 | システムはタグの拒否で、そのタグが指す config と層（layer）のダイジェストを、運用者が指定した場合に限って拒否しなければならない。指定しない場合、他のイメージと共有されている層の取得を妨げてはならない | test:tests/access.rs::layers_are_denied_only_when_requested |
+| US-007 | REQ-0072 | 運用者がタグの拒否を解除した時、システムはそのタグだけに由来する拒否もまとめて解除しなければならない。他のタグの拒否や運用者の直接登録でも拒否されているダイジェストは、拒否を続けなければならない。タグに由来するだけのダイジェストを、タグを解除せずに単独で解除する操作は受け付けてはならない | test:tests/access.rs::lifting_a_tag_denial_keeps_digests_denied_by_other_entries, test:tests/access.rs::derived_digest_cannot_be_lifted_on_its_own |
+| US-007 | REQ-0073 | 運用者が管理用待ち受けで Web UI を開いた時、システムはキャッシュ済みのイメージとタグの一覧を提示し、選んだタグの拒否と、その解除の操作を提供しなければならない。タグ以外の対象は、運用者が選ぶ操作と分けて提供しなければならない | test:tests/access.rs::admin_images_lists_cached_tags, test:tests/access.rs::admin_ui_offers_tag_selection |
 | US-008 | REQ-0024 | 上流レジストリから blob を取得した時、システムは受信した内容から計算したダイジェストが要求したダイジェストと一致しない場合、その内容を保存せず誤りを返さなければならない | test:tests/storage.rs::digest_mismatch_rejects_and_does_not_store |
 | US-008 | REQ-0029 | ダイジェストを指定してマニフェストを上流レジストリから取得した時、システムは受信した内容から計算したダイジェストが要求したダイジェストと一致しない場合、その内容を保存せず誤りを返さなければならない | test:tests/storage.rs::manifest_digest_mismatch_rejects_and_does_not_store |
 
@@ -83,4 +88,4 @@
 
 ## カバレッジ
 
-- 検証手段が定義された有効要求: 62/62（100%）
+- 検証手段が定義された有効要求: 67/67（100%）

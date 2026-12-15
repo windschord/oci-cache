@@ -302,7 +302,11 @@ pub(crate) async fn post_refresh(
     // REQ-0060: 拒否リストに登録されたリポジトリ参照は、上流から取り直して
     // 保存することもさせない（認証のない経路から、止めた対象の再取得と
     // 上流への問い合わせを起こせてしまうため）。
-    if state.deny().is_repository_denied(&request.repository) {
+    if state.deny().is_repository_denied(&request.repository)
+        || state
+            .deny()
+            .is_tag_denied(&request.repository, &request.tag)
+    {
         return crate::server::denied_response();
     }
     let key = (

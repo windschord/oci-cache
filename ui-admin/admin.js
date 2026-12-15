@@ -1,12 +1,14 @@
-// oci-cache の管理画面（REQ-0068）。依存を持たない（単一実行ファイルへ
-// 埋め込むため / REQ-0043）。拒否リストの一覧・登録・解除を、管理用
-// トークン（REQ-0064）を付けて /admin/api/denylist へ送る。
+// oci-cache の管理画面（REQ-0068 / REQ-0073）。依存を持たない（単一実行
+// ファイルへ埋め込むため / REQ-0043）。拒否リストの一覧・登録・解除を、管理用
+// トークン（REQ-0064）を付けて /admin/api/denylist へ送る。拒否するタグは、
+// /admin/api/images が返すキャッシュ済みのイメージとタグから選ぶ。
 //
 // トークンは入力欄の値をそのまま使い、localStorage などへは保存しない。
 // DOM へは textContent だけで書き込み、登録内容（利用者が決めた文字列）が
 // HTML として解釈されないようにする。
 
 const API = "/admin/api/denylist";
+const IMAGES_API = "/admin/api/images";
 
 const tokenInput = document.querySelector('[data-role="admin-token"]');
 const message = document.querySelector('[data-role="admin-message"]');
@@ -15,6 +17,17 @@ const empty = document.querySelector('[data-role="denylist-empty"]');
 const rows = document.querySelector('[data-role="denylist-rows"]');
 const form = document.querySelector('[data-role="denylist-form"]');
 const reloadButton = document.querySelector('[data-role="denylist-reload"]');
+const repositorySelect = document.querySelector('[data-role="image-repository"]');
+const tagList = document.querySelector('[data-role="image-tags"]');
+const imageEmpty = document.querySelector('[data-role="image-empty"]');
+const includeLayers = document.querySelector('[data-role="image-include-layers"]');
+const imageReason = document.querySelector('[data-role="image-reason"]');
+const imageDenyButton = document.querySelector('[data-role="image-deny"]');
+
+// 最後に読み込んだ、キャッシュ済みのイメージとタグ
+let images = [];
+
+const KIND_LABELS = { tag: "タグ", repository: "リポジトリ", digest: "ダイジェスト" };
 
 function setMessage(text) {
   message.textContent = text;
@@ -49,11 +62,19 @@ function cell(text) {
   return td;
 }
 
-function renderRow(entry) {
+function renderRow(entry, derivedCount) {
   const tr = document.createElement("tr");
+  const target = cell(entry.value);
+  if (entry.kind === "tag") {
+    // 導出したダイジェストは個別には並べず、件数だけを示す（解除はタグ単位）
+    target.append(document.createElement("br"));
+    const note = document.createElement("small");
+    note.textContent = `関連するダイジェスト ${derivedCount} 件も止めています`;
+    target.append(note);
+  }
   tr.append(
-    cell(entry.kind === "digest" ? "ダイジェスト" : "リポジトリ"),
-    cell(entry.value),
+    cell(KIND_LABELS[entry.kind] || entry.kind),
+    target,
     cell(entry.reason),
     cell(new Date(entry.registered_at * 1000).toLocaleString()),
   );
@@ -67,14 +88,71 @@ function renderRow(entry) {
   return tr;
 }
 
+// REQ-0072: タグの拒否に由来するだけのダイジェスト（manual が false）は、
+// タグを解除すれば外れるので、一覧には並べない。
+function visibleEntries(entries) {
+  return entries.filter((entry) => entry.kind !== "digest" || entry.manual);
+}
+
+function derivedCountOf(entries, tagValue) {
+  return entries.filter(
+    (e) => e.kind === "digest" && e.sources.includes(tagValue),
+  ).length;
+}
+
+// キャッシュ済みのイメージ一覧を読み込み、選択欄を作り直す。
+async function loadImages() {
+  images = await (await api("GET", IMAGES_API)).json();
+  const previous = repositorySelect.value;
+  const repositories = [...new Set(images.map((i) => i.repository))].sort();
+  repositorySelect.replaceChildren(
+    ...repositories.map((name) => {
+      const option = document.createElement("option");
+      option.value = name;
+      option.textContent = name;
+      return option;
+    }),
+  );
+  if (repositories.includes(previous)) repositorySelect.value = previous;
+  imageEmpty.hidden = repositories.length !== 0;
+  renderTags();
+}
+
+function renderTags() {
+  const tags = images
+    .filter((i) => i.repository === repositorySelect.value)
+    .sort((a, b) => a.tag.localeCompare(b.tag));
+  tagList.replaceChildren(
+    ...tags.map((image) => {
+      const label = document.createElement("label");
+      const box = document.createElement("input");
+      box.type = "checkbox";
+      box.value = image.tag;
+      box.disabled = image.denied;
+      label.append(box, ` ${image.tag}`);
+      if (image.denied) {
+        const note = document.createElement("small");
+        note.textContent = "（拒否中）";
+        label.append(note);
+      }
+      label.append(" ");
+      return label;
+    }),
+  );
+}
+
 // 一覧を読み込む。成否を返し、失敗した時はその理由を画面に残す。
 async function reload() {
   setMessage("読み込み中...");
   try {
     const entries = await (await api("GET", API)).json();
-    rows.replaceChildren(...entries.map(renderRow));
-    table.hidden = entries.length === 0;
-    empty.hidden = entries.length !== 0;
+    const shown = visibleEntries(entries);
+    rows.replaceChildren(
+      ...shown.map((entry) => renderRow(entry, derivedCountOf(entries, entry.value))),
+    );
+    table.hidden = shown.length === 0;
+    empty.hidden = shown.length !== 0;
+    await loadImages();
     setMessage("");
     return true;
   } catch (err) {
@@ -132,3 +210,42 @@ form.addEventListener("submit", async (event) => {
 });
 
 reloadButton.addEventListener("click", reload);
+
+// REQ-0073: 選んだタグを拒否する。タグごとに登録し、失敗したものは理由を示す。
+imageDenyButton.addEventListener("click", async () => {
+  const repository = repositorySelect.value;
+  const selected = [...tagList.querySelectorAll("input:checked")].map((b) => b.value);
+  if (!repository || selected.length === 0) {
+    setMessage("拒否するタグを選んでください");
+    return;
+  }
+  const layers = includeLayers.checked;
+  const summary = `${selected.map((t) => `${repository}:${t}`).join("\n")}${
+    layers ? "\n（config と層も止めます）" : ""
+  }`;
+  if (!window.confirm(`次のタグを拒否します。\n${summary}`)) return;
+
+  const failures = [];
+  for (const tag of selected) {
+    try {
+      await api("POST", API, {
+        kind: "tag",
+        value: `${repository}:${tag}`,
+        reason: imageReason.value,
+        include_layers: layers,
+      });
+    } catch (err) {
+      failures.push(`${tag}: ${err.message}`);
+    }
+  }
+  imageReason.value = "";
+  const done = `${selected.length - failures.length} 件を拒否しました。この時点から配信されません。`;
+  const failed = failures.length ? `失敗: ${failures.join(" / ")}` : "";
+  if (await reload()) {
+    setMessage([done, failed].filter(Boolean).join(" "));
+  } else {
+    setReloadFailedMessage(`${done}${failed}`);
+  }
+});
+
+repositorySelect.addEventListener("change", renderTags);

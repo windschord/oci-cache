@@ -202,8 +202,13 @@ async fn handle_v2_request(
 
     // REQ-0060 / REQ-0061: 拒否リストに登録された対象は、保存済みでも、
     // 上流へ問い合わせる前に止める。照合は主記憶だけで済む。
+    // REQ-0069: タグ名での取得も、拒否リストのタグに該当すれば止める。
+    // タグが指す先が後から変わっても、タグ名の拒否は続く。
     if state.deny.is_repository_denied(repository)
         || (is_digest(reference) && state.deny.is_digest_denied(reference))
+        || (verb == "manifests"
+            && !is_digest(reference)
+            && state.deny.is_tag_denied(repository, reference))
     {
         return denied_response();
     }

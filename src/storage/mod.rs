@@ -22,7 +22,7 @@ mod deny_index;
 mod tag_index;
 
 pub use access_index::AccessIndex;
-pub use deny_index::{DenyEntry, DenyError, DenyIndex, DenyKind};
+pub use deny_index::{tag_ref, validate_value, DenyEntry, DenyError, DenyIndex, DenyKind};
 pub use tag_index::TagIndex;
 
 use std::collections::HashSet;
@@ -307,6 +307,60 @@ impl Layout {
         Ok(entries)
     }
 
+    /// `repository:tag` が指す内容を、どの上流に記録されたものも合わせて辿る
+    /// （REQ-0070 / REQ-0071 のタグ拒否が、止めるダイジェストを導出するのに
+    /// 使う）。どの上流にも記録が無ければ `None`。
+    ///
+    /// マニフェスト（Image Index とその子を含む）と、config・layers を分けて
+    /// 返す。後者は他のイメージと共有されやすく、止めると巻き添えが出る
+    /// ため、呼び出し側が止めるかどうかを選べるようにする。保存済みの
+    /// マニフェストを読めなかった場合は、そこから先を辿れないだけで、
+    /// 辿れた分を返す。
+    pub async fn tag_contents(
+        &self,
+        repository: &str,
+        tag: &str,
+    ) -> Result<Option<TagContents>, BlobFetchError> {
+        let mut roots = Vec::new();
+        for upstream_id in self.list_upstream_ids().await? {
+            if let Some(digest) = self
+                .tag_index(&upstream_id)?
+                .get(repository, tag)
+                .await
+                .map_err(BlobFetchError::Io)?
+            {
+                roots.push(digest);
+            }
+        }
+        if roots.is_empty() {
+            return Ok(None);
+        }
+        let mut manifests = std::collections::BTreeSet::new();
+        let mut blobs = std::collections::BTreeSet::new();
+        let mut queue = Vec::new();
+        for root in roots {
+            if manifests.insert(root.clone()) {
+                queue.push(root);
+            }
+        }
+        while let Some(digest) = queue.pop() {
+            let referenced = self.referenced_digests(&digest).await;
+            blobs.extend(referenced.leaves);
+            for child in referenced.children {
+                if manifests.insert(child.clone()) {
+                    queue.push(child);
+                }
+            }
+        }
+        // マニフェストと config・layers が同じダイジェストになることは
+        // ないが、万一重なっても、止める範囲を広げないよう前者を優先する。
+        blobs.retain(|digest| !manifests.contains(digest));
+        Ok(Some(TagContents {
+            manifests: manifests.into_iter().collect(),
+            blobs: blobs.into_iter().collect(),
+        }))
+    }
+
     /// 現在どの上流のどのタグからも（直接・間接に）辿れるダイジェストの集合。
     ///
     /// タグが直接指すダイジェストだけでなく、そこから `referenced_digests`
@@ -407,6 +461,15 @@ impl Layout {
 struct ReferencedDigests {
     leaves: Vec<String>,
     children: Vec<String>,
+}
+
+/// [`Layout::tag_contents`] の戻り値。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TagContents {
+    /// タグが指すマニフェスト。Image Index なら、その子マニフェストも含む。
+    pub manifests: Vec<String>,
+    /// マニフェストが指す config と layers。
+    pub blobs: Vec<String>,
 }
 
 /// 保存済みのリポジトリ参照・タグ1件（REQ-0040 / REQ-0041）。

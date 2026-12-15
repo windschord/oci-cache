@@ -10,7 +10,7 @@
     <header>
       <h1>oci-cache 管理</h1>
       <p class="note">
-        拒否リストに登録したリポジトリ参照とダイジェストは、保存済みでも配信されません（HTTP 403）。
+        拒否リストに登録したイメージのタグ・リポジトリ参照・ダイジェストは、保存済みでも配信されません（HTTP 403）。
         この画面は管理用待ち受けだけが配信します。
       </p>
     </header>
@@ -28,7 +28,38 @@
         <p class="placeholder" data-role="admin-message" role="status"></p>
       </section>
 
-      <!-- REQ-0068: 拒否リストの一覧・登録・解除 -->
+      <!-- REQ-0073: キャッシュ済みのイメージとタグを選んで拒否する -->
+      <section id="images">
+        <h2>イメージとタグを選んで拒否</h2>
+        <p class="note">
+          キャッシュ済みのイメージとタグから選びます。選んだタグでの取得と、そのタグが今指している
+          マニフェストの取得（別の名前やダイジェスト指定を含む）が止まります。
+        </p>
+        <label>
+          イメージ
+          <select data-role="image-repository"></select>
+        </label>
+        <fieldset>
+          <legend>拒否するタグ</legend>
+          <div data-role="image-tags"></div>
+          <p class="placeholder" data-role="image-empty" hidden>キャッシュ済みのイメージがありません。</p>
+        </fieldset>
+        <label>
+          <input type="checkbox" data-role="image-include-layers" />
+          config と層（layer）も止める
+        </label>
+        <p class="note">
+          既定では止めません。層は他のイメージと共有されていることが多く、止めると無関係なイメージの
+          取得も 403 になります。内容そのものを配信してはならない場合にだけ選んでください。
+        </p>
+        <label>
+          理由（任意）
+          <input type="text" data-role="image-reason" maxlength="500" size="70" />
+        </label>
+        <button type="button" data-role="image-deny">選んだタグを拒否</button>
+      </section>
+
+      <!-- REQ-0068: 拒否リストの一覧・解除 -->
       <section id="denylist">
         <h2>拒否リスト</h2>
         <p class="placeholder" data-role="denylist-empty" hidden>登録された対象はありません。</p>
@@ -45,29 +76,31 @@
           <tbody data-role="denylist-rows"></tbody>
         </table>
 
-        <form data-role="denylist-form">
-          <h3>登録</h3>
-          <p class="note">
-            リポジトリ参照の拒否は、そのパスでの要求を止めます。同じ内容を別の名前とダイジェストで
-            取得する経路は止まりません。内容そのものを止めるには、ダイジェストも登録してください。
-          </p>
-          <label>
-            種類
-            <select data-role="denylist-kind">
-              <option value="repository">リポジトリ参照（例: library/nginx）</option>
-              <option value="digest">ダイジェスト（sha256:...）</option>
-            </select>
-          </label>
-          <label>
-            対象
-            <input type="text" data-role="denylist-value" required size="70" />
-          </label>
-          <label>
-            理由（任意）
-            <input type="text" data-role="denylist-reason" maxlength="500" size="70" />
-          </label>
-          <button type="submit">拒否リストへ登録</button>
-        </form>
+        <details>
+          <summary>リポジトリ参照・ダイジェストを直接登録</summary>
+          <form data-role="denylist-form">
+            <p class="note">
+              リポジトリ参照の拒否は、そのパスでの要求を止めます。同じ内容を別の名前とダイジェストで
+              取得する経路は止まりません（イメージのタグを選んで拒否すると、その経路も止まります）。
+            </p>
+            <label>
+              種類
+              <select data-role="denylist-kind">
+                <option value="repository">リポジトリ参照（例: library/nginx）</option>
+                <option value="digest">ダイジェスト（sha256:...）</option>
+              </select>
+            </label>
+            <label>
+              対象
+              <input type="text" data-role="denylist-value" required size="70" />
+            </label>
+            <label>
+              理由（任意）
+              <input type="text" data-role="denylist-reason" maxlength="500" size="70" />
+            </label>
+            <button type="submit">拒否リストへ登録</button>
+          </form>
+        </details>
       </section>
     </main>
 
