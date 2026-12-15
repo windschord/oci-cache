@@ -310,6 +310,8 @@ async fn unreferenced_blob_is_collected() {
         .put_tag("docker.io", repo, tag, &new_manifest_digest)
         .await
         .unwrap();
+    // 回収は応答の経路ではなく維持管理が行う
+    layout.collect_pending_garbage().await.unwrap();
 
     let blobs_dir = root.path().join("blobs/sha256");
     let exists = |digest: &str| {
@@ -931,6 +933,7 @@ async fn tag_replacement_collects_only_what_the_old_manifest_released() {
         .put_tag("docker.io", "library/app", "v1", &digest_of(&new_manifest))
         .await
         .unwrap();
+    layout.collect_pending_garbage().await.unwrap();
 
     let exists = |bytes: &[u8]| blob_exists(root.path(), &digest_of(bytes));
     assert!(
@@ -963,8 +966,233 @@ async fn removed_tag_releases_its_blobs() {
         .remove_tag("docker.io", "library/app", "v1")
         .await
         .unwrap();
+    layout.collect_pending_garbage().await.unwrap();
 
     for bytes in [config, layer, manifest.as_slice()] {
         assert!(!blob_exists(root.path(), &digest_of(bytes)));
     }
+}
+
+// ---------------------------------------------------------------------------
+// 定期メンテナンス（バックグラウンドのタスク）。REQ-0074 / REQ-0075
+// ---------------------------------------------------------------------------
+
+use oci_cache::storage::{spawn_maintenance, MaintenanceSchedule};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// 条件が満たされるまで待つ（タスクの完了を時間で決め打たない）。
+async fn eventually(what: &str, mut condition: impl FnMut() -> bool) {
+    for _ in 0..200 {
+        if condition() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("{what}");
+}
+
+/// 周期をほぼ無効にして、通知による起動だけを確かめるための周期。
+fn only_notifications() -> MaintenanceSchedule {
+    MaintenanceSchedule {
+        flush_interval: Duration::from_secs(3600),
+        evict_interval: Duration::from_secs(3600),
+        housekeeping_interval: Duration::from_secs(3600),
+        min_gap: Duration::ZERO,
+    }
+}
+
+/// REQ-0074: 容量を超えると、要求の処理とは別のタスクが退避する。
+#[tokio::test]
+async fn background_maintenance_evicts_when_capacity_is_exceeded() {
+    let root = tempdir().unwrap();
+    let layout = Arc::new(Layout::new(root.path(), Some(150)).unwrap());
+    let task = spawn_maintenance(Arc::clone(&layout), only_notifications());
+    let (a, b) = (vec![1u8; 100], vec![2u8; 100]);
+
+    layout.store_blob(&digest_of(&a), &a).await.unwrap();
+    layout.store_blob(&digest_of(&b), &b).await.unwrap();
+
+    eventually("容量超過の後、退避されない", || {
+        !blob_exists(root.path(), &digest_of(&a))
+    })
+    .await;
+    assert!(blob_exists(root.path(), &digest_of(&b)));
+    task.abort();
+}
+
+/// REQ-0074: 通知が無くても、周期ごとに退避を行う（要求が途絶えている間も、
+/// 超過を放置しない）。
+#[tokio::test]
+async fn background_maintenance_evicts_periodically_without_notification() {
+    let root = tempdir().unwrap();
+    let layout = Arc::new(Layout::new(root.path(), Some(150)).unwrap());
+    let (a, b) = (vec![1u8; 100], vec![2u8; 100]);
+    layout.store_blob(&digest_of(&a), &a).await.unwrap();
+    layout.store_blob(&digest_of(&b), &b).await.unwrap();
+    // 通知を使い切ってから、周期だけで動くタスクを起動する
+    layout.wait_for_maintenance_request().await;
+    let schedule = MaintenanceSchedule {
+        evict_interval: Duration::from_millis(50),
+        ..only_notifications()
+    };
+
+    let task = spawn_maintenance(Arc::clone(&layout), schedule);
+
+    eventually("周期の退避が行われない", || {
+        !blob_exists(root.path(), &digest_of(&a))
+    })
+    .await;
+    task.abort();
+}
+
+/// REQ-0074 / REQ-0025: タグから外れた内容の回収は、置換の後に別のタスクが
+/// 行う（置換の応答では行わない）。
+#[tokio::test]
+async fn background_maintenance_collects_released_content_after_tag_replacement() {
+    let root = tempdir().unwrap();
+    let layout = Arc::new(Layout::new(root.path(), Some(u64::MAX)).unwrap());
+    let task = spawn_maintenance(Arc::clone(&layout), only_notifications());
+    let (old_config, new_config) = (b"old config".as_slice(), b"new config".as_slice());
+    let old_manifest = manifest_with(old_config, &[]);
+    let new_manifest = manifest_with(new_config, &[]);
+    for bytes in [
+        old_config,
+        new_config,
+        old_manifest.as_slice(),
+        new_manifest.as_slice(),
+    ] {
+        layout.store_blob(&digest_of(bytes), bytes).await.unwrap();
+    }
+    layout
+        .put_tag("docker.io", "library/app", "v1", &digest_of(&old_manifest))
+        .await
+        .unwrap();
+
+    layout
+        .put_tag("docker.io", "library/app", "v1", &digest_of(&new_manifest))
+        .await
+        .unwrap();
+
+    eventually(
+        "置換の後、旧マニフェストが回収されない",
+        || !blob_exists(root.path(), &digest_of(&old_manifest)),
+    )
+    .await;
+    assert!(!blob_exists(root.path(), &digest_of(old_config)));
+    assert!(blob_exists(root.path(), &digest_of(&new_manifest)));
+    task.abort();
+}
+
+/// REQ-0074: 置換の応答（`put_tag`）自体は回収を行わない。回収は維持管理が
+/// 呼ばれて初めて行われる。
+#[tokio::test]
+async fn tag_replacement_does_not_collect_inside_the_request() {
+    let root = tempdir().unwrap();
+    let layout = Layout::new(root.path(), Some(u64::MAX)).unwrap();
+    let old_manifest = manifest_with(b"c1", &[]);
+    let new_manifest = manifest_with(b"c2", &[]);
+    for bytes in [old_manifest.as_slice(), new_manifest.as_slice()] {
+        layout.store_blob(&digest_of(bytes), bytes).await.unwrap();
+    }
+    layout
+        .put_tag("docker.io", "library/app", "v1", &digest_of(&old_manifest))
+        .await
+        .unwrap();
+    layout
+        .put_tag("docker.io", "library/app", "v1", &digest_of(&new_manifest))
+        .await
+        .unwrap();
+
+    assert!(
+        blob_exists(root.path(), &digest_of(&old_manifest)),
+        "置換の応答の中で回収している"
+    );
+    let report = layout.run_housekeeping_once().await.unwrap();
+    assert_eq!(report.collected, vec![digest_of(&old_manifest)]);
+}
+
+/// REQ-0074: 取得途中の残骸（古い一時ファイル）だけを削除する。更新されて
+/// 間もない（取得中かもしれない）ものには触れない。
+#[tokio::test]
+async fn housekeeping_removes_only_old_temp_files() {
+    let root = tempdir().unwrap();
+    let layout = Layout::new(root.path(), Some(u64::MAX)).unwrap();
+    let blobs = root.path().join("blobs/sha256");
+    let hex = |seed: &[u8]| hex::encode(Sha256::digest(seed));
+    let old_temp = blobs.join(format!("{}.tmp.1.0", hex(b"old")));
+    let fresh_temp = blobs.join(format!("{}.tmp.1.1", hex(b"fresh")));
+    std::fs::write(&old_temp, b"old partial").unwrap();
+    std::fs::write(&fresh_temp, b"fresh partial").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&old_temp)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(2 * 60 * 60))
+        .unwrap();
+
+    let report = layout.run_housekeeping_once().await.unwrap();
+
+    assert_eq!(report.temp_files_removed, 1);
+    assert!(!old_temp.exists(), "古い一時ファイルが残っている");
+    assert!(
+        fresh_temp.exists(),
+        "取得中かもしれない一時ファイルを消した"
+    );
+}
+
+/// REQ-0075: 索引ファイルの最適化で、削除で空いた領域が詰まる。
+#[test]
+fn maintenance_compacts_the_access_index() {
+    use oci_cache::storage::AccessIndex;
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("index.redb");
+    let index = AccessIndex::open(&path).unwrap();
+    for i in 0..20_000 {
+        index.touch(&format!("sha256:{i:064x}"), 1);
+    }
+    index.flush().unwrap();
+    for i in 0..20_000 {
+        index.remove(&format!("sha256:{i:064x}"));
+    }
+    index.flush().unwrap();
+    let before = std::fs::metadata(&path).unwrap().len();
+
+    index.compact().unwrap();
+
+    let after = std::fs::metadata(&path).unwrap().len();
+    assert!(after < before, "最適化で縮んでいない: {before} → {after}");
+}
+
+/// REQ-0027: 設定ファイルの `[storage] capacity` が、保存領域の上限として
+/// 使われる。省略した時は REQ-0026 の既定（全容量の 50%）のまま。
+#[test]
+fn storage_capacity_from_the_config_file_is_applied() {
+    use oci_cache::config::Config;
+    use oci_cache::routing::RoutingConfig;
+    use oci_cache::server::AppState;
+
+    let dir = tempdir().unwrap();
+    let config_path = dir.path().join("config.toml");
+    let data = dir.path().join("data");
+    std::fs::write(
+        &config_path,
+        format!(
+            "[storage]\npath = \"{}\"\ncapacity = \"3MiB\"\n",
+            data.display()
+        ),
+    )
+    .unwrap();
+    let config = Config::load(&config_path).unwrap();
+    assert_eq!(config.storage_capacity, Some(3 << 20));
+
+    let state = AppState::new(RoutingConfig::default(), &config.storage_path)
+        .with_storage_capacity(config.storage_capacity.unwrap());
+    assert_eq!(state.layout().capacity_bytes(), 3 << 20);
+
+    let default_state = AppState::new(RoutingConfig::default(), dir.path().join("other"));
+    assert_eq!(
+        default_state.layout().capacity_bytes(),
+        filesystem_capacity(dir.path()).unwrap() / 2
+    );
 }

@@ -54,10 +54,10 @@
 | US-005 | REQ-0023 | 保存済みデータの合計サイズが設定された上限に達した時、システムは最終参照時刻が古い blob から順に削除しなければならない | test:tests/storage.rs::eviction_removes_least_recently_used_blob, test:tests/storage.rs::access_records_survive_restart_after_flush, test:tests/storage.rs::recently_hit_blob_survives_eviction, test:tests/storage.rs::eviction_lowers_usage_to_the_low_watermark, test:tests/storage.rs::tag_referenced_manifest_is_not_evicted, test:tests/storage.rs::eviction_skips_a_blob_referenced_after_it_was_selected, test:tests/cache.rs::served_manifest_and_blob_are_recorded_in_the_storage_index, test:tests/cache.rs::a_cache_hit_through_the_server_keeps_the_blob_from_eviction |
 | US-005 | REQ-0025 | マニフェストが削除または置換された時、システムはどのマニフェストからも参照されなくなった blob を削除しなければならない | test:tests/storage.rs::unreferenced_blob_is_collected, test:tests/storage.rs::gc_still_follows_an_image_index_larger_than_the_derivation_limit, test:tests/storage.rs::gc_skips_temp_files_in_the_blob_directory, test:tests/storage.rs::startup_removes_leftover_temp_files, test:tests/storage.rs::tag_replacement_collects_only_what_the_old_manifest_released, test:tests/storage.rs::removed_tag_releases_its_blobs |
 | US-005 | REQ-0026 | システムは保存領域の使用量の既定の上限を、保存先ファイルシステムの全容量の50パーセントとしなければならない | test:tests/storage.rs::default_capacity_is_half_of_filesystem |
-| US-005 | REQ-0027 | 運用者が保存領域の上限を設定した時、システムは既定値ではなく設定された値を上限として使用しなければならない | test:tests/storage.rs::configured_capacity_overrides_default |
+| US-005 | REQ-0027 | 運用者が保存領域の上限を設定した時、システムは既定値ではなく設定された値を上限として使用しなければならない | test:tests/storage.rs::configured_capacity_overrides_default, test:tests/storage.rs::storage_capacity_from_the_config_file_is_applied |
 | US-005 | REQ-0028 | 退避によって削除された blob が以降の要求で必要になった時、システムは記録された上流レジストリからその blob を再取得しなければならない | test:tests/storage.rs::evicted_blob_is_refetched_on_demand, test:tests/cache.rs::evicted_blob_is_refetched_by_the_server |
-| US-005 | REQ-0074 | システムは容量超過の blob の退避、参照されなくなったマニフェストと blob の回収、取得途中の残骸の削除、アクセス記録の永続化を、クライアントからの要求の処理とは別に定期的に実行しなければならない | test:tests/storage.rs::maintenance_evicts_over_capacity_blobs_and_collects_garbage, test:tests/storage.rs::maintenance_reconciles_the_index_with_the_disk, test:tests/storage.rs::exceeding_capacity_wakes_the_maintenance_waiter, test:tests/storage.rs::within_capacity_does_not_wake_the_maintenance_waiter |
-| US-005 | REQ-0075 | システムはアクセス記録・ルーティングメモ・統計を保持する索引ファイルの肥大化を抑える最適化を、定期的に実行しなければならない | test:tests/storage.rs::maintenance_compacts_the_access_index |
+| US-005 | REQ-0074 | システムは容量超過の blob の退避、参照されなくなったマニフェストと blob の回収、取得途中の残骸の削除、アクセス記録の永続化を、クライアントからの要求の処理とは別に定期的に実行しなければならない | test:tests/storage.rs::background_maintenance_evicts_when_capacity_is_exceeded, test:tests/storage.rs::background_maintenance_evicts_periodically_without_notification, test:tests/storage.rs::background_maintenance_collects_released_content_after_tag_replacement, test:tests/storage.rs::tag_replacement_does_not_collect_inside_the_request, test:tests/storage.rs::housekeeping_removes_only_old_temp_files, test:tests/storage.rs::maintenance_reconciles_the_index_with_the_disk, test:tests/storage.rs::exceeding_capacity_wakes_the_maintenance_waiter, test:tests/storage.rs::within_capacity_does_not_wake_the_maintenance_waiter |
+| US-005 | REQ-0075 | システムはアクセス記録を保持する索引ファイル（index.redb）の肥大化を抑える最適化を、定期的に実行しなければならない | test:tests/storage.rs::maintenance_compacts_the_access_index |
 | US-006 | REQ-0043 | システムは Web UI の静的資産を実行ファイルに埋め込み、追加のファイル配置を伴わずに配信しなければならない | test:tests/ui.rs::assets_served_from_embedded_bundle |
 | US-006 | REQ-0050 | システムは外部のデータベースと追加の常駐プロセスを必要とせず、単一の実行ファイルで動作しなければならない | review:配布物が単一実行ファイルであることの確認手順 |
 | US-006 | REQ-0051 | システムは blob を上流レジストリから取得してクライアントへ中継する時、その blob の全体を主記憶上に保持してはならない | test:tests/platform.rs::large_blob_relay_does_not_buffer_whole_body |
@@ -90,4 +90,4 @@
 
 ## カバレッジ
 
-- 検証手段が定義された有効要求: 67/67（100%）
+- 検証手段が定義された有効要求: 69/69（100%）

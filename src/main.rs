@@ -9,10 +9,9 @@
 //! Web UI と観測（`oci_cache::ui`）はいずれも実装済みで、ここではそれらを
 //! 設定ファイルから組み立てて実際に起動するだけを担う。
 //!
-//! blob の取得・保存と参照の記録は `oci_cache::storage::Layout` を通る
-//! （容量による退避の根拠）。ただし退避を実行する定期の維持管理と
-//! `[storage] capacity` の設定は、まだ結線していない（`[storage] capacity`
-//! が今は効かない理由）。この結線は別途行う。
+//! blob の取得・保存と参照の記録は `oci_cache::storage::Layout` を通り、
+//! 容量による退避・回収・索引の最適化は、起動時に開始する定期メンテナンス
+//! （`AppState::spawn_maintenance`）が行う。
 
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -93,11 +92,16 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<PathBuf, String>
 }
 
 async fn run(config: Config) -> std::io::Result<()> {
-    let state = std::sync::Arc::new(
-        AppState::new(config.routing, config.storage_path)
-            .with_tag_manifest_ttl(config.tag_manifest_ttl)
-            .with_refresh_cooldown(config.force_refresh_cooldown),
-    );
+    let mut state = AppState::new(config.routing, config.storage_path)
+        .with_tag_manifest_ttl(config.tag_manifest_ttl)
+        .with_refresh_cooldown(config.force_refresh_cooldown);
+    // REQ-0027: 設定が無ければ REQ-0026 の既定（全容量の 50 パーセント）のまま。
+    if let Some(capacity) = config.storage_capacity {
+        state = state.with_storage_capacity(capacity);
+    }
+    let state = std::sync::Arc::new(state);
+    // REQ-0074 / REQ-0075: 退避・回収・索引の最適化を、要求の処理とは別に定期実行する。
+    let _maintenance = state.spawn_maintenance(oci_cache::storage::MaintenanceSchedule::default());
     let app = build_router_shared(state.clone());
 
     let listener = TcpListener::bind(&config.listen)?;

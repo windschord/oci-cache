@@ -33,6 +33,8 @@ pub enum ConfigError {
     UnknownUpstream(String),
     #[error("'{key}' の値 '{value}' を時間として解釈できません（例: \"5s\" / \"30m\" / \"1h\"）")]
     InvalidDuration { key: &'static str, value: String },
+    #[error("'{key}' の値 '{value}' を容量として解釈できません（例: \"50GiB\" / \"500MiB\"。0 は指定できません）")]
+    InvalidSize { key: &'static str, value: String },
     #[error("[server] tls_cert と tls_key は両方設定するか、両方省略してください（REQ-0054）")]
     IncompleteTls,
     #[error("設定ファイル '{0}' が見つかりません")]
@@ -67,6 +69,9 @@ pub struct Config {
     pub force_refresh_cooldown: Duration,
     /// REQ-0020: OCI Image Layout の保存先。
     pub storage_path: PathBuf,
+    /// REQ-0027: 保存領域の上限（バイト）。`None` なら REQ-0026 の既定
+    /// （保存先ファイルシステムの全容量の 50 パーセント）。
+    pub storage_capacity: Option<u64>,
     /// REQ-0063 〜 0066: 管理用待ち受け。トークン未設定なら `None`
     /// （待ち受けを開始しない。REQ-0065）。
     pub admin: Option<AdminConfig>,
@@ -132,6 +137,12 @@ impl Config {
                 &raw.ui.force_refresh_cooldown,
             )?,
             storage_path: PathBuf::from(&raw.storage.path),
+            storage_capacity: raw
+                .storage
+                .capacity
+                .as_deref()
+                .map(|value| parse_size("storage.capacity", value))
+                .transpose()?,
             admin,
         })
     }
@@ -216,18 +227,15 @@ impl Default for RawCache {
 #[serde(default, deny_unknown_fields)]
 struct RawStorage {
     path: String,
-    // REQ-0026 / REQ-0027 の容量上限は、まだ配信経路（BlobCache /
-    // ManifestCache）の退避処理へ結線していない（`crate::server`
-    // のモジュール doc 参照）。設定しても現時点では効果が無いため、
-    // 誤って「効いている」と思わせないようここでは受け付けない
-    // （`deny_unknown_fields` で `capacity` 等を拒否する。これが無いと
-    // 書いても黙って無視されるだけだった。CodeRabbit レビュー指摘）。
+    /// REQ-0027。省略すると REQ-0026 の既定。
+    capacity: Option<String>,
 }
 
 impl Default for RawStorage {
     fn default() -> Self {
         Self {
             path: "./data".to_string(),
+            capacity: None,
         }
     }
 }
@@ -357,6 +365,34 @@ fn parse_duration(key: &'static str, value: &str) -> Result<Duration, ConfigErro
     Ok(Duration::from_secs(secs))
 }
 
+/// `"50GiB"` 形式の容量をバイトに直す。単位は B / KiB / MiB / GiB / TiB
+/// （1024 進。単位を省略するとバイト）。0 は上限として意味を成さない（何も保存
+/// できない）ため受け付けない。
+fn parse_size(key: &'static str, value: &str) -> Result<u64, ConfigError> {
+    let invalid = || ConfigError::InvalidSize {
+        key,
+        value: value.to_string(),
+    };
+    let value = value.trim();
+    let split = value
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(value.len());
+    let (digits, unit) = value.split_at(split);
+    let multiplier: u64 = match unit.trim() {
+        "" | "B" => 1,
+        "KiB" => 1 << 10,
+        "MiB" => 1 << 20,
+        "GiB" => 1 << 30,
+        "TiB" => 1 << 40,
+        _ => return Err(invalid()),
+    };
+    let amount: u64 = digits.parse().map_err(|_| invalid())?;
+    match amount.checked_mul(multiplier) {
+        Some(bytes) if bytes > 0 => Ok(bytes),
+        _ => Err(invalid()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -460,11 +496,51 @@ mod tests {
     fn load_rejects_unknown_storage_key() {
         let dir = tempfile::tempdir().unwrap();
         let config_path = dir.path().join("config.toml");
-        std::fs::write(&config_path, "[storage]\ncapacity = \"50GiB\"\n").unwrap();
+        std::fs::write(&config_path, "[storage]\ncapasity = \"50GiB\"\n").unwrap();
         assert!(matches!(
             Config::load(&config_path),
             Err(ConfigError::Load { .. })
         ));
+    }
+
+    /// REQ-0027: `[storage] capacity` を読み、省略すれば既定（`None`）になる。
+    #[test]
+    fn load_reads_storage_capacity() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(&config_path, "[storage]\ncapacity = \"2GiB\"\n").unwrap();
+        assert_eq!(
+            Config::load(&config_path).unwrap().storage_capacity,
+            Some(2 << 30)
+        );
+        std::fs::write(&config_path, "[storage]\npath = \"./data\"\n").unwrap();
+        assert_eq!(Config::load(&config_path).unwrap().storage_capacity, None);
+    }
+
+    #[test]
+    fn load_rejects_an_unusable_storage_capacity() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        for bad in ["0", "0GiB", "50GB", "abc", "-1GiB", "", "99999999999TiB"] {
+            std::fs::write(&config_path, format!("[storage]\ncapacity = \"{bad}\"\n")).unwrap();
+            assert!(
+                matches!(
+                    Config::load(&config_path),
+                    Err(ConfigError::InvalidSize { .. })
+                ),
+                "{bad:?} を受け付けた"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_binary_size_units() {
+        assert_eq!(parse_size("k", "512").unwrap(), 512);
+        assert_eq!(parse_size("k", "512B").unwrap(), 512);
+        assert_eq!(parse_size("k", "1KiB").unwrap(), 1024);
+        assert_eq!(parse_size("k", "500MiB").unwrap(), 500 << 20);
+        assert_eq!(parse_size("k", "50GiB").unwrap(), 50 << 30);
+        assert_eq!(parse_size("k", " 1TiB ").unwrap(), 1 << 40);
     }
 
     /// `OCI_CACHE_UPSTREAMS__DOCKER.IO__AUTH__PASSWORD` のような環境変数は

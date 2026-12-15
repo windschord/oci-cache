@@ -61,7 +61,7 @@ pub struct AppState {
     router: UpstreamRouter<HttpUpstreamProbe, Arc<InMemoryRoutingMemo>>,
     upstreams: RoutingConfig,
     manifest_cache: ManifestCache,
-    layout: Layout,
+    layout: Arc<Layout>,
     /// REQ-0060 〜 0062: 運用者が登録した拒否リスト。
     deny: DenyIndex,
     stats: CacheStats,
@@ -86,7 +86,7 @@ impl AppState {
             router,
             upstreams: config,
             manifest_cache,
-            layout,
+            layout: Arc::new(layout),
             deny,
             stats: CacheStats::default(),
             refresh_gate: RefreshGate::default(),
@@ -113,7 +113,9 @@ impl AppState {
     /// REQ-0027: 既定値（保存先ファイルシステムの全容量の50%）ではなく、運用者が
     /// 設定した保存領域の上限を使う。
     pub fn with_storage_capacity(mut self, capacity_bytes: u64) -> Self {
-        self.layout.set_capacity_bytes(capacity_bytes);
+        Arc::get_mut(&mut self.layout)
+            .expect("組み立ての途中で保存領域が共有されている")
+            .set_capacity_bytes(capacity_bytes);
         self
     }
 
@@ -127,6 +129,15 @@ impl AppState {
 
     pub(crate) fn deny(&self) -> &DenyIndex {
         &self.deny
+    }
+
+    /// 保存領域の定期メンテナンス（REQ-0074 / REQ-0075）のタスクを起動する。
+    /// 起動は配信を始める前後のどちらでもよい。戻り値のハンドルで止められる。
+    pub fn spawn_maintenance(
+        &self,
+        schedule: crate::storage::MaintenanceSchedule,
+    ) -> tokio::task::JoinHandle<()> {
+        crate::storage::spawn_maintenance(Arc::clone(&self.layout), schedule)
     }
 
     pub fn layout(&self) -> &Layout {

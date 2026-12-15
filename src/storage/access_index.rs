@@ -14,7 +14,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 
@@ -70,7 +70,8 @@ impl State {
 }
 
 pub struct AccessIndex {
-    db: Database,
+    /// 通常の読み書きは共有で、最適化（`compact`）だけが排他で取る。
+    db: RwLock<Database>,
     state: Mutex<State>,
     next_seq: AtomicU64,
     /// `flush` 同士を直列にする。スナップショットの取得と書き込みの間に別の
@@ -107,7 +108,7 @@ impl AccessIndex {
         drop(read_txn);
 
         Ok(Self {
-            db,
+            db: RwLock::new(db),
             state: Mutex::new(state),
             next_seq: AtomicU64::new(max_seq + 1),
             flush_lock: Mutex::new(()),
@@ -216,7 +217,11 @@ impl AccessIndex {
         };
 
         let result = (|| -> Result<(), redb::Error> {
-            let write_txn = self.db.begin_write()?;
+            let db = self
+                .db
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let write_txn = db.begin_write()?;
             {
                 let mut sizes = write_txn.open_table(SIZE_TABLE)?;
                 let mut access = write_txn.open_table(ACCESS_TABLE)?;
@@ -249,5 +254,21 @@ impl AccessIndex {
             }
         }
         result
+    }
+
+    /// 索引ファイルを最適化する（REQ-0075）。削除で空いた領域を詰めてファイルの
+    /// 肥大を抑える。永続化されていない変更を先に書き出してから行う。
+    /// 戻り値は、領域を詰める作業をしたか（これ以上詰められなければ `false`）。
+    pub fn compact(&self) -> Result<bool, redb::Error> {
+        self.flush()?;
+        let _serial = self
+            .flush_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut db = self
+            .db
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        db.compact().map_err(redb::Error::from)
     }
 }

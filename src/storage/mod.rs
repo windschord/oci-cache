@@ -19,10 +19,12 @@
 
 mod access_index;
 mod deny_index;
+mod maintenance;
 mod tag_index;
 
 pub use access_index::{AccessIndex, AccessRecord};
 pub use deny_index::{tag_ref, validate_value, DenyEntry, DenyError, DenyIndex, DenyKind};
+pub use maintenance::{spawn_maintenance, MaintenanceSchedule};
 pub use tag_index::TagIndex;
 
 use std::collections::HashSet;
@@ -35,6 +37,10 @@ use crate::cache::{BlobCache, BlobFetchError, OciBlobSource};
 use crate::routing::Upstream;
 
 const IMAGE_LAYOUT_VERSION: &str = "1.0.0";
+
+/// 取得途中の一時ファイルを残骸と見なす経過時間。取得に時間のかかる巨大な
+/// blob でも、書き込みのたびに更新時刻が進むため、取得中のものは対象にならない。
+const STALE_TEMP_FILE_AGE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
 /// 退避で保存済みデータの合計サイズを下げる先（上限に対する割合）。
 const LOW_WATERMARK_PERCENT: u64 = 90;
@@ -55,6 +61,11 @@ pub struct Layout {
     maintenance_requested: tokio::sync::Notify,
     /// 起動後の最初の維持管理で、索引を実体から再構成したか。
     reconciled: tokio::sync::OnceCell<()>,
+    /// タグから外れ、まだ回収していないマニフェスト（置換・削除された旧い側）。
+    /// 回収は維持管理が行う（[`Layout::collect_pending_garbage`]）。
+    pending_released: std::sync::Mutex<Vec<String>>,
+    /// 回収待ちができた時に、維持管理へ知らせる。
+    gc_requested: tokio::sync::Notify,
     /// タグ索引の読み書きを直列化する。読み・変更・書き込みの間に別の
     /// 書き込みが割り込むと、どちらかの更新が失われる（lost update）ため。
     tag_write_lock: AsyncMutex<()>,
@@ -93,6 +104,8 @@ impl Layout {
             capacity_bytes,
             maintenance_requested: tokio::sync::Notify::new(),
             reconciled: tokio::sync::OnceCell::new(),
+            pending_released: std::sync::Mutex::new(Vec::new()),
+            gc_requested: tokio::sync::Notify::new(),
             tag_write_lock: AsyncMutex::new(()),
         })
     }
@@ -207,15 +220,116 @@ impl Layout {
             .map_err(redb_to_blob_error)
     }
 
-    /// 維持管理を 1 回行う（定期実行・容量超過の通知のどちらからも呼ばれる）。
-    /// 起動後の最初の呼び出しでは、先に索引を実体から再構成する。
+    /// 維持管理のうち短い周期で行うもの（REQ-0074）。起動後の最初の呼び出しでは、
+    /// 先に索引を実体から再構成する。容量を超えていれば退避し、アクセス記録を
+    /// 永続化する。
     pub async fn run_maintenance_once(&self) -> Result<MaintenanceReport, BlobFetchError> {
         self.reconciled
             .get_or_try_init(|| async { self.reconcile().await })
             .await?;
         let evicted = self.evict_once().await?;
         self.flush_access().await?;
-        Ok(MaintenanceReport { evicted })
+        Ok(MaintenanceReport {
+            evicted,
+            ..Default::default()
+        })
+    }
+
+    /// 維持管理のうち長い周期で行うもの（REQ-0074 / REQ-0075）。blob の退避とは
+    /// 別の周期で、次を行う。
+    /// - タグから外れたマニフェストと、それが参照していたものの回収（REQ-0025）
+    /// - 取得途中の残骸（古い一時ファイル）の削除
+    /// - 索引ファイルの最適化
+    pub async fn run_housekeeping_once(&self) -> Result<MaintenanceReport, BlobFetchError> {
+        let collected = self.collect_pending_garbage().await?;
+        let temp_files_removed = self.remove_old_temp_files(STALE_TEMP_FILE_AGE).await?;
+        let access = Arc::clone(&self.access);
+        let compacted = tokio::task::spawn_blocking(move || access.compact())
+            .await
+            .map_err(|err| BlobFetchError::Io(std::io::Error::other(err)))?
+            .map_err(redb_to_blob_error)?;
+        Ok(MaintenanceReport {
+            collected,
+            temp_files_removed,
+            index_compacted: compacted,
+            ..Default::default()
+        })
+    }
+
+    /// 回収待ち（[`Layout::put_tag_unless`] / [`Layout::remove_tag`] が積んだ、
+    /// タグから外れたマニフェスト）を回収する。回収したダイジェストを返す。
+    ///
+    /// 回収の判定はタグ索引の更新と直列にする（`tag_write_lock`）。回収の最中に
+    /// 別のタグが、回収対象の共有レイヤーを指すマニフェストへ更新されると、
+    /// そのレイヤーを消してしまうため。失敗した分は回収待ちへ戻す。
+    pub async fn collect_pending_garbage(&self) -> Result<Vec<String>, BlobFetchError> {
+        let pending: Vec<String> = std::mem::take(&mut *self.lock_pending());
+        if pending.is_empty() {
+            return Ok(Vec::new());
+        }
+        let _guard = self.tag_write_lock.lock().await;
+        let mut collected = Vec::new();
+        let mut remaining = pending.into_iter();
+        while let Some(released) = remaining.next() {
+            match self.collect_released(&released).await {
+                Ok(removed) => collected.extend(removed),
+                Err(err) => {
+                    let mut pending = self.lock_pending();
+                    pending.push(released);
+                    pending.extend(remaining);
+                    return Err(err);
+                }
+            }
+        }
+        Ok(collected)
+    }
+
+    fn lock_pending(&self) -> std::sync::MutexGuard<'_, Vec<String>> {
+        self.pending_released
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn defer_collection(&self, released: String) {
+        self.lock_pending().push(released);
+        self.gc_requested.notify_one();
+    }
+
+    /// タグから外れた内容の回収待ちができた時に完了する。
+    pub async fn wait_for_gc_request(&self) {
+        self.gc_requested.notified().await;
+    }
+
+    /// `blobs/sha256/` に残った一時ファイルのうち、`min_age` より古いものを
+    /// 削除する。取得中のもの（直近に更新されているもの）には触れない。
+    async fn remove_old_temp_files(
+        &self,
+        min_age: std::time::Duration,
+    ) -> Result<usize, BlobFetchError> {
+        let blobs_dir = self.root.join("blobs").join("sha256");
+        let mut entries = match tokio::fs::read_dir(&blobs_dir).await {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(err) => return Err(BlobFetchError::Io(err)),
+        };
+        let mut removed = 0;
+        while let Some(entry) = entries.next_entry().await.map_err(BlobFetchError::Io)? {
+            if !entry.file_name().to_string_lossy().contains(".tmp.") {
+                continue;
+            }
+            let Ok(meta) = entry.metadata().await else {
+                continue;
+            };
+            let age = meta
+                .modified()
+                .ok()
+                .and_then(|modified| modified.elapsed().ok())
+                .unwrap_or_default();
+            if age >= min_age && tokio::fs::remove_file(entry.path()).await.is_ok() {
+                removed += 1;
+            }
+        }
+        Ok(removed)
     }
 
     /// 索引と `blobs/sha256/` の実体の食い違いを直す。索引が空のまま運用して
@@ -319,16 +433,18 @@ impl Layout {
         Ok(evicted)
     }
 
-    async fn remove_blob(&self, digest: &str) -> Result<(), BlobFetchError> {
-        self.access.remove(digest);
-        self.unlink_blob(digest).await
+    /// 記録と実体を削除する。何かを削除したかを返す（元から無ければ `false`）。
+    async fn remove_blob(&self, digest: &str) -> Result<bool, BlobFetchError> {
+        let tracked = self.access.remove(digest);
+        Ok(self.unlink_blob(digest).await? || tracked)
     }
 
-    async fn unlink_blob(&self, digest: &str) -> Result<(), BlobFetchError> {
+    /// 実体を削除する。実体があって削除したら `true`。
+    async fn unlink_blob(&self, digest: &str) -> Result<bool, BlobFetchError> {
         let path = self.blobs.blob_path(digest)?;
         match tokio::fs::remove_file(&path).await {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(err) => Err(BlobFetchError::Io(err)),
         }
     }
@@ -376,8 +492,9 @@ impl Layout {
             .map_err(BlobFetchError::Io)
     }
 
-    /// タグを記録する。既存の記録を別のダイジェストへ置き換えた場合は
-    /// 参照されなくなった blob を回収する（REQ-0025）。
+    /// タグを記録する。既存の記録を別のダイジェストへ置き換えた場合は、
+    /// 参照されなくなった blob を回収の対象に加える（REQ-0025。回収自体は
+    /// 応答の経路から外し、維持管理が行う）。
     pub async fn put_tag(
         &self,
         upstream_id: &str,
@@ -415,7 +532,7 @@ impl Layout {
             .await
             .map_err(BlobFetchError::Io)?;
         if let Some(previous) = previous {
-            self.collect_released(&previous).await?;
+            self.defer_collection(previous);
         }
         Ok(true)
     }
@@ -439,7 +556,7 @@ impl Layout {
             .await
             .map_err(BlobFetchError::Io)?;
         if let Some(removed) = removed {
-            self.collect_released(&removed).await?;
+            self.defer_collection(removed);
         }
         Ok(())
     }
@@ -458,8 +575,7 @@ impl Layout {
         let live = self.compute_live_set().await?;
         let mut removed = Vec::new();
         for digest in candidates.manifests.iter().chain(candidates.blobs.iter()) {
-            if !live.contains(digest) {
-                self.remove_blob(digest).await?;
+            if !live.contains(digest) && self.remove_blob(digest).await? {
                 removed.push(digest.clone());
             }
         }
@@ -730,6 +846,12 @@ impl LiveSet {
 pub struct MaintenanceReport {
     /// 容量による退避で削除したダイジェスト。
     pub evicted: Vec<String>,
+    /// タグから外れたために回収したダイジェスト。
+    pub collected: Vec<String>,
+    /// 削除した古い一時ファイルの数。
+    pub temp_files_removed: usize,
+    /// 索引ファイルの最適化で領域を詰めたか。
+    pub index_compacted: bool,
 }
 
 /// [`Layout::referenced_digests`] の戻り値。`leaves`（config・layers）は
