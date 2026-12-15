@@ -1195,6 +1195,7 @@ fn storage_capacity_from_the_config_file_is_applied() {
         default_state.layout().capacity_bytes(),
         filesystem_capacity(dir.path()).unwrap() / 2
     );
+}
 
 /// REQ-0023: 開いてから記録するまでの間に退避・回収で実体が消えていた場合、
 /// 実体の無い記録を作らない（使用量の合計が実際より大きくなり、実在の blob を
