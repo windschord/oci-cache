@@ -75,6 +75,8 @@ requirements:
     verification:
       - kind: test
         ref: tests/conformance.rs::manifest_media_type_negotiation
+      - kind: test
+        ref: tests/cache.rs::stored_tag_without_media_type_is_not_acceptable_for_a_disjoint_accept
 
   - id: REQ-0034
     title: マニフェストリストの透過
@@ -111,6 +113,8 @@ requirements:
     verification:
       - kind: test
         ref: tests/conformance.rs::range_request_returns_partial_content
+      - kind: test
+        ref: tests/cache.rs::range_request_on_a_stored_blob_returns_partial_content_without_the_upstream
 
   - id: REQ-0036
     title: 書き込み系エンドポイントへの応答

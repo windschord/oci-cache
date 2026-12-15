@@ -146,6 +146,8 @@ requirements:
     verification:
       - kind: test
         ref: tests/routing.rs::name_collision_resolved_by_configured_order
+      - kind: test
+        ref: tests/cache.rs::name_collision_keeps_the_configured_order_when_a_later_upstream_is_cached
 
   - id: REQ-0008
     title: 初期対応する上流レジストリ

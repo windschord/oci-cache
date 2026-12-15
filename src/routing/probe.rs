@@ -9,8 +9,13 @@ use super::config::Upstream;
 pub enum ProbeOutcome {
     Found,
     NotFound,
-    /// 接続失敗や待ち時間超過など、成否を判定できなかった場合。
+    /// 接続失敗・待ち時間超過・5xx・429 など、上流の一時的な不調で成否を判定
+    /// できなかった場合。保存済みの内容を stale として返してよい（REQ-0014）。
     Unreachable,
+    /// 上流が認可を拒否した、または想定外の応答（401 / 403 / 他の 4xx / 3xx）を
+    /// 返した場合。非公開化されたのか不調なのかを区別できないため、一時的な不調
+    /// とは扱わず、保存済みの内容を stale として返さない（REQ-0013 の趣旨）。
+    Denied,
 }
 
 /// リポジトリ参照が上流レジストリに存在するかを確認する。
@@ -87,7 +92,8 @@ impl UpstreamProbe for HttpUpstreamProbe {
                     self.probe_with_bearer_retry(upstream, &url, &challenge)
                         .await
                 }
-                None => ProbeOutcome::Unreachable,
+                // 認証の方式を示さない 401。拒否と区別できない
+                None => ProbeOutcome::Denied,
             };
         }
 
@@ -99,6 +105,10 @@ fn outcome_from_status(status: reqwest::StatusCode) -> ProbeOutcome {
     match status {
         reqwest::StatusCode::OK => ProbeOutcome::Found,
         reqwest::StatusCode::NOT_FOUND => ProbeOutcome::NotFound,
-        _ => ProbeOutcome::Unreachable,
+        // 上流の一時的な不調だけを `Unreachable` にする。それ以外（401 / 403 を含む
+        // 4xx、3xx）は拒否か想定外の応答として `Denied` にする。
+        reqwest::StatusCode::TOO_MANY_REQUESTS => ProbeOutcome::Unreachable,
+        status if status.is_server_error() => ProbeOutcome::Unreachable,
+        _ => ProbeOutcome::Denied,
     }
 }

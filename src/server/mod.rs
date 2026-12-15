@@ -229,14 +229,110 @@ async fn handle_v2_request(
     }
 
     let ns_hint = params.get("ns").map(String::as_str);
+    // 保存済みの内容を先に返す経路でも、設定に無い上流の指定は従来どおり 400 にする。
+    if ns_hint.is_some_and(|hint| state.upstreams.find(hint).is_none()) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
 
-    let resolution = match state.router.resolve(repository, ns_hint).await {
-        Ok(resolution) => resolution,
+    // REQ-0033: クライアントの Accept ヘッダが示す範囲に収まるメディアタイプ
+    // だけを返す。ヘッダが無い、または `*/*` を含む場合は既定の全範囲を許容
+    // する（絞らない）。
+    let accept_types = headers
+        .get(axum::http::header::ACCEPT)
+        .and_then(|value| value.to_str().ok())
+        .map(parse_accept_media_types)
+        .filter(|types| !types.is_empty() && !types.iter().any(|t| t == "*/*"));
+    let accept_refs: Option<Vec<&str>> = accept_types
+        .as_ref()
+        .map(|types| types.iter().map(String::as_str).collect());
+
+    // US-004 / REQ-0010 / REQ-0011 / REQ-0012: 保存済みで有効な内容は、上流への
+    // 到達性を確かめる前に返す。ルーティング解決（`router.resolve`）は上流へ
+    // 問い合わせるため、先に行うと、上流に届かない間は保存済みの内容があっても
+    // 502 になる。上流の状態は、有効期間内の応答に影響させない。
+    match verb {
+        "manifests" => {
+            let manifest_reference = if is_digest(reference) {
+                ManifestReference::Digest(reference.to_string())
+            } else {
+                ManifestReference::Tag(reference.to_string())
+            };
+            let candidates = cache_candidates(&state, repository, ns_hint);
+            let candidate_ids: Vec<&str> = candidates.iter().map(String::as_str).collect();
+            match state
+                .manifest_cache
+                .cached(
+                    &candidate_ids,
+                    repository,
+                    &manifest_reference,
+                    accept_refs.as_deref(),
+                )
+                .await
+            {
+                Ok(Some(cached)) => {
+                    let upstream_id = cached.upstream.unwrap_or_default();
+                    return manifest_response(
+                        &state,
+                        &upstream_id,
+                        repository,
+                        &manifest_reference,
+                        cached.response,
+                    )
+                    .await;
+                }
+                Ok(None) => {}
+                Err(ManifestFetchError::NotAcceptable) => {
+                    return StatusCode::NOT_ACCEPTABLE.into_response();
+                }
+                Err(ManifestFetchError::Blob(err)) => {
+                    return upstream_error_status(&err).into_response();
+                }
+            }
+        }
+        "blobs" => {
+            if let Ok(path) = state.blob_cache.blob_path(reference) {
+                if tokio::fs::try_exists(&path).await.unwrap_or(false) {
+                    // REQ-0035: クライアントが Range を指定した場合は、
+                    // その範囲だけを返す。
+                    let range = headers
+                        .get(axum::http::header::RANGE)
+                        .and_then(|value| value.to_str().ok());
+                    let response = serve_file(&path, range).await;
+                    // 返せなかった（確認の後に消えた等）応答は命中として数えない
+                    if response.status().is_success() {
+                        state.stats.record_blob(true);
+                    }
+                    return response;
+                }
+            }
+        }
+        _ => {}
+    }
+
+    // 上流に届かないと判定された後の再取得か（下の `Unreachable` の経路）。
+    let mut after_unreachable = false;
+    let resolved_upstream = match state.router.resolve(repository, ns_hint).await {
+        Ok(resolution) => resolution.upstream,
         Err(RoutingError::NotFoundOnAnyUpstream) => return StatusCode::NOT_FOUND.into_response(),
         Err(RoutingError::UnknownUpstream(_)) => return StatusCode::BAD_REQUEST.into_response(),
-        Err(RoutingError::Unreachable(_)) => return StatusCode::BAD_GATEWAY.into_response(),
+        // REQ-0014: 上流に届かなくても、そのタグ参照の保存済みの状態があれば、
+        // 取得を試みる。取得が一時的に失敗すれば stale 応答になり、認証・認可の
+        // 拒否（非公開化）であれば `ManifestCache` が従来どおり拒否する。
+        Err(RoutingError::Unreachable(id))
+            if verb == "manifests"
+                && !is_digest(reference)
+                && state
+                    .manifest_cache
+                    .has_tag_state(&id, repository, reference) =>
+        {
+            after_unreachable = true;
+            id
+        }
+        Err(RoutingError::Unreachable(_) | RoutingError::Denied(_)) => {
+            return StatusCode::BAD_GATEWAY.into_response();
+        }
     };
-    let Some(upstream) = state.upstreams.find(&resolution.upstream) else {
+    let Some(upstream) = state.upstreams.find(&resolved_upstream) else {
         // ルーティングメモに記録された上流が設定から取り除かれている場合。
         // `Router` が次回の要求では記録を破棄して解決し直すため、この要求
         // に限っては応答できない
@@ -250,68 +346,41 @@ async fn handle_v2_request(
             } else {
                 ManifestReference::Tag(reference.to_string())
             };
-            // REQ-0033: クライアントの Accept ヘッダが示す範囲に収まる
-            // メディアタイプだけを返す。ヘッダが無い、または `*/*` を含む
-            // 場合は既定の全範囲を許容する（絞らない）。
-            let accept_types = headers
-                .get(axum::http::header::ACCEPT)
-                .and_then(|value| value.to_str().ok())
-                .map(parse_accept_media_types)
-                .filter(|types| !types.is_empty() && !types.iter().any(|t| t == "*/*"));
-            let accept_refs: Option<Vec<&str>> = accept_types
-                .as_ref()
-                .map(|types| types.iter().map(String::as_str).collect());
-
-            match state
-                .manifest_cache
-                .get_filtered(
-                    upstream,
-                    repository,
-                    &manifest_reference,
-                    accept_refs.as_deref(),
-                )
-                .await
-            {
+            let fetch = state.manifest_cache.get_filtered(
+                upstream,
+                repository,
+                &manifest_reference,
+                accept_refs.as_deref(),
+            );
+            let fetched = if after_unreachable {
+                // 存在確認が打ち切られた上流は、再取得の途中（トークンの要求など）でも
+                // 応答しないことがある。存在確認と同じ待ち時間で打ち切り、保存済みの
+                // 内容を stale として返す。時間内に失敗した場合の判定（認可の拒否は
+                // 返さない）は `ManifestCache` がそのまま行う。
+                match tokio::time::timeout(state.upstreams.probe_timeout, fetch).await {
+                    Ok(result) => result,
+                    Err(_) => match state
+                        .manifest_cache
+                        .stale(&upstream.id, repository, reference, accept_refs.as_deref())
+                        .await
+                    {
+                        Some(response) => Ok(response),
+                        None => return StatusCode::BAD_GATEWAY.into_response(),
+                    },
+                }
+            } else {
+                fetch.await
+            };
+            match fetched {
                 Ok(response) => {
-                    // REQ-0060: タグ参照が拒否リストに登録されたダイジェストの
-                    // マニフェストを指す場合も止める。一覧（カタログ）や統計
-                    // には記録しない。
-                    if state.deny.is_digest_denied(&response.digest) {
-                        return denied_response();
-                    }
-                    // REQ-0042: 命中・不命中を記録する。
-                    state.stats.record_manifest(response.hit);
-                    // REQ-0040 / REQ-0041: タグ参照が解決できた時に、保持
-                    // 内容の一覧（`crate::storage::Layout`）へ記録する。
-                    // ダイジェスト参照は、それ自体が何らかのタグの指す
-                    // マニフェストを辿った結果として既に記録されている
-                    // はずなので、ここでは記録しない。
-                    if let ManifestReference::Tag(tag) = &manifest_reference {
-                        // 取得している間にこのタグが拒否されていたら、記録せず、解決した
-                        // 内容のダイジェストを拒否に加えて止める（REQ-0069 / 0070）。
-                        let recorded = state
-                            .layout
-                            .put_tag_unless(&upstream.id, repository, tag, &response.digest, || {
-                                state.deny.is_tag_denied(repository, tag)
-                            })
-                            .await;
-                        if matches!(recorded, Ok(false)) {
-                            deny_resolved_digest(&state, repository, tag, &response.digest).await;
-                            return denied_response();
-                        }
-                    }
-                    let content_type = response
-                        .media_type
-                        .unwrap_or_else(|| DEFAULT_MANIFEST_MEDIA_TYPE.to_string());
-                    (
-                        StatusCode::OK,
-                        [
-                            (DOCKER_CONTENT_DIGEST, response.digest),
-                            (CONTENT_TYPE, content_type),
-                        ],
-                        response.content,
+                    manifest_response(
+                        &state,
+                        &upstream.id,
+                        repository,
+                        &manifest_reference,
+                        response,
                     )
-                        .into_response()
+                    .await
                 }
                 Err(ManifestFetchError::NotAcceptable) => {
                     StatusCode::NOT_ACCEPTABLE.into_response()
@@ -320,17 +389,11 @@ async fn handle_v2_request(
             }
         }
         "blobs" => {
-            // REQ-0042: 命中・不命中の判定は取得前の存在確認で行う。
-            // `BlobCache::get` 自身は命中・不命中を返り値で区別しない。
-            let hit = match state.blob_cache.blob_path(reference) {
-                Ok(path) => tokio::fs::try_exists(&path).await.unwrap_or(false),
-                Err(_) => false,
-            };
+            // REQ-0042: 命中・不命中の判定は取得前の存在確認で行う。保存済みなら
+            // 上で返しているので、ここへ来るのは不命中の取得だけ。
             match state.blob_cache.get(upstream, repository, reference).await {
                 Ok(path) => {
-                    state.stats.record_blob(hit);
-                    // REQ-0035: クライアントが Range を指定した場合は、
-                    // その範囲だけを返す。
+                    state.stats.record_blob(false);
                     let range = headers
                         .get(axum::http::header::RANGE)
                         .and_then(|value| value.to_str().ok());
@@ -341,6 +404,80 @@ async fn handle_v2_request(
         }
         _ => StatusCode::NOT_FOUND.into_response(),
     }
+}
+
+/// 保存済みのタグ参照を探す上流。ルーティング解決が選ぶはずの上流だけを返す。
+/// `?ns=` があればそれ、無ければルーティングメモが記録した上流。どちらも無い時は
+/// 空にして、通常の解決（設定順序の探索）へ進める。
+///
+/// 複数の上流から探すと、`?ns=` 付きの要求で別の上流の内容が保存されている時に、
+/// 名前が衝突するリポジトリで設定順序が後の上流の内容を返してしまう（REQ-0007）。
+fn cache_candidates(state: &AppState, repository: &str, ns_hint: Option<&str>) -> Vec<String> {
+    match ns_hint {
+        Some(hint) => vec![hint.to_string()],
+        None => state
+            .router
+            .recorded_upstream(repository)
+            .into_iter()
+            .collect(),
+    }
+}
+
+/// 解決できたマニフェストをクライアントへ返す応答にする。統計・タグの記録・
+/// 拒否リストの照合を、保存済みの内容を返す経路と上流から取得した経路で
+/// 共通にする。
+async fn manifest_response(
+    state: &Arc<AppState>,
+    upstream_id: &str,
+    repository: &str,
+    reference: &ManifestReference,
+    response: crate::cache::ManifestResponse,
+) -> Response {
+    // REQ-0060: タグ参照が拒否リストに登録されたダイジェストのマニフェストを
+    // 指す場合も止める。一覧（カタログ）や統計には記録しない。
+    if state.deny.is_digest_denied(&response.digest) {
+        return denied_response();
+    }
+    // REQ-0042: 命中・不命中を記録する。
+    state.stats.record_manifest(response.hit);
+    // REQ-0040 / REQ-0041: タグ参照が解決できた時に、保持内容の一覧
+    // （`crate::storage::Layout`）へ記録する。ダイジェスト参照は、それ自体が
+    // 何らかのタグの指すマニフェストを辿った結果として既に記録されている
+    // はずなので、ここでは記録しない。
+    if let ManifestReference::Tag(tag) = reference {
+        // 取得している間にこのタグが拒否されていたら、記録せず、解決した
+        // 内容のダイジェストを拒否に加えて止める（REQ-0069 / 0070）。
+        let recorded = state
+            .layout
+            .put_tag_unless(upstream_id, repository, tag, &response.digest, || {
+                state.deny.is_tag_denied(repository, tag)
+            })
+            .await;
+        if matches!(recorded, Ok(false)) {
+            deny_resolved_digest(state, repository, tag, &response.digest).await;
+            return denied_response();
+        }
+    }
+    let content_type = response
+        .media_type
+        .unwrap_or_else(|| DEFAULT_MANIFEST_MEDIA_TYPE.to_string());
+    let mut http = (
+        StatusCode::OK,
+        [
+            (DOCKER_CONTENT_DIGEST, response.digest),
+            (CONTENT_TYPE, content_type),
+        ],
+        response.content,
+    )
+        .into_response();
+    // REQ-0014: 上流で再検証できず、保存済みの内容をそのまま返したことを示す。
+    if response.stale {
+        http.headers_mut().insert(
+            axum::http::header::WARNING,
+            axum::http::HeaderValue::from_static("110 - \"Response is stale\""),
+        );
+    }
+    http
 }
 
 /// 上流から取得できなかった時に返す応答を決める。上流自体に該当する
