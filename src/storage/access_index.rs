@@ -1,4 +1,4 @@
-//! blob ごとの最終参照時刻・サイズ・種別の索引（REQ-0023 の LRU 退避、
+//! blob ごとの最終参照時刻とサイズの索引（REQ-0023 の LRU 退避、
 //! README の `index.redb` に相当）。
 //!
 //! 「最終参照時刻」は壁時計ではなく、参照のたびに増える論理的な連番で表す。
@@ -20,35 +20,6 @@ use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 
 const SIZE_TABLE: TableDefinition<&str, u64> = TableDefinition::new("blob_size");
 const ACCESS_TABLE: TableDefinition<&str, u64> = TableDefinition::new("blob_last_access");
-const KIND_TABLE: TableDefinition<&str, u8> = TableDefinition::new("blob_kind");
-
-/// 保存されている内容の種別。
-///
-/// マニフェストはタグから辿れる間は退避してはならない（stale 応答の REQ-0014
-/// と、タグ拒否が止める内容の導出 REQ-0070 / 0071 が、保存済みのマニフェストを
-/// 読むため）。退避の対象を決めるために区別する。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BlobKind {
-    Blob,
-    Manifest,
-}
-
-impl BlobKind {
-    fn to_u8(self) -> u8 {
-        match self {
-            BlobKind::Blob => 0,
-            BlobKind::Manifest => 1,
-        }
-    }
-
-    fn from_u8(value: u8) -> Self {
-        if value == 1 {
-            BlobKind::Manifest
-        } else {
-            BlobKind::Blob
-        }
-    }
-}
 
 /// 1 件の記録。退避の候補を選ぶために [`AccessIndex::snapshot`] が返す。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,14 +27,12 @@ pub struct AccessRecord {
     pub digest: String,
     pub size: u64,
     pub seq: u64,
-    pub kind: BlobKind,
 }
 
 #[derive(Debug, Clone, Copy)]
 struct Entry {
     size: u64,
     seq: u64,
-    kind: BlobKind,
 }
 
 #[derive(Default)]
@@ -104,6 +73,9 @@ pub struct AccessIndex {
     db: Database,
     state: Mutex<State>,
     next_seq: AtomicU64,
+    /// `flush` 同士を直列にする。スナップショットの取得と書き込みの間に別の
+    /// `flush` が割り込むと、古い内容が新しい内容を上書きして永続化される。
+    flush_lock: Mutex<()>,
 }
 
 impl AccessIndex {
@@ -115,7 +87,6 @@ impl AccessIndex {
         {
             // 表を作っておく（初回の読み取りで「表が無い」にならないように）。
             write_txn.open_table(SIZE_TABLE)?;
-            write_txn.open_table(KIND_TABLE)?;
             write_txn.open_table(ACCESS_TABLE)?;
         }
         write_txn.commit()?;
@@ -123,26 +94,23 @@ impl AccessIndex {
         let read_txn = db.begin_read()?;
         let sizes = read_txn.open_table(SIZE_TABLE)?;
         let access = read_txn.open_table(ACCESS_TABLE)?;
-        let kinds = read_txn.open_table(KIND_TABLE)?;
         for item in access.iter()? {
             let (key, value) = item?;
             let digest = key.value().to_string();
             let seq = value.value();
             max_seq = max_seq.max(seq);
             let size = sizes.get(digest.as_str())?.map_or(0, |guard| guard.value());
-            let kind = kinds
-                .get(digest.as_str())?
-                .map_or(BlobKind::Blob, |guard| BlobKind::from_u8(guard.value()));
             state.total += size;
-            state.entries.insert(digest, Entry { size, seq, kind });
+            state.entries.insert(digest, Entry { size, seq });
         }
-        drop((sizes, access, kinds));
+        drop((sizes, access));
         drop(read_txn);
 
         Ok(Self {
             db,
             state: Mutex::new(state),
             next_seq: AtomicU64::new(max_seq + 1),
+            flush_lock: Mutex::new(()),
         })
     }
 
@@ -153,21 +121,20 @@ impl AccessIndex {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn next_seq(&self) -> u64 {
-        self.next_seq.fetch_add(1, Ordering::SeqCst)
-    }
-
     /// `digest` を参照済みとして記録する。既存の記録があれば上書きする。
-    pub fn touch(&self, digest: &str, size: u64, kind: BlobKind) {
-        let seq = self.next_seq();
-        self.lock().insert(digest, Entry { size, seq, kind });
+    pub fn touch(&self, digest: &str, size: u64) {
+        let mut state = self.lock();
+        // 連番はロックの中で採る。外で採ると、同じダイジェストへの並行した
+        // 参照で、古い連番が後から書き込まれて順序が後退する。
+        let seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
+        state.insert(digest, Entry { size, seq });
     }
 
     /// 既に記録のある `digest` の連番だけを進める（配信の命中の経路）。
     /// 記録が無ければ `false`。サイズの取得（ファイルの問い合わせ）を伴わない。
     pub fn touch_known(&self, digest: &str) -> bool {
-        let seq = self.next_seq();
         let mut state = self.lock();
+        let seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
         match state.entries.get_mut(digest) {
             Some(entry) => {
                 entry.seq = seq;
@@ -180,21 +147,10 @@ impl AccessIndex {
 
     /// 記録が無い `digest` を、最も古い参照として登録する（起動時に実体から
     /// 索引を再構成する時に使う）。記録があれば何もしない。
-    pub fn register_untracked(&self, digest: &str, size: u64, kind: BlobKind) {
+    pub fn register_untracked(&self, digest: &str, size: u64) {
         let mut state = self.lock();
         if !state.entries.contains_key(digest) {
-            state.insert(digest, Entry { size, seq: 0, kind });
-        }
-    }
-
-    /// 記録済みの `digest` の種別を改める。参照の連番は動かさない。
-    pub fn set_kind(&self, digest: &str, kind: BlobKind) {
-        let mut state = self.lock();
-        if let Some(entry) = state.entries.get_mut(digest) {
-            if entry.kind != kind {
-                entry.kind = kind;
-                state.dirty.insert(digest.to_string());
-            }
+            state.insert(digest, Entry { size, seq: 0 });
         }
     }
 
@@ -232,7 +188,6 @@ impl AccessIndex {
                 digest: digest.clone(),
                 size: entry.size,
                 seq: entry.seq,
-                kind: entry.kind,
             })
             .collect();
         records.sort_by(|a, b| a.seq.cmp(&b.seq).then_with(|| a.digest.cmp(&b.digest)));
@@ -242,6 +197,10 @@ impl AccessIndex {
     /// 主記憶上の変更をまとめて 1 回の書き込みで永続化する。書き込みに失敗
     /// した変更は未永続化のまま残し、次の呼び出しで再び試す。
     pub fn flush(&self) -> Result<(), redb::Error> {
+        let _serial = self
+            .flush_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (upserts, removals) = {
             let mut state = self.lock();
             if state.dirty.is_empty() && state.removed.is_empty() {
@@ -261,16 +220,13 @@ impl AccessIndex {
             {
                 let mut sizes = write_txn.open_table(SIZE_TABLE)?;
                 let mut access = write_txn.open_table(ACCESS_TABLE)?;
-                let mut kinds = write_txn.open_table(KIND_TABLE)?;
                 for digest in &removals {
                     sizes.remove(digest.as_str())?;
                     access.remove(digest.as_str())?;
-                    kinds.remove(digest.as_str())?;
                 }
                 for (digest, entry) in &upserts {
                     sizes.insert(digest.as_str(), entry.size)?;
                     access.insert(digest.as_str(), entry.seq)?;
-                    kinds.insert(digest.as_str(), entry.kind.to_u8())?;
                 }
             }
             write_txn.commit()?;

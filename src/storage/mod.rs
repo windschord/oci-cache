@@ -21,7 +21,7 @@ mod access_index;
 mod deny_index;
 mod tag_index;
 
-pub use access_index::{AccessIndex, AccessRecord, BlobKind};
+pub use access_index::{AccessIndex, AccessRecord};
 pub use deny_index::{tag_ref, validate_value, DenyEntry, DenyError, DenyIndex, DenyKind};
 pub use tag_index::TagIndex;
 
@@ -113,56 +113,57 @@ impl Layout {
         repository: &str,
         digest: &str,
     ) -> Result<PathBuf, BlobFetchError> {
-        let path = self.blobs.get(upstream, repository, digest).await?;
-        self.record_access(digest, &path, BlobKind::Blob).await?;
-        Ok(path)
+        // 保存済みと判定してから記録するまでの間に、維持管理の退避がその blob を
+        // 消すことがある。消えていたら、もう一度（上流から）取得する。
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            let path = self.blobs.get(upstream, repository, digest).await?;
+            match self.record_access(digest, &path).await {
+                Err(BlobFetchError::Io(err))
+                    if err.kind() == std::io::ErrorKind::NotFound && attempts < 3 => {}
+                other => return other.map(|()| path),
+            }
+        }
     }
 
-    /// 既に取得済みの内容をダイジェストを鍵として保存する。
+    /// 既に取得済みの内容（マニフェストを含む）をダイジェストを鍵として保存する。
     pub async fn store_blob(
         &self,
         digest: &str,
         content: &[u8],
     ) -> Result<PathBuf, BlobFetchError> {
-        let path = self.blobs.store(digest, content).await?;
-        self.record_access(digest, &path, BlobKind::Blob).await?;
-        Ok(path)
-    }
-
-    /// マニフェストを保存する。マニフェストはタグから辿れる間は退避の対象に
-    /// ならない（[`BlobKind::Manifest`]）。
-    pub async fn store_manifest(
-        &self,
-        digest: &str,
-        content: &[u8],
-    ) -> Result<PathBuf, BlobFetchError> {
-        let path = self.blobs.store(digest, content).await?;
-        self.record_access(digest, &path, BlobKind::Manifest)
-            .await?;
-        Ok(path)
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            let path = self.blobs.store(digest, content).await?;
+            match self.record_access(digest, &path).await {
+                Err(BlobFetchError::Io(err))
+                    if err.kind() == std::io::ErrorKind::NotFound && attempts < 3 => {}
+                other => return other.map(|()| path),
+            }
+        }
     }
 
     /// 参照を主記憶上の索引へ記録する。命中の経路（記録済み）はファイルへの
     /// 問い合わせも永続化も伴わない。永続化は [`Layout::flush_access`] が
     /// まとめて行う。
-    async fn record_access(
-        &self,
-        digest: &str,
-        path: &Path,
-        kind: BlobKind,
-    ) -> Result<(), BlobFetchError> {
-        // 保存（`store_*`）は種別を確定させるため、記録済みでも書き直す。
-        if kind == BlobKind::Manifest || !self.access.touch_known(digest) {
+    async fn record_access(&self, digest: &str, path: &Path) -> Result<(), BlobFetchError> {
+        if !self.access.touch_known(digest) {
             let size = tokio::fs::metadata(path)
                 .await
                 .map_err(BlobFetchError::Io)?
                 .len();
-            self.access.touch(digest, size, kind);
+            self.access.touch(digest, size);
         }
+        self.request_maintenance_if_over_capacity();
+        Ok(())
+    }
+
+    fn request_maintenance_if_over_capacity(&self) {
         if self.access.total_size() > self.capacity_bytes {
             self.maintenance_requested.notify_one();
         }
-        Ok(())
     }
 
     /// 保存済みデータの合計サイズが上限を超えた時に完了する。バックグラウンドの
@@ -199,8 +200,7 @@ impl Layout {
 
     /// 索引と `blobs/sha256/` の実体の食い違いを直す。索引が空のまま運用して
     /// きた保存領域（実体だけがある）や、手作業で消された実体に備える。
-    /// 実体だけがあるものは最も古い参照として登録し、タグから辿れるマニフェ
-    /// ストは種別を改める。
+    /// 実体だけがあるものは最も古い参照として登録する。
     async fn reconcile(&self) -> Result<(), BlobFetchError> {
         let blobs_dir = self.root.join("blobs").join("sha256");
         let mut on_disk = Vec::new();
@@ -237,13 +237,7 @@ impl Layout {
             }
         }
         for (digest, size) in &on_disk {
-            self.access
-                .register_untracked(digest, *size, BlobKind::Blob);
-        }
-
-        let live = self.compute_live_set().await?;
-        for digest in &live.manifests {
-            self.access.set_kind(digest, BlobKind::Manifest);
+            self.access.register_untracked(digest, *size);
         }
         Ok(())
     }
@@ -255,12 +249,17 @@ impl Layout {
     /// 下げる。上限すれすれで 1 件ずつ退避すると、取得のたびに退避が走るため。
     ///
     /// 次のものは削除しない。
-    /// - 最も新しく参照された 1 件。呼び出し元が直後にパスを返す blob であり、
-    ///   単体で上限を超える blob しか無い場合でも、それ自身を消さないため
-    ///   （CodeRabbit レビュー指摘）。容量を満たせない場合は超過を許容する。
+    /// - 最も新しく参照された 1 件。単体で上限を超える blob しか無い場合に、
+    ///   それ自身を消して空にしてしまわないため（CodeRabbit レビュー指摘）。
+    ///   容量を満たせない場合は超過を許容する。配信の直前に消えた blob は
+    ///   取得し直される（REQ-0028）ので、配信中の読み手を守る規則ではない。
     /// - タグから辿れるマニフェスト。stale 応答（REQ-0014）とタグ拒否の導出
     ///   （REQ-0070 / 0071）が保存済みの内容を読むため。どのタグからも辿れ
     ///   ないマニフェストは、他の blob と同じ扱いで退避する。
+    ///
+    /// タグ索引の更新と直列にする（`tag_write_lock`）。辿れるかどうかを調べて
+    /// から消すまでの間に、タグがそのマニフェストを指すようになると、タグが
+    /// 指す内容を消してしまうため。
     pub async fn evict_once(&self) -> Result<Vec<String>, BlobFetchError> {
         let mut remaining = self.access.total_size();
         if remaining <= self.capacity_bytes {
@@ -271,6 +270,7 @@ impl Layout {
         )
         .unwrap_or(u64::MAX);
 
+        let _guard = self.tag_write_lock.lock().await;
         let live = self.compute_live_set().await?;
         let records = self.access.snapshot();
         let newest = records.last().map(|record| record.digest.clone());
@@ -280,7 +280,7 @@ impl Layout {
                 break;
             }
             if newest.as_deref() == Some(record.digest.as_str())
-                || (record.kind == BlobKind::Manifest && live.contains(&record.digest))
+                || live.manifests.contains(&record.digest)
             {
                 continue;
             }
@@ -288,7 +288,11 @@ impl Layout {
             if !self.access.remove_if_unchanged(&record.digest, record.seq) {
                 continue;
             }
-            self.unlink_blob(&record.digest).await?;
+            if let Err(err) = self.unlink_blob(&record.digest).await {
+                // 消せなかった実体を、索引の外に置き去りにしない。
+                self.access.register_untracked(&record.digest, record.size);
+                return Err(err);
+            }
             remaining = remaining.saturating_sub(record.size);
             evicted.push(record.digest);
         }
@@ -426,7 +430,9 @@ impl Layout {
     /// 保存領域の全体を走査しない。`blobs/` のうち、ダイジェストを指定して
     /// 取得されただけでタグに載らないもの（未参照に見える）は対象外で、退避
     /// （REQ-0023）に任せる。回収の対象を「いま外れたものが参照していた範囲」に
-    /// 限るのはそのため。
+    /// 限るのはそのため。置き換えられたマニフェストの実体が読めない（既に退避
+    /// された・壊れている）場合は、そのマニフェスト自身だけが対象になり、
+    /// config・layers は残る（誤って消さない側に倒し、退避に任せる）。
     async fn collect_released(&self, released: &str) -> Result<Vec<String>, BlobFetchError> {
         let candidates = self.walk(vec![released.to_string()]).await;
         let live = self.compute_live_set().await?;

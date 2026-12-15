@@ -673,36 +673,47 @@ fn blob_exists(root: &std::path::Path, digest: &str) -> bool {
 }
 
 /// REQ-0023: アクセス記録は主記憶に持ち、`flush` で永続化する。再起動後も
-/// 参照の新旧と種別が保たれる（退避順序が起動のたびに崩れない）。
+/// 参照の新旧が保たれる（退避順序が起動のたびに崩れない）。
 #[test]
 fn access_records_survive_restart_after_flush() {
-    use oci_cache::storage::{AccessIndex, BlobKind};
+    use oci_cache::storage::AccessIndex;
     let dir = tempdir().unwrap();
     let path = dir.path().join("index.redb");
 
     let index = AccessIndex::open(&path).unwrap();
-    index.touch("sha256:a", 10, BlobKind::Blob);
-    index.touch("sha256:b", 20, BlobKind::Manifest);
-    index.touch("sha256:c", 30, BlobKind::Blob);
+    index.touch("sha256:a", 10);
+    index.touch("sha256:b", 20);
+    index.touch("sha256:c", 30);
     assert!(index.touch_known("sha256:a")); // a が最も新しくなる
     index.remove("sha256:c");
     index.flush().unwrap();
     drop(index);
 
     let reopened = AccessIndex::open(&path).unwrap();
-    let order: Vec<(String, BlobKind)> = reopened
+    let order: Vec<String> = reopened
         .snapshot()
         .into_iter()
-        .map(|record| (record.digest, record.kind))
+        .map(|record| record.digest)
         .collect();
-    assert_eq!(
-        order,
-        vec![
-            ("sha256:b".to_string(), BlobKind::Manifest),
-            ("sha256:a".to_string(), BlobKind::Blob),
-        ]
-    );
+    assert_eq!(order, vec!["sha256:b".to_string(), "sha256:a".to_string()]);
     assert_eq!(reopened.total_size(), 30);
+}
+
+/// REQ-0023: 退避の候補を選んだ後に参照された blob は、連番が変わっているので
+/// 削除されない。
+#[test]
+fn eviction_skips_a_blob_referenced_after_it_was_selected() {
+    use oci_cache::storage::AccessIndex;
+    let dir = tempdir().unwrap();
+    let index = AccessIndex::open(dir.path().join("index.redb")).unwrap();
+    index.touch("sha256:a", 10);
+    let selected = index.snapshot().remove(0);
+
+    assert!(index.touch_known("sha256:a")); // 選定の後の参照
+
+    assert!(!index.remove_if_unchanged(&selected.digest, selected.seq));
+    assert!(index.contains("sha256:a"));
+    assert_eq!(index.total_size(), 10);
 }
 
 /// REQ-0023: 命中（保存済みの blob の取得）も最終参照時刻を更新する。
@@ -752,6 +763,7 @@ async fn eviction_lowers_usage_to_the_low_watermark() {
 
 /// REQ-0023 / REQ-0014: タグから辿れるマニフェストは退避しない（stale 応答と
 /// タグ拒否の導出が読む）。どのタグからも辿れないマニフェストは退避する。
+/// 保存の経路（`store_blob` / 取得）に関係なく、タグから辿れるかで決まる。
 #[tokio::test]
 async fn tag_referenced_manifest_is_not_evicted() {
     let root = tempdir().unwrap();
@@ -760,8 +772,8 @@ async fn tag_referenced_manifest_is_not_evicted() {
     let untagged = br#"{"schemaVersion":2,"layers":[],"pad":"untagged-manifest"}"#.to_vec();
     let (d_tagged, d_untagged) = (digest_of(&tagged), digest_of(&untagged));
 
-    layout.store_manifest(&d_tagged, &tagged).await.unwrap();
-    layout.store_manifest(&d_untagged, &untagged).await.unwrap();
+    layout.store_blob(&d_tagged, &tagged).await.unwrap();
+    layout.store_blob(&d_untagged, &untagged).await.unwrap();
     layout
         .put_tag("docker.io", "library/nginx", "latest", &d_tagged)
         .await
@@ -816,11 +828,44 @@ async fn maintenance_reconciles_the_index_with_the_disk() {
     )
     .unwrap();
 
-    let layout = Layout::new(root.path(), Some(u64::MAX)).unwrap();
+    // 上限を 120 にして、再構成の後の退避で「実体だけにあった c」（最も古い
+    // 参照として登録される）が先に選ばれることまで確かめる。
+    let layout = Layout::new(root.path(), Some(120)).unwrap();
     assert_eq!(layout.stored_bytes(), 200, "再構成の前は索引の記録のまま");
-    layout.run_maintenance_once().await.unwrap();
 
-    assert_eq!(layout.stored_bytes(), 150, "b と c だけが数えられる");
+    let report = layout.run_maintenance_once().await.unwrap();
+
+    assert_eq!(
+        report.evicted,
+        vec![dc],
+        "c（実体だけにあった blob）が最古として退避される"
+    );
+    assert_eq!(
+        layout.stored_bytes(),
+        100,
+        "残るのは b だけ（a は実体が無く記録も捨てた）"
+    );
+}
+
+/// REQ-0074: 容量を超えていなければ、維持管理を待っている側は起こされない
+/// （命中のたびに維持管理が走らないように）。
+#[tokio::test]
+async fn within_capacity_does_not_wake_the_maintenance_waiter() {
+    let root = tempdir().unwrap();
+    let layout = Layout::new(root.path(), Some(1000)).unwrap();
+    let content = vec![7u8; 100];
+
+    layout
+        .store_blob(&digest_of(&content), &content)
+        .await
+        .unwrap();
+
+    let woke = tokio::time::timeout(
+        std::time::Duration::from_millis(200),
+        layout.wait_for_maintenance_request(),
+    )
+    .await;
+    assert!(woke.is_err(), "容量内なのに維持管理が起こされた");
 }
 
 /// REQ-0074: 容量を超えると、維持管理を待っている側が起こされる。
@@ -867,21 +912,16 @@ async fn tag_replacement_collects_only_what_the_old_manifest_released() {
     let old_manifest = manifest_with(old_config, &[old_layer, shared_layer]);
     let new_manifest = manifest_with(new_config, &[shared_layer]);
 
-    for (bytes, is_manifest) in [
-        (old_config, false),
-        (new_config, false),
-        (old_layer, false),
-        (shared_layer, false),
-        (pinned.as_slice(), false),
-        (old_manifest.as_slice(), true),
-        (new_manifest.as_slice(), true),
+    for bytes in [
+        old_config,
+        new_config,
+        old_layer,
+        shared_layer,
+        pinned.as_slice(),
+        old_manifest.as_slice(),
+        new_manifest.as_slice(),
     ] {
-        let digest = digest_of(bytes);
-        if is_manifest {
-            layout.store_manifest(&digest, bytes).await.unwrap();
-        } else {
-            layout.store_blob(&digest, bytes).await.unwrap();
-        }
+        layout.store_blob(&digest_of(bytes), bytes).await.unwrap();
     }
     layout
         .put_tag("docker.io", "library/app", "v1", &digest_of(&old_manifest))
@@ -911,13 +951,8 @@ async fn removed_tag_releases_its_blobs() {
     let layout = Layout::new(root.path(), Some(u64::MAX)).unwrap();
     let (config, layer) = (b"config".as_slice(), b"layer".as_slice());
     let manifest = manifest_with(config, &[layer]);
-    for (bytes, is_manifest) in [(config, false), (layer, false), (manifest.as_slice(), true)] {
-        let digest = digest_of(bytes);
-        if is_manifest {
-            layout.store_manifest(&digest, bytes).await.unwrap();
-        } else {
-            layout.store_blob(&digest, bytes).await.unwrap();
-        }
+    for bytes in [config, layer, manifest.as_slice()] {
+        layout.store_blob(&digest_of(bytes), bytes).await.unwrap();
     }
     layout
         .put_tag("docker.io", "library/app", "v1", &digest_of(&manifest))
