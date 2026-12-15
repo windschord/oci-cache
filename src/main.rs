@@ -92,13 +92,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<PathBuf, String>
 }
 
 async fn run(config: Config) -> std::io::Result<()> {
-    let mut state = AppState::new(config.routing, config.storage_path)
-        .with_tag_manifest_ttl(config.tag_manifest_ttl)
-        .with_refresh_cooldown(config.force_refresh_cooldown);
-    // REQ-0027: 設定が無ければ REQ-0026 の既定（全容量の 50 パーセント）のまま。
-    if let Some(capacity) = config.storage_capacity {
-        state = state.with_storage_capacity(capacity);
-    }
+    let state = AppState::from_config(&config);
     let state = std::sync::Arc::new(state);
     // REQ-0074 / REQ-0075: 退避・回収・索引の最適化を、要求の処理とは別に定期実行する。
     let _maintenance = state.spawn_maintenance(oci_cache::storage::MaintenanceSchedule::default());

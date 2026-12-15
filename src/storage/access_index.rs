@@ -170,6 +170,12 @@ impl AccessIndex {
         }
     }
 
+    /// 永続化されていない変更があるか。
+    pub fn has_unflushed_changes(&self) -> bool {
+        let state = self.lock();
+        !state.dirty.is_empty() || !state.removed.is_empty()
+    }
+
     pub fn contains(&self, digest: &str) -> bool {
         self.lock().entries.contains_key(digest)
     }

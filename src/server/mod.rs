@@ -95,6 +95,19 @@ impl AppState {
         }
     }
 
+    /// 読み込み済みの設定から組み立てる（`main` の組み立てと、その検証が同じ
+    /// 経路を通るようにする）。保存領域の上限は、設定が無ければ REQ-0026 の
+    /// 既定（全容量の 50 パーセント）のまま。
+    pub fn from_config(config: &crate::config::Config) -> Self {
+        let mut state = Self::new(config.routing.clone(), config.storage_path.clone())
+            .with_tag_manifest_ttl(config.tag_manifest_ttl)
+            .with_refresh_cooldown(config.force_refresh_cooldown);
+        if let Some(capacity) = config.storage_capacity {
+            state = state.with_storage_capacity(capacity);
+        }
+        state
+    }
+
     /// REQ-0046: 既定値ではなく運用者が設定した抑止時間を使う
     /// （`ManifestCache::with_tag_ttl` と同じ、既定値の上書きという形）。
     pub fn with_refresh_cooldown(mut self, cooldown: std::time::Duration) -> Self {

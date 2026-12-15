@@ -241,6 +241,12 @@ requirements:
       - kind: test
         ref: tests/storage.rs::background_maintenance_evicts_periodically_without_notification
       - kind: test
+        ref: tests/storage.rs::background_maintenance_flushes_access_records_periodically
+      - kind: test
+        ref: tests/storage.rs::background_maintenance_runs_housekeeping_periodically
+      - kind: test
+        ref: tests/storage.rs::maintenance_task_is_restarted_after_a_panic
+      - kind: test
         ref: tests/storage.rs::background_maintenance_collects_released_content_after_tag_replacement
       - kind: test
         ref: tests/storage.rs::tag_replacement_does_not_collect_inside_the_request
@@ -269,3 +275,5 @@ requirements:
     verification:
       - kind: test
         ref: tests/storage.rs::maintenance_compacts_the_access_index
+      - kind: test
+        ref: tests/storage.rs::housekeeping_runs_the_index_compaction

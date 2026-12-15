@@ -992,7 +992,9 @@ async fn eventually(what: &str, mut condition: impl FnMut() -> bool) {
     panic!("{what}");
 }
 
-/// 周期をほぼ無効にして、通知による起動だけを確かめるための周期。
+/// 周期の処理を実質的に止め（起動直後の 1 回を除く）、通知による起動だけが
+/// 働くようにした周期。通知による起動は `min_gap` の経過後だけ許されるため、
+/// `min_gap` は 0 にして、通知をすぐ受け付ける。
 fn only_notifications() -> MaintenanceSchedule {
     MaintenanceSchedule {
         flush_interval: Duration::from_secs(3600),
@@ -1002,12 +1004,25 @@ fn only_notifications() -> MaintenanceSchedule {
     }
 }
 
+/// 通知による起動を実質的に止め、周期の処理だけが働くようにした周期。
+/// （起動から `min_gap` の間、通知は受け付けられない。）
+fn only_ticks() -> MaintenanceSchedule {
+    MaintenanceSchedule {
+        flush_interval: Duration::from_millis(50),
+        evict_interval: Duration::from_millis(50),
+        housekeeping_interval: Duration::from_millis(50),
+        min_gap: Duration::from_secs(3600),
+    }
+}
+
 /// REQ-0074: 容量を超えると、要求の処理とは別のタスクが退避する。
 #[tokio::test]
 async fn background_maintenance_evicts_when_capacity_is_exceeded() {
     let root = tempdir().unwrap();
     let layout = Arc::new(Layout::new(root.path(), Some(150)).unwrap());
     let task = spawn_maintenance(Arc::clone(&layout), only_notifications());
+    // 起動直後の周期の処理が終わるのを待ってから、超過させる
+    tokio::time::sleep(Duration::from_millis(100)).await;
     let (a, b) = (vec![1u8; 100], vec![2u8; 100]);
 
     layout.store_blob(&digest_of(&a), &a).await.unwrap();
@@ -1022,27 +1037,97 @@ async fn background_maintenance_evicts_when_capacity_is_exceeded() {
 }
 
 /// REQ-0074: 通知が無くても、周期ごとに退避を行う（要求が途絶えている間も、
-/// 超過を放置しない）。
+/// 超過を放置しない）。通知による起動は止めてあるので、周期の処理だけが
+/// 退避できる。起動直後の 1 回が済んでから超過させ、2 回目以降の周期で退避
+/// されることを確かめる。
 #[tokio::test]
 async fn background_maintenance_evicts_periodically_without_notification() {
     let root = tempdir().unwrap();
     let layout = Arc::new(Layout::new(root.path(), Some(150)).unwrap());
+    let task = spawn_maintenance(Arc::clone(&layout), only_ticks());
+    tokio::time::sleep(Duration::from_millis(200)).await; // 起動直後の処理を済ませる
     let (a, b) = (vec![1u8; 100], vec![2u8; 100]);
+
     layout.store_blob(&digest_of(&a), &a).await.unwrap();
     layout.store_blob(&digest_of(&b), &b).await.unwrap();
-    // 通知を使い切ってから、周期だけで動くタスクを起動する
-    layout.wait_for_maintenance_request().await;
-    let schedule = MaintenanceSchedule {
-        evict_interval: Duration::from_millis(50),
-        ..only_notifications()
-    };
-
-    let task = spawn_maintenance(Arc::clone(&layout), schedule);
 
     eventually("周期の退避が行われない", || {
         !blob_exists(root.path(), &digest_of(&a))
     })
     .await;
+    task.abort();
+}
+
+/// REQ-0074: アクセス記録は、周期ごとに永続化される。
+#[tokio::test]
+async fn background_maintenance_flushes_access_records_periodically() {
+    let root = tempdir().unwrap();
+    let layout = Arc::new(Layout::new(root.path(), Some(u64::MAX)).unwrap());
+    // 退避の周期でも永続化されるため、永続化の周期だけを動かす
+    let schedule = MaintenanceSchedule {
+        evict_interval: Duration::from_secs(3600),
+        housekeeping_interval: Duration::from_secs(3600),
+        ..only_ticks()
+    };
+    let task = spawn_maintenance(Arc::clone(&layout), schedule);
+    let content = vec![5u8; 10];
+
+    layout
+        .store_blob(&digest_of(&content), &content)
+        .await
+        .unwrap();
+    assert!(layout.has_unflushed_access(), "保存の直後は未永続化のはず");
+
+    eventually("周期の永続化が行われない", || {
+        !layout.has_unflushed_access()
+    })
+    .await;
+    task.abort();
+}
+
+/// REQ-0074 / REQ-0075: 長い周期の維持管理が、取得途中の古い残骸を削除する。
+/// 通知による起動は無いので、周期の処理だけが削除できる。
+#[tokio::test]
+async fn background_maintenance_runs_housekeeping_periodically() {
+    let root = tempdir().unwrap();
+    let layout = Arc::new(Layout::new(root.path(), Some(u64::MAX)).unwrap());
+    let task = spawn_maintenance(Arc::clone(&layout), only_ticks());
+    let old_temp = root.path().join("blobs/sha256").join(format!(
+        "{}.tmp.1.0",
+        hex::encode(Sha256::digest(b"periodic"))
+    ));
+    std::fs::write(&old_temp, b"partial").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&old_temp)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(2 * 60 * 60))
+        .unwrap();
+
+    eventually("周期の維持管理が残骸を削除しない", || {
+        !old_temp.exists()
+    })
+    .await;
+    task.abort();
+}
+
+/// REQ-0074: 作業のタスクが panic しても、維持管理は止まらずに起動し直される。
+/// （周期 0 は `tokio::time::interval` が panic する。作業のタスクを panic
+/// させるために使う。）
+#[tokio::test]
+async fn maintenance_task_is_restarted_after_a_panic() {
+    let root = tempdir().unwrap();
+    let layout = Arc::new(Layout::new(root.path(), Some(u64::MAX)).unwrap());
+    let schedule = MaintenanceSchedule {
+        flush_interval: Duration::ZERO,
+        min_gap: Duration::from_millis(10),
+        ..only_notifications()
+    };
+
+    let task = spawn_maintenance(layout, schedule);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    assert!(!task.is_finished(), "panic の後、維持管理が止まった");
     task.abort();
 }
 
@@ -1169,7 +1254,6 @@ fn maintenance_compacts_the_access_index() {
 #[test]
 fn storage_capacity_from_the_config_file_is_applied() {
     use oci_cache::config::Config;
-    use oci_cache::routing::RoutingConfig;
     use oci_cache::server::AppState;
 
     let dir = tempdir().unwrap();
@@ -1186,11 +1270,18 @@ fn storage_capacity_from_the_config_file_is_applied() {
     let config = Config::load(&config_path).unwrap();
     assert_eq!(config.storage_capacity, Some(3 << 20));
 
-    let state = AppState::new(RoutingConfig::default(), &config.storage_path)
-        .with_storage_capacity(config.storage_capacity.unwrap());
+    let state = AppState::from_config(&config);
     assert_eq!(state.layout().capacity_bytes(), 3 << 20);
 
-    let default_state = AppState::new(RoutingConfig::default(), dir.path().join("other"));
+    std::fs::write(
+        &config_path,
+        format!(
+            "[storage]\npath = \"{}\"\n",
+            dir.path().join("other").display()
+        ),
+    )
+    .unwrap();
+    let default_state = AppState::from_config(&Config::load(&config_path).unwrap());
     assert_eq!(
         default_state.layout().capacity_bytes(),
         filesystem_capacity(dir.path()).unwrap() / 2
@@ -1215,4 +1306,42 @@ async fn recording_a_hit_does_not_create_a_record_for_a_vanished_blob() {
     layout.store_blob(&digest, &content).await.unwrap();
     layout.record_hit(&digest, 100).await;
     assert_eq!(layout.stored_bytes(), 100);
+}
+
+/// REQ-0075: 長い周期の維持管理（`run_housekeeping_once`）が、索引ファイルの
+/// 最適化まで行う。削除で空いた領域が詰まり、ファイルが縮む。
+#[tokio::test]
+async fn housekeeping_runs_the_index_compaction() {
+    let root = tempdir().unwrap();
+    let layout = Layout::new(root.path(), Some(u64::MAX)).unwrap();
+    // 索引に多数の記録を作ってから、実体ごと消す（回収の対象ではなく、実体の
+    // 無い記録を維持管理の再構成が捨てる形で空きを作る）
+    let mut digests = Vec::new();
+    for i in 0..3000u32 {
+        let content = i.to_le_bytes().to_vec();
+        let digest = digest_of(&content);
+        layout.store_blob(&digest, &content).await.unwrap();
+        digests.push(digest);
+    }
+    layout.flush_access().await.unwrap();
+    for digest in &digests {
+        std::fs::remove_file(
+            root.path()
+                .join("blobs/sha256")
+                .join(digest.strip_prefix("sha256:").unwrap()),
+        )
+        .unwrap();
+    }
+    layout.run_maintenance_once().await.unwrap(); // 再構成が実体の無い記録を捨てる
+    let before = std::fs::metadata(root.path().join("index.redb"))
+        .unwrap()
+        .len();
+
+    let report = layout.run_housekeeping_once().await.unwrap();
+
+    let after = std::fs::metadata(root.path().join("index.redb"))
+        .unwrap()
+        .len();
+    assert!(report.index_compacted, "最適化が行われていない");
+    assert!(after < before, "ファイルが縮んでいない: {before} → {after}");
 }

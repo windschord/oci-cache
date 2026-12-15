@@ -220,6 +220,11 @@ impl Layout {
         self.access.total_size()
     }
 
+    /// 永続化されていないアクセス記録があるか。
+    pub fn has_unflushed_access(&self) -> bool {
+        self.access.has_unflushed_changes()
+    }
+
     /// 主記憶上のアクセス記録を永続化する（まとめて 1 回の書き込み）。
     /// redb の書き込みは fsync を伴いスレッドを塞ぐため、専用のスレッドで行う。
     pub async fn flush_access(&self) -> Result<(), BlobFetchError> {
@@ -253,11 +258,19 @@ impl Layout {
     pub async fn run_housekeeping_once(&self) -> Result<MaintenanceReport, BlobFetchError> {
         let collected = self.collect_pending_garbage().await?;
         let temp_files_removed = self.remove_old_temp_files(STALE_TEMP_FILE_AGE).await?;
+        // 最適化の失敗は、回収・残骸の削除の結果を失わせない（ログに残して続ける）。
         let access = Arc::clone(&self.access);
-        let compacted = tokio::task::spawn_blocking(move || access.compact())
-            .await
-            .map_err(|err| BlobFetchError::Io(std::io::Error::other(err)))?
-            .map_err(redb_to_blob_error)?;
+        let compacted = match tokio::task::spawn_blocking(move || access.compact()).await {
+            Ok(Ok(compacted)) => compacted,
+            Ok(Err(err)) => {
+                tracing::warn!(%err, "索引ファイルの最適化に失敗しました");
+                false
+            }
+            Err(err) => {
+                tracing::warn!(%err, "索引ファイルの最適化のタスクが異常終了しました");
+                false
+            }
+        };
         Ok(MaintenanceReport {
             collected,
             temp_files_removed,
@@ -432,13 +445,19 @@ impl Layout {
             if !self.access.remove_if_unchanged(&record.digest, record.seq) {
                 continue;
             }
-            if let Err(err) = self.unlink_blob(&record.digest).await {
-                // 消せなかった実体を、索引の外に置き去りにしない。
-                self.access.register_untracked(&record.digest, record.size);
-                return Err(err);
-            }
+            let removed = match self.unlink_blob(&record.digest).await {
+                Ok(removed) => removed,
+                Err(err) => {
+                    // 消せなかった実体を、索引の外に置き去りにしない。
+                    self.access.register_untracked(&record.digest, record.size);
+                    return Err(err);
+                }
+            };
             remaining = remaining.saturating_sub(record.size);
-            evicted.push(record.digest);
+            // 実体が既に無かった記録は、索引から外しただけで退避ではない。
+            if removed {
+                evicted.push(record.digest);
+            }
         }
         Ok(evicted)
     }
