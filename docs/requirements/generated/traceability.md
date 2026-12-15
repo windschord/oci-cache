@@ -41,10 +41,10 @@
 | US-004 | REQ-0003 | 順序フォールバックによって上流レジストリが確定した時、システムはリポジトリ参照と上流レジストリの対応を記録し、以降の同一リポジトリ参照への要求では探索を行わず記録された上流へ問い合わせなければならない | test:tests/routing.rs::routing_memo_skips_probe_on_second_request |
 | US-004 | REQ-0004 | すべての上流レジストリが対象のリポジトリ参照に対して不存在を返した時、システムはその結果を有効期間付きで記録し、有効期間内は上流レジストリへ再問い合わせせずに不存在を返さなければならない | test:tests/routing.rs::negative_cache_suppresses_reprobe |
 | US-004 | REQ-0005 | システムはネガティブキャッシュの既定の有効期間を30分としなければならない | test:tests/routing.rs::negative_cache_default_ttl_is_30_minutes |
-| US-004 | REQ-0010 | 上流レジストリから blob を取得した時、システムはその blob をダイジェストを鍵として保存し、以降の同一ダイジェストへの要求に対して上流レジストリへ問い合わせずに応答しなければならない | test:tests/cache.rs::blob_served_from_store_without_upstream_call |
-| US-004 | REQ-0011 | クライアントがタグを指定してマニフェストを要求し、かつ保存済みマニフェストの有効期間が経過している時、システムは上流レジストリへ再問い合わせしなければならない | test:tests/cache.rs::expired_tag_manifest_triggers_revalidation |
-| US-004 | REQ-0012 | クライアントがダイジェストを指定してマニフェストを要求した時、システムは保存済みマニフェストが存在すれば有効期間を確認せずに応答しなければならない | test:tests/cache.rs::digest_manifest_never_revalidated |
-| US-004 | REQ-0014 | 上流レジストリへの問い合わせが失敗した時、システムは保存済みの内容が存在すればそれを返し、その応答が再検証されていないことをクライアントへ示さなければならない | test:tests/cache.rs::stale_content_served_when_upstream_unreachable |
+| US-004 | REQ-0010 | 上流レジストリから blob を取得した時、システムはその blob をダイジェストを鍵として保存し、以降の同一ダイジェストへの要求に対して上流レジストリへ問い合わせずに応答しなければならない | test:tests/cache.rs::blob_served_from_store_without_upstream_call, test:tests/cache.rs::stored_blob_is_served_through_the_server_while_upstream_is_down, test:tests/cache.rs::cache_hits_through_the_server_make_no_upstream_requests |
+| US-004 | REQ-0011 | クライアントがタグを指定してマニフェストを要求し、かつ保存済みマニフェストの有効期間が経過している時、システムは上流レジストリへ再問い合わせしなければならない | test:tests/cache.rs::expired_tag_manifest_triggers_revalidation, test:tests/cache.rs::fresh_tag_manifest_is_served_through_the_server_while_upstream_is_down |
+| US-004 | REQ-0012 | クライアントがダイジェストを指定してマニフェストを要求した時、システムは保存済みマニフェストが存在すれば有効期間を確認せずに応答しなければならない | test:tests/cache.rs::digest_manifest_never_revalidated, test:tests/cache.rs::cache_hits_through_the_server_make_no_upstream_requests |
+| US-004 | REQ-0014 | 上流レジストリへの問い合わせが失敗した時、システムは保存済みの内容が存在すればそれを返し、その応答が再検証されていないことをクライアントへ示さなければならない | test:tests/cache.rs::stale_content_served_when_upstream_unreachable, test:tests/cache.rs::expired_tag_manifest_is_served_stale_through_the_server_while_upstream_is_down, test:tests/cache.rs::expired_tag_manifest_is_not_served_when_upstream_denies_access |
 | US-004 | REQ-0015 | システムはタグを指定して取得したマニフェストの既定の有効期間を30分としなければならない | test:tests/cache.rs::tag_manifest_default_ttl_is_30_minutes |
 | US-004 | REQ-0016 | 運用者が上流レジストリの認証情報を設定した時、システムは当該上流レジストリへの問い合わせにその認証情報を使用しなければならない | test:tests/cache.rs::configured_credentials_used_for_upstream_request |
 | US-004 | REQ-0017 | 利用者が Web UI から再取得を指示した時、システムは有効期間の残りにかかわらず上流レジストリへ問い合わせ、保存内容を更新しなければならない | test:tests/ui.rs::force_refresh_bypasses_remaining_ttl |

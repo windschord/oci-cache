@@ -18,6 +18,10 @@ requirements:
     verification:
       - kind: test
         ref: tests/cache.rs::blob_served_from_store_without_upstream_call
+      - kind: test
+        ref: tests/cache.rs::stored_blob_is_served_through_the_server_while_upstream_is_down
+      - kind: test
+        ref: tests/cache.rs::cache_hits_through_the_server_make_no_upstream_requests
 
   - id: REQ-0011
     title: タグ参照マニフェストの再検証
@@ -35,6 +39,8 @@ requirements:
     verification:
       - kind: test
         ref: tests/cache.rs::expired_tag_manifest_triggers_revalidation
+      - kind: test
+        ref: tests/cache.rs::fresh_tag_manifest_is_served_through_the_server_while_upstream_is_down
 
   - id: REQ-0012
     title: ダイジェスト参照マニフェストの無期限保持
@@ -52,6 +58,8 @@ requirements:
     verification:
       - kind: test
         ref: tests/cache.rs::digest_manifest_never_revalidated
+      - kind: test
+        ref: tests/cache.rs::cache_hits_through_the_server_make_no_upstream_requests
 
   - id: REQ-0013
     title: 非公開イメージの非保持
@@ -92,6 +100,10 @@ requirements:
     verification:
       - kind: test
         ref: tests/cache.rs::stale_content_served_when_upstream_unreachable
+      - kind: test
+        ref: tests/cache.rs::expired_tag_manifest_is_served_stale_through_the_server_while_upstream_is_down
+      - kind: test
+        ref: tests/cache.rs::expired_tag_manifest_is_not_served_when_upstream_denies_access
 
   - id: REQ-0015
     title: タグ参照マニフェストの既定有効期間

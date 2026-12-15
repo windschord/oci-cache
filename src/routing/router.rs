@@ -60,6 +60,12 @@ where
         }
     }
 
+    /// ルーティングメモに記録された上流を返す。上流へは問い合わせない。
+    /// 保存済みの内容を、解決より前に探すときの優先順位づけに使う。
+    pub fn recorded_upstream(&self, repository: &str) -> Option<String> {
+        self.memo.get(repository)
+    }
+
     pub async fn resolve(
         &self,
         repository: &str,

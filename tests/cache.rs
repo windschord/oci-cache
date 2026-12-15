@@ -13,9 +13,11 @@ use std::time::Duration;
 use oci_cache::cache::{
     BlobCache, BlobFetchError, BlobSource, ManifestCache, ManifestReference, OciBlobSource,
 };
-use oci_cache::routing::{Upstream, UpstreamCredentials};
+use oci_cache::routing::{RoutingConfig, Upstream, UpstreamCredentials};
+use oci_cache::server::{build_router_shared, AppState};
 use sha2::{Digest, Sha256};
 use tempfile::tempdir;
+use tower::ServiceExt;
 use wiremock::matchers::{header, header_exists, method, path, query_param};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
@@ -1502,4 +1504,258 @@ async fn persistence_requires_anonymous_pull_success() {
 
     assert_eq!(tokio::fs::read(&stored_path).await.unwrap(), content);
     assert!(tokio::fs::try_exists(&stored_path).await.unwrap());
+}
+
+// ---------------------------------------------------------------------------
+// サーバ（`build_router_shared`）経由の検証。US-004 / Issue #13
+//
+// 上のテストは `BlobCache` / `ManifestCache` を直接呼ぶもので、配信経路（上流の
+// 決定 → 保存済みの内容の確認 → 取得）が結線されているかは見ない。ここでは
+// クライアントからの HTTP 要求として、保存済みの内容が上流の状態に左右されずに
+// 返ることを確かめる。
+// ---------------------------------------------------------------------------
+
+const SERVER_REPO: &str = "library/nginx";
+
+fn server_state(
+    root: &std::path::Path,
+    upstream_uri: &str,
+    ttl: Option<Duration>,
+) -> Arc<AppState> {
+    let config = RoutingConfig {
+        upstreams: vec![Upstream::new("docker.io", upstream_uri.to_string())],
+        probe_timeout: Duration::from_secs(2),
+        ..Default::default()
+    };
+    let state = AppState::new(config, root);
+    Arc::new(match ttl {
+        Some(ttl) => state.with_tag_manifest_ttl(ttl),
+        None => state,
+    })
+}
+
+async fn server_get(
+    app: &axum::Router,
+    uri: &str,
+) -> (axum::http::StatusCode, axum::http::HeaderMap, Vec<u8>) {
+    let response = app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri(uri)
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap()
+        .to_vec();
+    (status, headers, body)
+}
+
+/// 匿名の `GET /v2/`、リポジトリの存在確認（`tags/list`）、マニフェスト、blob
+/// を返す上流を用意する。
+async fn serving_upstream(manifest: &[u8], blob: &[u8]) -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v2/"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/v2/{SERVER_REPO}/tags/list")))
+        .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+        .mount(&server)
+        .await;
+    for reference in ["latest".to_string(), digest_of(manifest)] {
+        Mock::given(method("GET"))
+            .and(path(format!("/v2/{SERVER_REPO}/manifests/{reference}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(manifest.to_vec()))
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path(format!("/v2/{SERVER_REPO}/blobs/{}", digest_of(blob))))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(blob.to_vec()))
+        .mount(&server)
+        .await;
+    server
+}
+
+/// 上流の障害を再現する。`MockServer` を `drop` しても、wiremock は同じ待ち受けを
+/// 並行して走る別のテストへ使い回すため、停止にならない。すべての要求に 503 を
+/// 返す状態へ切り替える（存在確認も取得も失敗する）。
+async fn take_down(upstream: &MockServer) {
+    upstream.reset().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(upstream)
+        .await;
+}
+
+fn server_manifest() -> Vec<u8> {
+    br#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:0000000000000000000000000000000000000000000000000000000000000000","size":0},"layers":[]}"#.to_vec()
+}
+
+/// REQ-0010: 保存済みの blob は、上流が停止していても返す。`?ns=` の無い要求で
+/// 確かめる（ルーティング解決は上流への問い合わせを伴うため、保存済みの内容を
+/// 先に返さないと 502 になる）。
+#[tokio::test]
+async fn stored_blob_is_served_through_the_server_while_upstream_is_down() {
+    let manifest = server_manifest();
+    let blob = b"layer-bytes".to_vec();
+    let blob_uri = format!("/v2/{SERVER_REPO}/blobs/{}", digest_of(&blob));
+    let upstream = serving_upstream(&manifest, &blob).await;
+    let dir = tempdir().unwrap();
+    let app = build_router_shared(server_state(dir.path(), &upstream.uri(), None));
+
+    let (status, _, body) = server_get(&app, &blob_uri).await;
+    assert_eq!((status, body), (axum::http::StatusCode::OK, blob.clone()));
+
+    take_down(&upstream).await;
+    let (status, _, body) = server_get(&app, &blob_uri).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(body, blob);
+}
+
+/// US-004 / REQ-0010 / REQ-0011 / REQ-0012: 保存済みで有効な blob・ダイジェスト参照
+/// のマニフェスト・有効期間内のタグ参照のマニフェストは、上流へ1件も問い合わせずに
+/// 返す（ルーティング解決の存在確認も含む）。
+#[tokio::test]
+async fn cache_hits_through_the_server_make_no_upstream_requests() {
+    let manifest = server_manifest();
+    let blob = b"layer-bytes".to_vec();
+    let upstream = serving_upstream(&manifest, &blob).await;
+    let dir = tempdir().unwrap();
+    let app = build_router_shared(server_state(dir.path(), &upstream.uri(), None));
+    let uris = [
+        format!("/v2/{SERVER_REPO}/manifests/latest"),
+        format!("/v2/{SERVER_REPO}/manifests/{}", digest_of(&manifest)),
+        format!("/v2/{SERVER_REPO}/blobs/{}", digest_of(&blob)),
+    ];
+    for uri in &uris {
+        assert_eq!(
+            server_get(&app, uri).await.0,
+            axum::http::StatusCode::OK,
+            "初回の取得: {uri}"
+        );
+    }
+    let before = upstream.received_requests().await.unwrap().len();
+    assert!(before > 0);
+
+    for uri in &uris {
+        let (status, _, _) = server_get(&app, uri).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{uri}");
+    }
+    assert_eq!(
+        upstream.received_requests().await.unwrap().len(),
+        before,
+        "保存済みで有効な内容を返すのに、上流へ問い合わせている"
+    );
+}
+
+/// REQ-0011 / REQ-0015: 有効期間内のタグ参照のマニフェストは、上流が停止していても
+/// エラーにせず、再検証済みの応答として返す（`Warning` を付けない）。
+#[tokio::test]
+async fn fresh_tag_manifest_is_served_through_the_server_while_upstream_is_down() {
+    let manifest = server_manifest();
+    let upstream = serving_upstream(&manifest, b"x").await;
+    let dir = tempdir().unwrap();
+    let app = build_router_shared(server_state(dir.path(), &upstream.uri(), None));
+    let uri = format!("/v2/{SERVER_REPO}/manifests/latest");
+    assert_eq!(server_get(&app, &uri).await.0, axum::http::StatusCode::OK);
+
+    take_down(&upstream).await;
+    let (status, headers, body) = server_get(&app, &uri).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(body, manifest);
+    assert!(
+        headers.get("warning").is_none(),
+        "有効期間内の応答は stale ではない"
+    );
+}
+
+/// REQ-0014: 有効期間を過ぎたタグ参照のマニフェストは、上流に届かない時、保存済みの
+/// 内容を返し、再検証されていないことを `Warning` で示す。
+#[tokio::test]
+async fn expired_tag_manifest_is_served_stale_through_the_server_while_upstream_is_down() {
+    let manifest = server_manifest();
+    let upstream = serving_upstream(&manifest, b"x").await;
+    let dir = tempdir().unwrap();
+    let app = build_router_shared(server_state(
+        dir.path(),
+        &upstream.uri(),
+        Some(Duration::ZERO),
+    ));
+    let uri = format!("/v2/{SERVER_REPO}/manifests/latest");
+    assert_eq!(server_get(&app, &uri).await.0, axum::http::StatusCode::OK);
+
+    take_down(&upstream).await;
+    let (status, headers, body) = server_get(&app, &uri).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(body, manifest);
+    assert!(
+        headers
+            .get("warning")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.starts_with("110")),
+        "再検証されていないことを示していない: {headers:?}"
+    );
+}
+
+/// REQ-0014 / REQ-0013 の趣旨: 有効期間を過ぎたタグ参照が、上流の認可の拒否
+/// （非公開化）で再検証できない時は、保存済みの内容を stale として返さない。
+/// 上流に届かない時の stale 応答への道を、非公開化の抜け道にしない。
+#[tokio::test]
+async fn expired_tag_manifest_is_not_served_when_upstream_denies_access() {
+    let manifest = server_manifest();
+    let upstream = serving_upstream(&manifest, b"x").await;
+    let dir = tempdir().unwrap();
+    let app = build_router_shared(server_state(
+        dir.path(),
+        &upstream.uri(),
+        Some(Duration::ZERO),
+    ));
+    let uri = format!("/v2/{SERVER_REPO}/manifests/latest");
+    assert_eq!(server_get(&app, &uri).await.0, axum::http::StatusCode::OK);
+
+    // 非公開化された上流: どの要求にも 403 を返す
+    upstream.reset().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(403))
+        .mount(&upstream)
+        .await;
+    let (status, headers, body) = server_get(&app, &uri).await;
+    assert_ne!(
+        status,
+        axum::http::StatusCode::OK,
+        "非公開化後も配信している: {headers:?}"
+    );
+    assert_ne!(body, manifest);
+}
+
+/// 保存済みの内容が無ければ、上流に届かない時は従来どおり 502 を返す。
+#[tokio::test]
+async fn uncached_content_is_bad_gateway_while_upstream_is_down() {
+    // 待ち受けのない（接続が拒否される）アドレス。
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let uri = format!("http://{}", listener.local_addr().unwrap());
+    drop(listener);
+    let dir = tempdir().unwrap();
+    let app = build_router_shared(server_state(dir.path(), &uri, None));
+
+    for request in [
+        format!("/v2/{SERVER_REPO}/manifests/latest"),
+        format!("/v2/{SERVER_REPO}/blobs/{}", digest_of(b"x")),
+    ] {
+        assert_eq!(
+            server_get(&app, &request).await.0,
+            axum::http::StatusCode::BAD_GATEWAY,
+            "{request}"
+        );
+    }
 }

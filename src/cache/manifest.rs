@@ -65,6 +65,15 @@ pub struct ManifestResponse {
     pub hit: bool,
 }
 
+/// 上流へ問い合わせずに返せた保存済みのマニフェスト（[`ManifestCache::cached`]）。
+#[derive(Debug, Clone)]
+pub struct CachedManifest {
+    /// 内容を保持していた上流。タグ参照のときだけ決まる（ダイジェスト参照は
+    /// 上流に依らない）。
+    pub upstream: Option<String>,
+    pub response: ManifestResponse,
+}
+
 /// マニフェストの取得に伴う失敗。[`BlobFetchError`] に加えて、クライアント
 /// が指定した Accept の範囲に収まるメディアタイプを提供できない場合
 /// （REQ-0033）を区別する。
@@ -467,6 +476,88 @@ impl ManifestCache {
         }
     }
 
+    /// 上流へ問い合わせずに返せる保存済みの内容を返す（REQ-0010 / REQ-0011 / REQ-0012）。
+    ///
+    /// ルーティング解決（上流への到達性の確認）より前に使う。ダイジェスト参照は
+    /// 保存済みなら常に最新、タグ参照は `upstream_ids` の優先順で最初に有効期間内の
+    /// 状態を持つ上流の内容を返す。有効期間が切れた、または今回の Accept に適合
+    /// しないタグ参照は `None` にして、呼び出し側が通常の取得（再検証）へ進める。
+    /// 保存済みのダイジェスト参照が Accept に適合しない場合は、取り直しても
+    /// 同じ内容なので `NotAcceptable` を返す。
+    pub async fn cached(
+        &self,
+        upstream_ids: &[&str],
+        repository: &str,
+        reference: &ManifestReference,
+        accept: Option<&[&str]>,
+    ) -> Result<Option<CachedManifest>, ManifestFetchError> {
+        match reference {
+            ManifestReference::Digest(digest) => {
+                let Ok(path) = self.digest_store.blob_path(digest) else {
+                    return Ok(None);
+                };
+                let Ok(content) = tokio::fs::read(&path).await else {
+                    return Ok(None);
+                };
+                let media_type = parse_media_type(&content);
+                if !is_acceptable(media_type.as_deref(), accept) {
+                    return Err(ManifestFetchError::NotAcceptable);
+                }
+                Ok(Some(CachedManifest {
+                    upstream: None,
+                    response: ManifestResponse {
+                        content,
+                        digest: digest.clone(),
+                        stale: false,
+                        media_type,
+                        hit: true,
+                    },
+                }))
+            }
+            ManifestReference::Tag(tag) => {
+                let now = tokio::time::Instant::now();
+                for upstream_id in upstream_ids {
+                    let key = (
+                        (*upstream_id).to_string(),
+                        repository.to_string(),
+                        tag.clone(),
+                    );
+                    let Some(state) = self.fresh_tag_state(&key, now) else {
+                        continue;
+                    };
+                    let Ok(content) = self.read_stored(&state.digest).await else {
+                        continue;
+                    };
+                    let media_type = parse_media_type(&content);
+                    if !is_acceptable(media_type.as_deref(), accept) {
+                        continue;
+                    }
+                    return Ok(Some(CachedManifest {
+                        upstream: Some((*upstream_id).to_string()),
+                        response: ManifestResponse {
+                            content,
+                            digest: state.digest,
+                            stale: false,
+                            media_type,
+                            hit: true,
+                        },
+                    }));
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    /// タグ参照について、有効期間を過ぎていても保存済みの状態があるか。上流へ
+    /// 到達できない時に、取得を試みて stale 応答（REQ-0014）へ落とせるかの判断に使う。
+    pub fn has_tag_state(&self, upstream_id: &str, repository: &str, tag: &str) -> bool {
+        self.tag_state.lock().unwrap().contains_key(&(
+            upstream_id.to_string(),
+            repository.to_string(),
+            tag.to_string(),
+        ))
+    }
+
     fn fresh_tag_state(
         &self,
         key: &(String, String, String),
@@ -519,6 +610,16 @@ fn is_unauthorized_or_denied(err: &OciDistributionError) -> bool {
             .errors
             .iter()
             .any(|e| matches!(e.code, OciErrorCode::Unauthorized | OciErrorCode::Denied)),
+        // 上流が OCI のエラー封筒ではない本文（空を含む）で 401 / 403 を返す場合、
+        // `oci-client` は封筒の解析に失敗して `ServerError` や `RequestError` に
+        // 落とす。本文の形式にかかわらず上流が認可を拒否したことに変わりは
+        // ないので、拒否として扱う。見落とすと、上流に届かない時の stale 応答
+        // （REQ-0014）が、非公開化された内容を配信し続ける抜け道になる。
+        OciDistributionError::ServerError { code, .. } => matches!(*code, 401 | 403),
+        OciDistributionError::RequestError(err) => matches!(
+            err.status(),
+            Some(reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN)
+        ),
         _ => false,
     }
 }

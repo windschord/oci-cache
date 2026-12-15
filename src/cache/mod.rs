@@ -21,4 +21,6 @@ mod blob;
 mod manifest;
 
 pub use blob::{BlobCache, BlobFetchError, BlobSource, OciBlobSource};
-pub use manifest::{ManifestCache, ManifestFetchError, ManifestReference, ManifestResponse};
+pub use manifest::{
+    CachedManifest, ManifestCache, ManifestFetchError, ManifestReference, ManifestResponse,
+};
