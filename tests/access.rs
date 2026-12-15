@@ -383,24 +383,38 @@ async fn admin_operation_without_token_is_unauthorized() {
     let apps = build_apps(&server.uri());
     let body = serde_json::json!({"kind": "repository", "value": REPO});
 
-    for (method, uri, body) in [
-        ("GET", "/admin/api/denylist".to_string(), None),
-        ("POST", "/admin/api/denylist".to_string(), Some(body)),
-        (
-            "DELETE",
-            format!("/admin/api/denylist?kind=repository&value={REPO}"),
-            None,
-        ),
-    ] {
-        let (status, headers, _) = send(&apps.admin, method, &uri, None, body).await;
+    async fn list(apps: &Apps) -> serde_json::Value {
+        let (_, _, list) = send(&apps.admin, "GET", "/admin/api/denylist", Some(TOKEN), None).await;
+        serde_json::from_slice(&list).unwrap()
+    }
+
+    // 未認証の一覧・登録は 401 になり、登録は実際には行われていない。
+    for (method, body) in [("GET", None), ("POST", Some(body.clone()))] {
+        let uri = "/admin/api/denylist";
+        let (status, headers, _) = send(&apps.admin, method, uri, None, body).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {uri}");
         assert!(headers.contains_key("www-authenticate"), "{method} {uri}");
+        assert_eq!(list(&apps).await, serde_json::json!([]), "{method} {uri}");
     }
-    let (_, _, list) = send(&apps.admin, "GET", "/admin/api/denylist", Some(TOKEN), None).await;
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&list).unwrap(),
-        serde_json::json!([])
-    );
+
+    // 未認証の削除は 401 になり、正しいトークンで登録済みの対象が残る。
+    let (status, _, _) = send(
+        &apps.admin,
+        "POST",
+        "/admin/api/denylist",
+        Some(TOKEN),
+        Some(body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let before = list(&apps).await;
+    assert_eq!(before.as_array().map(Vec::len), Some(1));
+
+    let uri = format!("/admin/api/denylist?kind=repository&value={REPO}");
+    let (status, headers, _) = send(&apps.admin, "DELETE", &uri, None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "DELETE {uri}");
+    assert!(headers.contains_key("www-authenticate"), "DELETE {uri}");
+    assert_eq!(list(&apps).await, before, "未認証の削除で登録が消えた");
 }
 
 /// REQ-0064: 一致しないトークン（長さだけ同じもの、前方一致するものを含む）
