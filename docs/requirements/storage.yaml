@@ -112,6 +112,8 @@ requirements:
     verification:
       - kind: test
         ref: tests/storage.rs::unreferenced_blob_is_collected
+      - kind: test
+        ref: tests/storage.rs::gc_still_follows_an_image_index_larger_than_the_derivation_limit
 
   - id: REQ-0026
     title: 保存領域の既定上限

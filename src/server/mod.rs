@@ -287,10 +287,18 @@ async fn handle_v2_request(
                     // マニフェストを辿った結果として既に記録されている
                     // はずなので、ここでは記録しない。
                     if let ManifestReference::Tag(tag) = &manifest_reference {
-                        let _ = state
+                        // 取得している間にこのタグが拒否されていたら、記録せず、解決した
+                        // 内容のダイジェストを拒否に加えて止める（REQ-0069 / 0070）。
+                        let recorded = state
                             .layout
-                            .put_tag(&upstream.id, repository, tag, &response.digest)
+                            .put_tag_unless(&upstream.id, repository, tag, &response.digest, || {
+                                state.deny.is_tag_denied(repository, tag)
+                            })
                             .await;
+                        if matches!(recorded, Ok(false)) {
+                            deny_resolved_digest(&state, repository, tag, &response.digest).await;
+                            return denied_response();
+                        }
                     }
                     let content_type = response
                         .media_type
@@ -414,6 +422,28 @@ fn split_v2_path(rest: &str) -> Option<(&str, &str, &str)> {
         return None;
     }
     Some((repository, verb, reference))
+}
+
+/// 取得している間に拒否されたタグが解決した内容のダイジェストを、そのタグの拒否に
+/// 加える。登録の前に取得を始めた要求が、登録が導出した内容とは別の（新しい）内容を
+/// 解決した場合に、その内容が別の名前とダイジェストで取得されないようにする。
+pub(crate) async fn deny_resolved_digest(
+    state: &Arc<AppState>,
+    repository: &str,
+    tag: &str,
+    digest: &str,
+) {
+    let state = state.clone();
+    let (repository, tag, digest) = (repository.to_string(), tag.to_string(), digest.to_string());
+    let result = tokio::task::spawn_blocking(move || {
+        state
+            .deny
+            .extend_tag(&repository, &tag, std::slice::from_ref(&digest))
+    })
+    .await;
+    if !matches!(result, Ok(Ok(_))) {
+        tracing::error!("拒否されたタグが解決した内容を拒否へ加えられませんでした");
+    }
 }
 
 /// REQ-0060: 拒否リストに該当する要求への応答。OCI Distribution

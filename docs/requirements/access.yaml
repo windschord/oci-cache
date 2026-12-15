@@ -218,7 +218,9 @@ requirements:
       - kind: test
         ref: tests/access.rs::denied_tag_stays_denied_after_it_points_elsewhere
       - kind: test
-        ref: tests/access.rs::tag_denial_succeeds_when_the_index_lists_a_non_sha256_digest
+        ref: tests/access.rs::tag_denial_covers_sha512_and_skips_unsupported_digests
+      - kind: test
+        ref: tests/access.rs::tag_denied_while_a_fetch_is_in_flight_denies_what_it_resolved
 
   - id: REQ-0070
     title: タグの拒否に伴うマニフェストの拒否
@@ -244,6 +246,8 @@ requirements:
         ref: tests/access.rs::denying_an_image_index_tag_denies_its_child_manifests
       - kind: test
         ref: tests/access.rs::tag_denial_and_derived_digests_survive_restart
+      - kind: test
+        ref: tests/storage.rs::tag_contents_does_not_read_manifests_larger_than_the_limit
       - kind: test
         ref: tests/access.rs::tag_denial_covers_every_upstream_that_holds_the_tag
 

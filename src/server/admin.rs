@@ -181,6 +181,9 @@ async fn add_tag(
         .value
         .rsplit_once(':')
         .expect("validate_value が : を含むことを確かめた");
+    // 「タグが指す内容を読む → 拒否を確定する」の間、タグ索引の更新を止める。
+    // 読んだ後で別の要求がタグを新しい内容へ更新すると、新しい内容が導出から漏れる。
+    let _tags = app.layout().lock_tags().await;
     let contents = match app.layout().tag_contents(repository, tag).await {
         Ok(Some(contents)) => contents,
         Ok(None) => return Err(AddError::NotCached),
@@ -193,17 +196,17 @@ async fn add_tag(
     if request.include_layers {
         digests.extend(contents.blobs);
     }
-    // 上流が置いた内容に sha256 以外のダイジェストがあっても、タグの拒否そのものは
-    // 成立させる（緊急の停止が、上流の内容次第で使えなくなってはならない）。
-    // sha256 以外は取得の経路が受け付けず、配信されないので、止めなくても穴
-    // にならない。
+    // 上流が置いた内容に、取得の経路が受け付けない書き方のダイジェスト（sha256・
+    // sha512 の正規形以外 / `crate::names::is_valid_digest`）があっても、タグの拒否
+    // そのものは成立させる（緊急の停止が、上流の内容次第で使えなくなってはならない）。
+    // そのダイジェストは取得の経路が 404 で退けるので、止めなくても穴にならない。
     digests.retain(|digest| {
         let supported = validate_value(DenyKind::Digest, digest).is_ok();
         if !supported {
             tracing::warn!(
                 digest = %digest,
                 tag = %request.value,
-                "sha256 以外のダイジェストは拒否の対象にしませんでした（配信されません）"
+                "取得できない書き方のダイジェストは拒否の対象にしませんでした"
             );
         }
         supported
@@ -213,10 +216,15 @@ async fn add_tag(
         tag.to_string(),
         request.reason.clone(),
     );
-    tokio::task::spawn_blocking(move || app.deny().add_tag(&repository, &tag, &digests, &reason))
-        .await
-        .map_err(|_| AddError::Internal)?
-        .map_err(AddError::Deny)
+    let blocking_app = app.clone();
+    tokio::task::spawn_blocking(move || {
+        blocking_app
+            .deny()
+            .add_tag(&repository, &tag, &digests, &reason)
+    })
+    .await
+    .map_err(|_| AddError::Internal)?
+    .map_err(AddError::Deny)
 }
 
 async fn remove_from_denylist(
@@ -257,10 +265,16 @@ async fn remove_from_denylist(
 struct ImageTag {
     repository: String,
     tag: String,
-    digest: String,
-    /// このタグを取得できる上流（タグ空間は上流ごと / REQ-0022）。
-    upstreams: Vec<String>,
+    /// このタグを取得できる上流と、その上流でタグが指すダイジェスト。タグ空間は
+    /// 上流ごとなので、同じタグでも上流によって指す先が違いうる（REQ-0022）。
+    upstreams: Vec<UpstreamDigest>,
     denied: bool,
+}
+
+#[derive(serde::Serialize)]
+struct UpstreamDigest {
+    upstream: String,
+    digest: String,
 }
 
 /// REQ-0073: 拒否するタグを選ぶための、キャッシュ済みのイメージとタグの一覧。
@@ -287,12 +301,14 @@ async fn list_images(State(admin): State<Arc<AdminState>>) -> Response {
             .or_insert_with(|| ImageTag {
                 repository: entry.repository,
                 tag: entry.tag,
-                digest: entry.digest,
                 upstreams: Vec::new(),
                 denied,
             })
             .upstreams
-            .push(entry.upstream_id);
+            .push(UpstreamDigest {
+                upstream: entry.upstream_id,
+                digest: entry.digest,
+            });
     }
     Json(images.into_values().collect::<Vec<_>>()).into_response()
 }

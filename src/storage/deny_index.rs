@@ -246,25 +246,59 @@ impl DenyIndex {
         let _writer = self.lock_writer();
         let tag_entry = self.manual_entry(DenyKind::Tag, &reference, reason);
         let mut changes = vec![Change::Put(tag_entry.clone())];
-        let now = now_secs();
-        for digest in digests {
-            let mut entry = self
-                .get(DenyKind::Digest, digest)
-                .unwrap_or_else(|| DenyEntry {
-                    kind: DenyKind::Digest,
-                    value: digest.clone(),
-                    reason: format!("{reference} の拒否に由来"),
-                    registered_at: now,
-                    manual: false,
-                    sources: Vec::new(),
-                });
-            if !entry.sources.contains(&reference) {
-                entry.sources.push(reference.clone());
-            }
-            changes.push(Change::Put(entry));
-        }
+        changes.extend(self.derive_changes(&reference, digests));
         self.commit(changes)?;
         Ok(tag_entry)
+    }
+
+    /// 既に拒否されているタグ（`repository:tag`）に、`digests` を由来として加える。
+    /// 取得している間にタグが拒否され、その要求が解決した内容を止めるために使う。
+    /// タグが拒否されていなければ何もせず `Ok(false)`。
+    pub fn extend_tag(
+        &self,
+        repository: &str,
+        tag: &str,
+        digests: &[String],
+    ) -> Result<bool, DenyError> {
+        let reference = tag_ref(repository, tag);
+        for digest in digests {
+            validate_value(DenyKind::Digest, digest)?;
+        }
+        let _writer = self.lock_writer();
+        if self.get(DenyKind::Tag, &reference).is_none() {
+            return Ok(false);
+        }
+        self.commit(self.derive_changes(&reference, digests))?;
+        Ok(true)
+    }
+
+    /// `digests` を、タグ `reference` に由来するものとして拒否する変更を作る。既に
+    /// 拒否されているものには由来を加える。由来だけの行の理由は、現在の由来から
+    /// 組み立てる（解除されたタグの名前を残さない）。
+    fn derive_changes(&self, reference: &str, digests: &[String]) -> Vec<Change> {
+        let now = now_secs();
+        digests
+            .iter()
+            .map(|digest| {
+                let mut entry = self
+                    .get(DenyKind::Digest, digest)
+                    .unwrap_or_else(|| DenyEntry {
+                        kind: DenyKind::Digest,
+                        value: digest.clone(),
+                        reason: String::new(),
+                        registered_at: now,
+                        manual: false,
+                        sources: Vec::new(),
+                    });
+                if !entry.sources.iter().any(|s| s == reference) {
+                    entry.sources.push(reference.to_string());
+                }
+                if !entry.manual {
+                    entry.reason = derived_reason(&entry.sources);
+                }
+                Change::Put(entry)
+            })
+            .collect()
     }
 
     /// 解除する。登録されていなければ `Ok(false)`。
@@ -286,8 +320,10 @@ impl DenyIndex {
                 if existing.sources.is_empty() {
                     changes.push(Change::Delete(kind, value.to_string()));
                 } else if existing.manual {
+                    // 直接登録の理由は外れるので、由来だけの理由に改める
                     changes.push(Change::Put(DenyEntry {
                         manual: false,
+                        reason: derived_reason(&existing.sources),
                         ..existing
                     }));
                 } else {
@@ -309,6 +345,9 @@ impl DenyIndex {
                     if entry.sources.is_empty() && !entry.manual {
                         changes.push(Change::Delete(DenyKind::Digest, entry.value));
                     } else {
+                        if !entry.manual {
+                            entry.reason = derived_reason(&entry.sources);
+                        }
                         changes.push(Change::Put(entry));
                     }
                 }
@@ -398,6 +437,11 @@ impl DenyIndex {
         }
         Ok(())
     }
+}
+
+/// タグの拒否に由来するだけのダイジェストの理由。現在の由来から組み立てる。
+fn derived_reason(sources: &[String]) -> String {
+    format!("{} の拒否に由来", sources.join(", "))
 }
 
 /// `リポジトリ参照:タグ`。拒否リストでのタグの表記。
@@ -706,6 +750,61 @@ mod tests {
         assert!(entry.manual);
         assert!(entry.sources.is_empty());
         assert_eq!(entry.registered_at, 7);
+    }
+
+    /// タグに由来するだけの行の理由は、現在の由来から組み立てる。解除したタグの名前や、
+    /// 外した直接登録の理由を残さない。
+    #[test]
+    fn derived_reason_follows_the_remaining_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = DenyIndex::open(dir.path().join("denylist.redb")).unwrap();
+        let reason_of = |index: &DenyIndex| {
+            index
+                .list()
+                .into_iter()
+                .find(|e| e.value == digest('a'))
+                .map(|e| e.reason)
+        };
+        index.add_tag("a/b", "x", &[digest('a')], "").unwrap();
+        index.add_tag("a/b", "y", &[digest('a')], "").unwrap();
+        index.remove(DenyKind::Tag, "a/b:x").unwrap();
+        let reason = reason_of(&index).unwrap();
+        assert!(
+            reason.contains("a/b:y") && !reason.contains("a/b:x"),
+            "{reason}"
+        );
+
+        // 直接登録の理由は、直接登録が有効な間だけ保つ
+        index
+            .add(DenyKind::Digest, &digest('a'), "運用者の理由")
+            .unwrap();
+        assert_eq!(reason_of(&index).unwrap(), "運用者の理由");
+        index.remove(DenyKind::Digest, &digest('a')).unwrap();
+        let reason = reason_of(&index).unwrap();
+        assert!(
+            !reason.contains("運用者の理由") && reason.contains("a/b:y"),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn extend_tag_adds_digests_only_to_a_denied_tag() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = DenyIndex::open(dir.path().join("denylist.redb")).unwrap();
+        // 拒否されていないタグには加えない
+        assert!(!index.extend_tag("a/b", "x", &[digest('a')]).unwrap());
+        assert!(!index.is_digest_denied(&digest('a')));
+
+        index.add_tag("a/b", "x", &[digest('b')], "").unwrap();
+        assert!(index.extend_tag("a/b", "x", &[digest('a')]).unwrap());
+        assert!(index.is_digest_denied(&digest('a')));
+        // タグの解除で、後から加えた分も外れる
+        index.remove(DenyKind::Tag, "a/b:x").unwrap();
+        assert!(index.list().is_empty());
+        assert!(matches!(
+            index.extend_tag("a/b", "x", &["sha256:xyz".to_string()]),
+            Err(DenyError::InvalidValue(_))
+        ));
     }
 
     #[test]

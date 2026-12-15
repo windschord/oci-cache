@@ -226,7 +226,11 @@ imageDenyButton.addEventListener("click", async () => {
     setMessage("拒否するタグを選んでください");
     return;
   }
+  // 理由と「config と層も止める」は、最初の await より前に取り出す。処理の途中で
+  // 同じ操作がもう一度始まっても、先に終わった側が欄を空にして、後続のタグへ空の
+  // 理由が送られないようにする。
   const layers = includeLayers.checked;
+  const reason = imageReason.value;
   const summary = `${selected.map((t) => `${repository}:${t}`).join("\n")}${
     layers ? "\n（config と層も止めます）" : ""
   }`;
@@ -238,7 +242,7 @@ imageDenyButton.addEventListener("click", async () => {
       await api("POST", API, {
         kind: "tag",
         value: `${repository}:${tag}`,
-        reason: imageReason.value,
+        reason,
         include_layers: layers,
       });
     } catch (err) {

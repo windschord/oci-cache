@@ -1158,8 +1158,10 @@ async fn admin_images_lists_cached_tags() {
     assert_eq!(list.len(), 2, "{list:?}");
     let nginx = list.iter().find(|e| e["repository"] == REPO).unwrap();
     assert_eq!(nginx["tag"], "1.27");
-    assert_eq!(nginx["digest"], a.manifest_digest.as_str());
-    assert_eq!(nginx["upstreams"], serde_json::json!(["docker.io"]));
+    assert_eq!(
+        nginx["upstreams"],
+        serde_json::json!([{"upstream": "docker.io", "digest": a.manifest_digest}])
+    );
     assert_eq!(nginx["denied"], false);
 
     assert_eq!(
@@ -1533,28 +1535,40 @@ async fn tag_denial_covers_every_upstream_that_holds_the_tag() {
             "{digest}"
         );
     }
-    // 画面の一覧は、どの上流のタグかを示す
+    // 画面の一覧は、どの上流のタグがどのダイジェストを指すかを、組で示す
     let (_, _, body) = send(&admin, "GET", "/admin/api/images", Some(TOKEN), None).await;
     let list: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    let mut upstreams: Vec<String> = list[0]["upstreams"]
+    let mut pairs: Vec<(String, String)> = list[0]["upstreams"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|u| u.as_str().unwrap().to_string())
+        .map(|u| {
+            (
+                u["upstream"].as_str().unwrap().to_string(),
+                u["digest"].as_str().unwrap().to_string(),
+            )
+        })
         .collect();
-    upstreams.sort();
-    assert_eq!(upstreams, ["docker.io", "ghcr.io"]);
+    pairs.sort();
+    assert_eq!(
+        pairs,
+        [
+            ("docker.io".to_string(), from_docker.manifest_digest.clone()),
+            ("ghcr.io".to_string(), from_ghcr.manifest_digest.clone()),
+        ]
+    );
 }
 
-/// REQ-0069: 上流の内容に sha256 以外のダイジェストが含まれていても、タグの
-/// 拒否は成立する（緊急の停止が、上流の内容次第で使えなくなってはならない）。
-/// sha256 のダイジェストは通常どおり導出して拒否する。
+/// REQ-0069 / REQ-0070: 上流の内容に取得できない書き方のダイジェストが含まれていても、
+/// タグの拒否は成立する（緊急の停止が、上流の内容次第で使えなくなってはならない）。
+/// 取得できる sha256 と sha512 は、導出して拒否する。
 #[tokio::test]
-async fn tag_denial_succeeds_when_the_index_lists_a_non_sha256_digest() {
+async fn tag_denial_covers_sha512_and_skips_unsupported_digests() {
     let server = MockServer::start().await;
     register_anonymous_v2(&server).await;
     let child = image("c", "l");
-    let sha512 = format!("sha512:{}", "a".repeat(128));
+    let sha512 = format!("sha512:{}", "ab".repeat(64));
+    let blake3 = format!("blake3:{}", "ab".repeat(32));
     let index = serde_json::json!({
         "schemaVersion": 2,
         "mediaType": "application/vnd.oci.image.index.v1+json",
@@ -1563,6 +1577,8 @@ async fn tag_denial_succeeds_when_the_index_lists_a_non_sha256_digest() {
              "digest": child.manifest_digest, "size": child.manifest.len()},
             {"mediaType": "application/vnd.oci.image.manifest.v1+json",
              "digest": sha512, "size": 1},
+            {"mediaType": "application/vnd.oci.image.manifest.v1+json",
+             "digest": blake3, "size": 1},
         ],
     })
     .to_string()
@@ -1581,16 +1597,96 @@ async fn tag_denial_succeeds_when_the_index_lists_a_non_sha256_digest() {
 
     let (status, _) = deny_tag(&apps.admin, &format!("{REPO}:1.27"), false).await;
     assert_eq!(status, StatusCode::OK);
+    for digest in [&child.manifest_digest, &sha512] {
+        assert_eq!(
+            get_status(
+                &apps.client,
+                &format!("/v2/library/alias/manifests/{digest}?ns=docker.io")
+            )
+            .await,
+            StatusCode::FORBIDDEN,
+            "{digest}"
+        );
+    }
+    // 取得できない書き方は、取得の経路が退ける（拒否に加えなくても穴にならない）
     assert_eq!(
         get_status(
             &apps.client,
+            &format!("/v2/library/alias/manifests/{blake3}?ns=docker.io")
+        )
+        .await,
+        StatusCode::NOT_FOUND
+    );
+}
+
+/// REQ-0069 / REQ-0070: 取得している間にタグが拒否された要求は、解決した内容を返さず、
+/// その内容（登録が導出した内容とは別の、新しい内容）のダイジェストも拒否に加える。
+/// 取りこぼすと、タグ名は止まっているのに、新しい内容が別の名前とダイジェストで
+/// 取得できてしまう。
+#[tokio::test]
+async fn tag_denied_while_a_fetch_is_in_flight_denies_what_it_resolved() {
+    let server = MockServer::start().await;
+    register_anonymous_v2(&server).await;
+    let (old, new) = (image("c-old", "l-old"), image("c-new", "l-new"));
+    // 最初の 1 回は旧版をすぐ返し、それ以降は新版を遅れて返す
+    Mock::given(method("GET"))
+        .and(path(format!("/v2/{REPO}/manifests/1.27")))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(old.manifest.clone()))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/v2/{REPO}/manifests/1.27")))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(new.manifest.clone())
+                .set_delay(Duration::from_millis(700)),
+        )
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = RoutingConfig {
+        upstreams: vec![Upstream::new("docker.io", server.uri())],
+        probe_timeout: Duration::from_secs(5),
+        ..Default::default()
+    };
+    let state = Arc::new(AppState::new(config, dir.path()).with_tag_manifest_ttl(Duration::ZERO));
+    let client = build_router_shared(state.clone());
+    let admin = build_admin_router(state, TOKEN);
+    let uri = format!("/v2/{REPO}/manifests/1.27?ns=docker.io");
+    assert_eq!(get_status(&client, &uri).await, StatusCode::OK);
+
+    // 新版を取得している最中に、タグを拒否する（登録は旧版を導出する）
+    let in_flight = {
+        let (client, uri) = (client.clone(), uri.clone());
+        tokio::spawn(async move { get_status(&client, &uri).await })
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        deny_tag(&admin, &format!("{REPO}:1.27"), false).await.0,
+        StatusCode::OK
+    );
+
+    assert_eq!(in_flight.await.unwrap(), StatusCode::FORBIDDEN);
+    // 新版のダイジェストも、別の名前では取得できない
+    assert_eq!(
+        get_status(
+            &client,
             &format!(
                 "/v2/library/alias/manifests/{}?ns=docker.io",
-                child.manifest_digest
+                new.manifest_digest
             )
         )
         .await,
         StatusCode::FORBIDDEN
+    );
+    // タグ索引は新版に更新されていない
+    let (_, _, body) = send(&admin, "GET", "/admin/api/images", Some(TOKEN), None).await;
+    let list: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        list[0]["upstreams"][0]["digest"],
+        old.manifest_digest.as_str()
     );
 }
 
