@@ -27,6 +27,7 @@ pub use tag_index::TagIndex;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -44,7 +45,7 @@ const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 /// 行う。
 pub struct Layout {
     root: PathBuf,
-    blobs: BlobCache<OciBlobSource>,
+    blobs: BlobCache<Arc<OciBlobSource>>,
     access: AccessIndex,
     capacity_bytes: u64,
     /// タグ索引の読み書きを直列化する。読み・変更・書き込みの間に別の
@@ -57,6 +58,17 @@ impl Layout {
     /// 50% を既定値として使う（REQ-0026）。`Some` を渡せばそれを使う
     /// （REQ-0027）。
     pub fn new(root: impl Into<PathBuf>, capacity_bytes: Option<u64>) -> std::io::Result<Self> {
+        Self::with_source(root, capacity_bytes, Arc::new(OciBlobSource::new()))
+    }
+
+    /// 上流からの取得元を呼び出し側と共有する。認証状態を取得経路ごとに
+    /// 別々に持たないため（`AppState` が blob・マニフェスト・保存領域で
+    /// 1つを共有する）。
+    pub fn with_source(
+        root: impl Into<PathBuf>,
+        capacity_bytes: Option<u64>,
+        source: Arc<OciBlobSource>,
+    ) -> std::io::Result<Self> {
         let root = root.into();
         std::fs::create_dir_all(root.join("blobs").join("sha256"))?;
         let capacity_bytes = match capacity_bytes {
@@ -64,8 +76,11 @@ impl Layout {
             None => default_capacity_bytes(&root)?,
         };
         let access = AccessIndex::open(root.join("index.redb")).map_err(redb_to_io)?;
+        // 前回の終了時に取得の途中だった一時ファイルの残骸。`Layout` は起動時に
+        // 1度だけ作られ、その時点では取得が始まっていないため、全て消してよい。
+        remove_stale_temp_files(&root.join("blobs").join("sha256"))?;
         Ok(Self {
-            blobs: BlobCache::new(root.clone(), OciBlobSource::new()),
+            blobs: BlobCache::new(root.clone(), source),
             root,
             access,
             capacity_bytes,
@@ -284,6 +299,12 @@ impl Layout {
         while let Some(entry) = entries.next_entry().await.map_err(BlobFetchError::Io)? {
             let hex = entry.file_name().to_string_lossy().into_owned();
             let digest = format!("sha256:{hex}");
+            // 取得途中の一時ファイル（`<hex>.tmp.<pid>.<n>`）など、blob の
+            // 名前として正しくないものは回収の対象ではない。取得中のものを
+            // 消すと取得が壊れ、残骸の掃除は `remove_stale_temp_files` が担う。
+            if !crate::names::is_valid_digest(&digest) {
+                continue;
+            }
             if !live.contains(&digest) {
                 self.remove_blob(&digest).await?;
                 removed.push(digest);
@@ -559,6 +580,24 @@ pub async fn blobs_disk_usage(root: &Path) -> std::io::Result<u64> {
 /// REQ-0026: 既定の上限はファイルシステム全容量の50%。
 fn default_capacity_bytes(root: &Path) -> std::io::Result<u64> {
     Ok(filesystem_capacity(root)? / 2)
+}
+
+/// `blobs/sha256/` に残った取得途中の一時ファイル（`<hex>.tmp.<pid>.<n>`、
+/// `BlobCache` が作る）を消す。blob の名前（ダイジェストの16進表記）だけの
+/// ファイルには触れない。
+fn remove_stale_temp_files(blobs_dir: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(blobs_dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name.to_string_lossy().contains(".tmp.") {
+            match std::fs::remove_file(entry.path()) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+            }
+        }
+    }
+    Ok(())
 }
 
 fn redb_to_io(err: redb::Error) -> std::io::Error {

@@ -52,10 +52,12 @@
 | US-004 | REQ-0045 | 利用者が強制再取得を指示した時、システムは同一のイメージに対する次の強制再取得の指示を、設定された抑止時間が経過するまで受け付けてはならない | test:tests/ui.rs::force_refresh_rejected_within_cooldown |
 | US-005 | REQ-0021 | 複数の上流レジストリから取得したイメージが同一ダイジェストの blob を含む時、システムはその blob を1つだけ保存しなければならない | test:tests/storage.rs::identical_blob_stored_once_across_upstreams |
 | US-005 | REQ-0023 | 保存済みデータの合計サイズが設定された上限に達した時、システムは最終参照時刻が古い blob から順に削除しなければならない | test:tests/storage.rs::eviction_removes_least_recently_used_blob |
-| US-005 | REQ-0025 | マニフェストが削除または置換された時、システムはどのマニフェストからも参照されなくなった blob を削除しなければならない | test:tests/storage.rs::unreferenced_blob_is_collected, test:tests/storage.rs::gc_still_follows_an_image_index_larger_than_the_derivation_limit |
+| US-005 | REQ-0025 | マニフェストが削除または置換された時、システムはどのマニフェストからも参照されなくなった blob を削除しなければならない | test:tests/storage.rs::unreferenced_blob_is_collected, test:tests/storage.rs::gc_still_follows_an_image_index_larger_than_the_derivation_limit, test:tests/storage.rs::gc_skips_temp_files_in_the_blob_directory, test:tests/storage.rs::startup_removes_leftover_temp_files |
 | US-005 | REQ-0026 | システムは保存領域の使用量の既定の上限を、保存先ファイルシステムの全容量の50パーセントとしなければならない | test:tests/storage.rs::default_capacity_is_half_of_filesystem |
 | US-005 | REQ-0027 | 運用者が保存領域の上限を設定した時、システムは既定値ではなく設定された値を上限として使用しなければならない | test:tests/storage.rs::configured_capacity_overrides_default |
 | US-005 | REQ-0028 | 退避によって削除された blob が以降の要求で必要になった時、システムは記録された上流レジストリからその blob を再取得しなければならない | test:tests/storage.rs::evicted_blob_is_refetched_on_demand |
+| US-005 | REQ-0074 | システムは容量超過の blob の退避、参照されなくなったマニフェストと blob の回収、取得途中の残骸の削除、アクセス記録の永続化を、クライアントからの要求の処理とは別に定期的に実行しなければならない | test:tests/storage.rs::maintenance_evicts_over_capacity_blobs_and_collects_garbage |
+| US-005 | REQ-0075 | システムはアクセス記録・ルーティングメモ・統計を保持する索引ファイルの肥大化を抑える最適化を、定期的に実行しなければならない | test:tests/storage.rs::maintenance_compacts_the_access_index |
 | US-006 | REQ-0043 | システムは Web UI の静的資産を実行ファイルに埋め込み、追加のファイル配置を伴わずに配信しなければならない | test:tests/ui.rs::assets_served_from_embedded_bundle |
 | US-006 | REQ-0050 | システムは外部のデータベースと追加の常駐プロセスを必要とせず、単一の実行ファイルで動作しなければならない | review:配布物が単一実行ファイルであることの確認手順 |
 | US-006 | REQ-0051 | システムは blob を上流レジストリから取得してクライアントへ中継する時、その blob の全体を主記憶上に保持してはならない | test:tests/platform.rs::large_blob_relay_does_not_buffer_whole_body |

@@ -264,17 +264,17 @@ impl ManifestCache {
     /// REQ-0015: タグ参照マニフェストの既定の有効期間。
     pub const DEFAULT_TAG_TTL: Duration = Duration::from_secs(30 * 60);
 
-    pub fn new(root: impl Into<PathBuf>, blob_source: OciBlobSource) -> Self {
+    pub fn new(root: impl Into<PathBuf>, blob_source: impl Into<Arc<OciBlobSource>>) -> Self {
         Self::with_tag_ttl(root, blob_source, Self::DEFAULT_TAG_TTL)
     }
 
     /// REQ-0018: 既定値ではなく運用者が設定した有効期間を使う。
     pub fn with_tag_ttl(
         root: impl Into<PathBuf>,
-        blob_source: OciBlobSource,
+        blob_source: impl Into<Arc<OciBlobSource>>,
         tag_ttl: Duration,
     ) -> Self {
-        let source = Arc::new(OciManifestSource::new(Arc::new(blob_source)));
+        let source = Arc::new(OciManifestSource::new(blob_source.into()));
         let digest_store = BlobCache::new(root, ManifestByDigestSource(Arc::clone(&source)));
         Self {
             digest_store,
@@ -282,6 +282,13 @@ impl ManifestCache {
             tag_state: Mutex::new(HashMap::new()),
             tag_ttl,
         }
+    }
+
+    /// REQ-0018: 組み立て済みの `ManifestCache` の有効期間だけを差し替える。
+    /// 取得元や保存済みの状態を作り直さずに済む（作り直すと、共有している
+    /// 取得元の認証状態まで別物になる）。
+    pub fn set_tag_ttl(&mut self, tag_ttl: Duration) {
+        self.tag_ttl = tag_ttl;
     }
 
     pub async fn get(

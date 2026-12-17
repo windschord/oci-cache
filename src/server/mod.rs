@@ -61,7 +61,7 @@ const DEFAULT_MANIFEST_MEDIA_TYPE: &str = oci_client::manifest::OCI_IMAGE_MEDIA_
 pub struct AppState {
     router: UpstreamRouter<HttpUpstreamProbe, Arc<InMemoryRoutingMemo>>,
     upstreams: RoutingConfig,
-    blob_cache: BlobCache<OciBlobSource>,
+    blob_cache: BlobCache<Arc<OciBlobSource>>,
     manifest_cache: ManifestCache,
     layout: Layout,
     /// REQ-0060 〜 0062: 運用者が登録した拒否リスト。
@@ -78,9 +78,11 @@ impl AppState {
         let probe = HttpUpstreamProbe::new(reqwest::Client::new());
         let memo = Arc::new(InMemoryRoutingMemo::default());
         let router = UpstreamRouter::new(config.clone(), probe, memo);
-        let blob_cache = BlobCache::new(root.clone(), OciBlobSource::new());
-        let manifest_cache = ManifestCache::new(root.clone(), OciBlobSource::new());
-        let layout = crate::ui::new_layout(root.clone());
+        // 上流ごとの認証状態は取得元が持つため、3つの取得経路で1つを共有する。
+        let source = Arc::new(OciBlobSource::new());
+        let blob_cache = BlobCache::new(root.clone(), Arc::clone(&source));
+        let manifest_cache = ManifestCache::new(root.clone(), Arc::clone(&source));
+        let layout = crate::ui::new_layout(root.clone(), source);
         let deny = DenyIndex::open(root.join("denylist.redb"))
             .expect("拒否リスト（denylist.redb）を開けなかった");
         Self {
@@ -105,12 +107,10 @@ impl AppState {
     }
 
     /// REQ-0018: 既定値ではなく運用者が設定したタグ参照マニフェストの
-    /// 有効期間を使う。`ManifestCache` 自体は `root` と `source` を内部に
-    /// 持つコンストラクタの形しか公開していないため、同じ `root` で
-    /// 作り直す。
+    /// 有効期間を使う。組み立て済みの `ManifestCache` の期間だけを差し替える
+    /// （作り直すと取得元の認証状態を共有できなくなる）。
     pub fn with_tag_manifest_ttl(mut self, ttl: std::time::Duration) -> Self {
-        self.manifest_cache =
-            ManifestCache::with_tag_ttl(self.root.clone(), OciBlobSource::new(), ttl);
+        self.manifest_cache.set_tag_ttl(ttl);
         self
     }
 
@@ -291,14 +291,17 @@ async fn handle_v2_request(
         }
         "blobs" => {
             if let Ok(path) = state.blob_cache.blob_path(reference) {
-                if tokio::fs::try_exists(&path).await.unwrap_or(false) {
+                // 存在確認と開く操作を分けると、その間に退避・回収で消えた
+                // 時に500になる（REQ-0028）。開けなければ保存されていない
+                // ものとして、下の上流からの取得へ進める。
+                if let Ok(file) = tokio::fs::File::open(&path).await {
                     // REQ-0035: クライアントが Range を指定した場合は、
                     // その範囲だけを返す。
                     let range = headers
                         .get(axum::http::header::RANGE)
                         .and_then(|value| value.to_str().ok());
-                    let response = serve_file(&path, range).await;
-                    // 返せなかった（確認の後に消えた等）応答は命中として数えない
+                    let response = serve_file(file, range).await;
+                    // 返せなかった応答は命中として数えない
                     if response.status().is_success() {
                         state.stats.record_blob(true);
                     }
@@ -391,15 +394,27 @@ async fn handle_v2_request(
         "blobs" => {
             // REQ-0042: 命中・不命中の判定は取得前の存在確認で行う。保存済みなら
             // 上で返しているので、ここへ来るのは不命中の取得だけ。
-            match state.blob_cache.get(upstream, repository, reference).await {
-                Ok(path) => {
-                    state.stats.record_blob(false);
-                    let range = headers
-                        .get(axum::http::header::RANGE)
-                        .and_then(|value| value.to_str().ok());
-                    serve_file(&path, range).await
+            let range = headers
+                .get(axum::http::header::RANGE)
+                .and_then(|value| value.to_str().ok());
+            // 取得・保存の完了から開くまでの間に退避・回収で消えることが
+            // ありうる（REQ-0028）。その時は1度だけ取得し直す。
+            let mut attempts = 0;
+            loop {
+                attempts += 1;
+                match state.blob_cache.get(upstream, repository, reference).await {
+                    Ok(path) => match tokio::fs::File::open(&path).await {
+                        Ok(file) => {
+                            state.stats.record_blob(false);
+                            break serve_file(file, range).await;
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound && attempts < 2 => {
+                            continue;
+                        }
+                        Err(_) => break StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                    },
+                    Err(err) => break upstream_error_status(&err).into_response(),
                 }
-                Err(err) => upstream_error_status(&err).into_response(),
             }
         }
         _ => StatusCode::NOT_FOUND.into_response(),
@@ -604,11 +619,7 @@ fn is_digest(reference: &str) -> bool {
 /// REQ-0051 の趣旨（blob 全体を主記憶に載せない）は取得元（上流／保存済み
 /// キャッシュ）を問わないため、保存済みファイルもストリームとして応答する。
 /// `range` は `Range` ヘッダの生の値（REQ-0035）。無ければ全体を返す。
-async fn serve_file(path: &Path, range: Option<&str>) -> Response {
-    let file = match tokio::fs::File::open(path).await {
-        Ok(file) => file,
-        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    };
+async fn serve_file(file: tokio::fs::File, range: Option<&str>) -> Response {
     let total = match file.metadata().await {
         Ok(metadata) => metadata.len(),
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
