@@ -77,6 +77,16 @@ requirements:
     verification:
       - kind: test
         ref: tests/storage.rs::eviction_removes_least_recently_used_blob
+      - kind: test
+        ref: tests/storage.rs::access_records_survive_restart_after_flush
+      - kind: test
+        ref: tests/storage.rs::recently_hit_blob_survives_eviction
+      - kind: test
+        ref: tests/storage.rs::eviction_lowers_usage_to_the_low_watermark
+      - kind: test
+        ref: tests/storage.rs::tag_referenced_manifest_is_not_evicted
+      - kind: test
+        ref: tests/storage.rs::eviction_skips_a_blob_referenced_after_it_was_selected
 
   - id: REQ-0024
     title: 取得内容の整合性検証
@@ -118,6 +128,10 @@ requirements:
         ref: tests/storage.rs::gc_skips_temp_files_in_the_blob_directory
       - kind: test
         ref: tests/storage.rs::startup_removes_leftover_temp_files
+      - kind: test
+        ref: tests/storage.rs::tag_replacement_collects_only_what_the_old_manifest_released
+      - kind: test
+        ref: tests/storage.rs::removed_tag_releases_its_blobs
 
   - id: REQ-0026
     title: 保存領域の既定上限
@@ -214,6 +228,12 @@ requirements:
     verification:
       - kind: test
         ref: tests/storage.rs::maintenance_evicts_over_capacity_blobs_and_collects_garbage
+      - kind: test
+        ref: tests/storage.rs::maintenance_reconciles_the_index_with_the_disk
+      - kind: test
+        ref: tests/storage.rs::exceeding_capacity_wakes_the_maintenance_waiter
+      - kind: test
+        ref: tests/storage.rs::within_capacity_does_not_wake_the_maintenance_waiter
 
   - id: REQ-0075
     title: 索引の定期的な最適化

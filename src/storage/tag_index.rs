@@ -113,16 +113,20 @@ impl TagIndex {
         Ok(previous_digest.filter(|previous| previous != digest))
     }
 
-    /// 記録を削除する。実際に何かを削除できたかを返す。
-    pub async fn remove(&self, repository: &str, tag: &str) -> std::io::Result<bool> {
+    /// 記録を削除する。削除した記録が指していたダイジェストを返す
+    /// （記録が無ければ `None`）。
+    pub async fn remove(&self, repository: &str, tag: &str) -> std::io::Result<Option<String>> {
         let mut index = self.read().await?;
         let ref_name = Self::ref_name(repository, tag);
-        let before = index.manifests.len();
-        index
+        let removed = index
             .manifests
-            .retain(|m| m.annotations.get(REF_NAME_ANNOTATION) != Some(&ref_name));
-        let removed = index.manifests.len() != before;
-        if removed {
+            .iter()
+            .find(|m| m.annotations.get(REF_NAME_ANNOTATION) == Some(&ref_name))
+            .map(|m| m.digest.clone());
+        if removed.is_some() {
+            index
+                .manifests
+                .retain(|m| m.annotations.get(REF_NAME_ANNOTATION) != Some(&ref_name));
             self.write(&index).await?;
         }
         Ok(removed)

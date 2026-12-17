@@ -21,7 +21,7 @@ mod access_index;
 mod deny_index;
 mod tag_index;
 
-pub use access_index::AccessIndex;
+pub use access_index::{AccessIndex, AccessRecord};
 pub use deny_index::{tag_ref, validate_value, DenyEntry, DenyError, DenyIndex, DenyKind};
 pub use tag_index::TagIndex;
 
@@ -36,6 +36,9 @@ use crate::routing::Upstream;
 
 const IMAGE_LAYOUT_VERSION: &str = "1.0.0";
 
+/// 退避で保存済みデータの合計サイズを下げる先（上限に対する割合）。
+const LOW_WATERMARK_PERCENT: u64 = 90;
+
 /// 参照を辿るために読み込むマニフェストの最大の大きさ（バイト）。
 const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 
@@ -46,8 +49,12 @@ const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 pub struct Layout {
     root: PathBuf,
     blobs: BlobCache<Arc<OciBlobSource>>,
-    access: AccessIndex,
+    access: Arc<AccessIndex>,
     capacity_bytes: u64,
+    /// 容量を超えた時に退避を促す（バックグラウンドの維持管理が待つ）。
+    maintenance_requested: tokio::sync::Notify,
+    /// 起動後の最初の維持管理で、索引を実体から再構成したか。
+    reconciled: tokio::sync::OnceCell<()>,
     /// タグ索引の読み書きを直列化する。読み・変更・書き込みの間に別の
     /// 書き込みが割り込むと、どちらかの更新が失われる（lost update）ため。
     tag_write_lock: AsyncMutex<()>,
@@ -82,8 +89,10 @@ impl Layout {
         Ok(Self {
             blobs: BlobCache::new(root.clone(), source),
             root,
-            access,
+            access: Arc::new(access),
             capacity_bytes,
+            maintenance_requested: tokio::sync::Notify::new(),
+            reconciled: tokio::sync::OnceCell::new(),
             tag_write_lock: AsyncMutex::new(()),
         })
     }
@@ -94,83 +103,214 @@ impl Layout {
 
     /// 保存済みならそのパスを返し、無ければ上流から取得して保存する
     /// （REQ-0010 は `BlobCache` が担う）。取得・既存の双方で最終参照時刻を
-    /// 更新し、必要なら退避する（REQ-0023 / REQ-0028: 退避済みでも
-    /// `BlobCache::get` が上流から再取得するため、ここでの特別な処理は
-    /// 不要）。
+    /// 更新する（REQ-0023）。退避は応答の経路では行わず、容量を超えていれば
+    /// [`Layout::wait_for_maintenance_request`] を待つ側に知らせる。退避済み
+    /// でも `BlobCache::get` が上流から再取得するため（REQ-0028）、ここでの
+    /// 特別な処理は不要。
     pub async fn get_blob(
         &self,
         upstream: &Upstream,
         repository: &str,
         digest: &str,
     ) -> Result<PathBuf, BlobFetchError> {
-        let path = self.blobs.get(upstream, repository, digest).await?;
-        self.touch_and_evict(digest, &path).await?;
-        Ok(path)
+        // 保存済みと判定してから記録するまでの間に、維持管理の退避がその blob を
+        // 消すことがある。消えていたら、もう一度（上流から）取得する。
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            let path = self.blobs.get(upstream, repository, digest).await?;
+            match self.record_access(digest, &path).await {
+                Err(BlobFetchError::Io(err))
+                    if err.kind() == std::io::ErrorKind::NotFound && attempts < 3 => {}
+                other => return other.map(|()| path),
+            }
+        }
     }
 
-    /// 既に取得済みの内容（例: マニフェスト）をダイジェストを鍵として保存する。
+    /// 既に取得済みの内容（マニフェストを含む）をダイジェストを鍵として保存する。
     pub async fn store_blob(
         &self,
         digest: &str,
         content: &[u8],
     ) -> Result<PathBuf, BlobFetchError> {
-        let path = self.blobs.store(digest, content).await?;
-        self.touch_and_evict(digest, &path).await?;
-        Ok(path)
-    }
-
-    async fn touch_and_evict(&self, digest: &str, path: &Path) -> Result<(), BlobFetchError> {
-        let size = tokio::fs::metadata(path)
-            .await
-            .map_err(BlobFetchError::Io)?
-            .len();
-        self.access
-            .touch(digest, size)
-            .map_err(redb_to_blob_error)?;
-        self.evict_if_needed(digest).await
-    }
-
-    /// REQ-0023: 保存済みデータの合計サイズが上限に達した時、最終参照時刻が
-    /// 古い blob から順に削除する。
-    ///
-    /// `protect` は直前に `touch` したばかりの digest（＝呼び出し元がこの
-    /// 直後にパスを返す blob）。`touch` は呼ぶたびに論理連番を進めるため
-    /// 通常は最も新しい（＝最も退避されにくい）扱いになるが、1個の blob
-    /// 単体で `capacity_bytes` を超える場合は、他に削れる blob が無くなった
-    /// 末尾で `protect` 自身が最古の候補として選ばれうる。それを削除すると
-    /// 呼び出し元が返そうとしているパスの実体が消え、直後の読み出しが
-    /// 失敗する（CodeRabbit レビュー指摘）。容量を満たせない場合は諦めて
-    /// 超過を許容する。
-    async fn evict_if_needed(&self, protect: &str) -> Result<(), BlobFetchError> {
+        let mut attempts = 0;
         loop {
-            let total = self.access.total_size().map_err(redb_to_blob_error)?;
-            if total <= self.capacity_bytes {
-                return Ok(());
+            attempts += 1;
+            let path = self.blobs.store(digest, content).await?;
+            match self.record_access(digest, &path).await {
+                Err(BlobFetchError::Io(err))
+                    if err.kind() == std::io::ErrorKind::NotFound && attempts < 3 => {}
+                other => return other.map(|()| path),
             }
-            let Some((digest, _size)) = self
-                .access
-                .least_recently_used()
-                .map_err(redb_to_blob_error)?
-            else {
-                // 記録が無ければこれ以上削れない（整合性が崩れているだけ
-                // なので、無限ループにせずここで諦める）
-                return Ok(());
-            };
-            if digest == protect {
-                return Ok(());
-            }
-            self.remove_blob(&digest).await?;
         }
     }
 
-    async fn remove_blob(&self, digest: &str) -> Result<(), BlobFetchError> {
-        let path = self.blobs.blob_path(digest)?;
-        match tokio::fs::remove_file(&path).await {
-            Ok(()) => {}
+    /// 参照を主記憶上の索引へ記録する。命中の経路（記録済み）はファイルへの
+    /// 問い合わせも永続化も伴わない。永続化は [`Layout::flush_access`] が
+    /// まとめて行う。
+    async fn record_access(&self, digest: &str, path: &Path) -> Result<(), BlobFetchError> {
+        if !self.access.touch_known(digest) {
+            let size = tokio::fs::metadata(path)
+                .await
+                .map_err(BlobFetchError::Io)?
+                .len();
+            self.access.touch(digest, size);
+        }
+        self.request_maintenance_if_over_capacity();
+        Ok(())
+    }
+
+    fn request_maintenance_if_over_capacity(&self) {
+        if self.access.total_size() > self.capacity_bytes {
+            self.maintenance_requested.notify_one();
+        }
+    }
+
+    /// 保存済みデータの合計サイズが上限を超えた時に完了する。バックグラウンドの
+    /// 維持管理が、定期の起動に加えて待つ（超過を放置しないため）。
+    pub async fn wait_for_maintenance_request(&self) {
+        self.maintenance_requested.notified().await;
+    }
+
+    /// 索引に記録されている保存済みデータの合計サイズ（バイト）。
+    pub fn stored_bytes(&self) -> u64 {
+        self.access.total_size()
+    }
+
+    /// 主記憶上のアクセス記録を永続化する（まとめて 1 回の書き込み）。
+    /// redb の書き込みは fsync を伴いスレッドを塞ぐため、専用のスレッドで行う。
+    pub async fn flush_access(&self) -> Result<(), BlobFetchError> {
+        let access = Arc::clone(&self.access);
+        tokio::task::spawn_blocking(move || access.flush())
+            .await
+            .map_err(|err| BlobFetchError::Io(std::io::Error::other(err)))?
+            .map_err(redb_to_blob_error)
+    }
+
+    /// 維持管理を 1 回行う（定期実行・容量超過の通知のどちらからも呼ばれる）。
+    /// 起動後の最初の呼び出しでは、先に索引を実体から再構成する。
+    pub async fn run_maintenance_once(&self) -> Result<MaintenanceReport, BlobFetchError> {
+        self.reconciled
+            .get_or_try_init(|| async { self.reconcile().await })
+            .await?;
+        let evicted = self.evict_once().await?;
+        self.flush_access().await?;
+        Ok(MaintenanceReport { evicted })
+    }
+
+    /// 索引と `blobs/sha256/` の実体の食い違いを直す。索引が空のまま運用して
+    /// きた保存領域（実体だけがある）や、手作業で消された実体に備える。
+    /// 実体だけがあるものは最も古い参照として登録する。
+    async fn reconcile(&self) -> Result<(), BlobFetchError> {
+        let blobs_dir = self.root.join("blobs").join("sha256");
+        let mut on_disk = Vec::new();
+        match tokio::fs::read_dir(&blobs_dir).await {
+            Ok(mut entries) => {
+                while let Some(entry) = entries.next_entry().await.map_err(BlobFetchError::Io)? {
+                    let digest = format!("sha256:{}", entry.file_name().to_string_lossy());
+                    if !crate::names::is_valid_digest(&digest) {
+                        continue;
+                    }
+                    // 読み出しの間に消えたものは数えない。
+                    if let Ok(meta) = entry.metadata().await {
+                        on_disk.push((digest, meta.len()));
+                    }
+                }
+            }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => return Err(BlobFetchError::Io(err)),
         }
-        self.access.remove(digest).map_err(redb_to_blob_error)
+
+        // 実体の無い記録を消す。一覧の取得後に保存されたものを誤って消さない
+        // よう、消す直前にもう一度実体を確かめる。
+        let present: HashSet<&str> = on_disk.iter().map(|(digest, _)| digest.as_str()).collect();
+        for record in self.access.snapshot() {
+            if present.contains(record.digest.as_str()) {
+                continue;
+            }
+            let exists = match self.blobs.blob_path(&record.digest) {
+                Ok(path) => tokio::fs::try_exists(&path).await.unwrap_or(true),
+                Err(_) => false,
+            };
+            if !exists {
+                self.access.remove(&record.digest);
+            }
+        }
+        for (digest, size) in &on_disk {
+            self.access.register_untracked(digest, *size);
+        }
+        Ok(())
+    }
+
+    /// REQ-0023: 保存済みデータの合計サイズが上限を超えている時、最終参照時刻が
+    /// 古い blob から順に削除する。削除したダイジェストを返す。
+    ///
+    /// 上限ちょうどまでではなく、上限の [`LOW_WATERMARK_PERCENT`] パーセントまで
+    /// 下げる。上限すれすれで 1 件ずつ退避すると、取得のたびに退避が走るため。
+    ///
+    /// 次のものは削除しない。
+    /// - 最も新しく参照された 1 件。単体で上限を超える blob しか無い場合に、
+    ///   それ自身を消して空にしてしまわないため（CodeRabbit レビュー指摘）。
+    ///   容量を満たせない場合は超過を許容する。配信の直前に消えた blob は
+    ///   取得し直される（REQ-0028）ので、配信中の読み手を守る規則ではない。
+    /// - タグから辿れるマニフェスト。stale 応答（REQ-0014）とタグ拒否の導出
+    ///   （REQ-0070 / 0071）が保存済みの内容を読むため。どのタグからも辿れ
+    ///   ないマニフェストは、他の blob と同じ扱いで退避する。
+    ///
+    /// タグ索引の更新と直列にする（`tag_write_lock`）。辿れるかどうかを調べて
+    /// から消すまでの間に、タグがそのマニフェストを指すようになると、タグが
+    /// 指す内容を消してしまうため。
+    pub async fn evict_once(&self) -> Result<Vec<String>, BlobFetchError> {
+        let mut remaining = self.access.total_size();
+        if remaining <= self.capacity_bytes {
+            return Ok(Vec::new());
+        }
+        let target = u64::try_from(
+            u128::from(self.capacity_bytes) * u128::from(LOW_WATERMARK_PERCENT) / 100,
+        )
+        .unwrap_or(u64::MAX);
+
+        let _guard = self.tag_write_lock.lock().await;
+        let live = self.compute_live_set().await?;
+        let records = self.access.snapshot();
+        let newest = records.last().map(|record| record.digest.clone());
+        let mut evicted = Vec::new();
+        for record in records {
+            if remaining <= target {
+                break;
+            }
+            if newest.as_deref() == Some(record.digest.as_str())
+                || live.manifests.contains(&record.digest)
+            {
+                continue;
+            }
+            // 候補を選んでから消すまでの間に参照されたものは残す。
+            if !self.access.remove_if_unchanged(&record.digest, record.seq) {
+                continue;
+            }
+            if let Err(err) = self.unlink_blob(&record.digest).await {
+                // 消せなかった実体を、索引の外に置き去りにしない。
+                self.access.register_untracked(&record.digest, record.size);
+                return Err(err);
+            }
+            remaining = remaining.saturating_sub(record.size);
+            evicted.push(record.digest);
+        }
+        Ok(evicted)
+    }
+
+    async fn remove_blob(&self, digest: &str) -> Result<(), BlobFetchError> {
+        self.access.remove(digest);
+        self.unlink_blob(digest).await
+    }
+
+    async fn unlink_blob(&self, digest: &str) -> Result<(), BlobFetchError> {
+        let path = self.blobs.blob_path(digest)?;
+        match tokio::fs::remove_file(&path).await {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(BlobFetchError::Io(err)),
+        }
     }
 
     /// `upstream_id` のタグ情報ディレクトリを用意し、このディレクトリ単体が
@@ -254,8 +394,8 @@ impl Layout {
             .put(repository, tag, digest)
             .await
             .map_err(BlobFetchError::Io)?;
-        if previous.is_some() {
-            self.collect_garbage().await?;
+        if let Some(previous) = previous {
+            self.collect_released(&previous).await?;
         }
         Ok(true)
     }
@@ -278,10 +418,32 @@ impl Layout {
             .remove(repository, tag)
             .await
             .map_err(BlobFetchError::Io)?;
-        if removed {
-            self.collect_garbage().await?;
+        if let Some(removed) = removed {
+            self.collect_released(&removed).await?;
         }
         Ok(())
+    }
+
+    /// REQ-0025: タグから外れた（置換・削除された）マニフェスト `released` と、
+    /// それが参照していたもののうち、どのタグからも辿れなくなったものを削除する。
+    ///
+    /// 保存領域の全体を走査しない。`blobs/` のうち、ダイジェストを指定して
+    /// 取得されただけでタグに載らないもの（未参照に見える）は対象外で、退避
+    /// （REQ-0023）に任せる。回収の対象を「いま外れたものが参照していた範囲」に
+    /// 限るのはそのため。置き換えられたマニフェストの実体が読めない（既に退避
+    /// された・壊れている）場合は、そのマニフェスト自身だけが対象になり、
+    /// config・layers は残る（誤って消さない側に倒し、退避に任せる）。
+    async fn collect_released(&self, released: &str) -> Result<Vec<String>, BlobFetchError> {
+        let candidates = self.walk(vec![released.to_string()]).await;
+        let live = self.compute_live_set().await?;
+        let mut removed = Vec::new();
+        for digest in candidates.manifests.iter().chain(candidates.blobs.iter()) {
+            if !live.contains(digest) {
+                self.remove_blob(digest).await?;
+                removed.push(digest.clone());
+            }
+        }
+        Ok(removed)
     }
 
     /// REQ-0025: どのタグ（どの上流も含む）からも辿れなくなった blob を
@@ -425,20 +587,26 @@ impl Layout {
     /// 自体は1階層目で live に入るが、子マニフェストが参照する config・
     /// layers は2階層目であり、1階層分しか辿らないと誤って回収してしまう
     /// （CodeRabbit レビュー指摘）。
-    async fn compute_live_set(&self) -> Result<HashSet<String>, BlobFetchError> {
-        let mut live = HashSet::new();
-        let mut queue = Vec::new();
-
+    async fn compute_live_set(&self) -> Result<LiveSet, BlobFetchError> {
+        let mut roots = Vec::new();
         for upstream_id in self.list_upstream_ids().await? {
-            let digests = self
-                .tag_index(&upstream_id)?
-                .all_digests()
-                .await
-                .map_err(BlobFetchError::Io)?;
-            for manifest_digest in digests {
-                if live.insert(manifest_digest.clone()) {
-                    queue.push(manifest_digest);
-                }
+            roots.extend(
+                self.tag_index(&upstream_id)?
+                    .all_digests()
+                    .await
+                    .map_err(BlobFetchError::Io)?,
+            );
+        }
+        Ok(self.walk(roots).await)
+    }
+
+    /// `roots`（マニフェスト）から辿れるマニフェストと、config・layers の集合。
+    async fn walk(&self, roots: Vec<String>) -> LiveSet {
+        let mut live = LiveSet::default();
+        let mut queue = Vec::new();
+        for root in roots {
+            if live.manifests.insert(root.clone()) {
+                queue.push(root);
             }
         }
 
@@ -453,19 +621,17 @@ impl Layout {
             // 数ギガバイト）であり、`tokio::fs::read` で丸ごと主記憶に
             // 載せた後に解釈へ失敗するだけに終わる（CodeRabbit レビュー
             // 指摘: REQ-0051 の趣旨に反する処理遅延・メモリ消費）。
-            for leaf in referenced.leaves {
-                live.insert(leaf);
-            }
+            live.blobs.extend(referenced.leaves);
             // manifests（Image Index の子マニフェスト）はさらに config・
             // layers を参照しうるマニフェストそのものなので、引き続き
             // 辿る必要がある。
             for child in referenced.children {
-                if live.insert(child.clone()) {
+                if live.manifests.insert(child.clone()) {
                     queue.push(child);
                 }
             }
         }
-        Ok(live)
+        live
     }
 
     /// マニフェストの内容が参照するダイジェストを、キューに積んでよいか
@@ -523,6 +689,27 @@ impl Layout {
 
         ReferencedDigests { leaves, children }
     }
+}
+
+/// タグから辿れる内容。マニフェスト（Image Index の子を含む）と、それらが
+/// 指す config・layers を分けて持つ。
+#[derive(Default)]
+struct LiveSet {
+    manifests: HashSet<String>,
+    blobs: HashSet<String>,
+}
+
+impl LiveSet {
+    fn contains(&self, digest: &str) -> bool {
+        self.manifests.contains(digest) || self.blobs.contains(digest)
+    }
+}
+
+/// [`Layout::run_maintenance_once`] の結果。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MaintenanceReport {
+    /// 容量による退避で削除したダイジェスト。
+    pub evicted: Vec<String>,
 }
 
 /// [`Layout::referenced_digests`] の戻り値。`leaves`（config・layers）は

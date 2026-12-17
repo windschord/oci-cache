@@ -176,6 +176,8 @@ async fn eviction_removes_least_recently_used_blob() {
 
     layout.store_blob(&digest_a, &content_a).await.unwrap();
     layout.store_blob(&digest_b, &content_b).await.unwrap();
+    // 退避は応答の経路ではなく維持管理が行う
+    layout.run_maintenance_once().await.unwrap();
 
     let blobs_dir = root.path().join("blobs/sha256");
     let hex_a = digest_a.strip_prefix("sha256:").unwrap();
@@ -205,6 +207,7 @@ async fn freshly_stored_blob_exceeding_capacity_alone_is_not_evicted() {
     let layout = Layout::new(root.path(), Some(10)).unwrap();
 
     let path = layout.store_blob(&digest, &content).await.unwrap();
+    layout.run_maintenance_once().await.unwrap();
 
     assert_eq!(
         tokio::fs::read(&path).await.unwrap(),
@@ -538,7 +541,8 @@ async fn evicted_blob_is_refetched_on_demand() {
     let layout = Layout::new(root.path(), Some(150)).unwrap();
 
     layout.get_blob(&upstream, repo, &digest_a).await.unwrap();
-    layout.get_blob(&upstream, repo, &digest_b).await.unwrap(); // digest_a が退避される
+    layout.get_blob(&upstream, repo, &digest_b).await.unwrap();
+    layout.run_maintenance_once().await.unwrap(); // digest_a が退避される
 
     let hex_a = digest_a.strip_prefix("sha256:").unwrap();
     assert!(!root.path().join("blobs/sha256").join(hex_a).exists());
@@ -660,4 +664,307 @@ async fn startup_removes_leftover_temp_files() {
 
     assert!(!leftover.exists(), "一時ファイルの残骸が消えていない");
     assert!(kept.exists(), "完成した blob を消してはならない");
+}
+
+fn blob_exists(root: &std::path::Path, digest: &str) -> bool {
+    root.join("blobs/sha256")
+        .join(digest.strip_prefix("sha256:").unwrap())
+        .exists()
+}
+
+/// REQ-0023: アクセス記録は主記憶に持ち、`flush` で永続化する。再起動後も
+/// 参照の新旧が保たれる（退避順序が起動のたびに崩れない）。
+#[test]
+fn access_records_survive_restart_after_flush() {
+    use oci_cache::storage::AccessIndex;
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("index.redb");
+
+    let index = AccessIndex::open(&path).unwrap();
+    index.touch("sha256:a", 10);
+    index.touch("sha256:b", 20);
+    index.touch("sha256:c", 30);
+    assert!(index.touch_known("sha256:a")); // a が最も新しくなる
+    index.remove("sha256:c");
+    index.flush().unwrap();
+    drop(index);
+
+    let reopened = AccessIndex::open(&path).unwrap();
+    let order: Vec<String> = reopened
+        .snapshot()
+        .into_iter()
+        .map(|record| record.digest)
+        .collect();
+    assert_eq!(order, vec!["sha256:b".to_string(), "sha256:a".to_string()]);
+    assert_eq!(reopened.total_size(), 30);
+}
+
+/// REQ-0023: 退避の候補を選んだ後に参照された blob は、連番が変わっているので
+/// 削除されない。
+#[test]
+fn eviction_skips_a_blob_referenced_after_it_was_selected() {
+    use oci_cache::storage::AccessIndex;
+    let dir = tempdir().unwrap();
+    let index = AccessIndex::open(dir.path().join("index.redb")).unwrap();
+    index.touch("sha256:a", 10);
+    let selected = index.snapshot().remove(0);
+
+    assert!(index.touch_known("sha256:a")); // 選定の後の参照
+
+    assert!(!index.remove_if_unchanged(&selected.digest, selected.seq));
+    assert!(index.contains("sha256:a"));
+    assert_eq!(index.total_size(), 10);
+}
+
+/// REQ-0023: 命中（保存済みの blob の取得）も最終参照時刻を更新する。
+/// 最近命中した blob は、保存の順が古くても退避されない。
+#[tokio::test]
+async fn recently_hit_blob_survives_eviction() {
+    let server = MockServer::start().await; // 命中なので上流へは届かない
+    let upstream = Upstream::new("docker.io", server.uri());
+    let root = tempdir().unwrap();
+    let layout = Layout::new(root.path(), Some(250)).unwrap();
+    let repo = "library/nginx";
+    let (a, b, c) = (vec![1u8; 100], vec![2u8; 100], vec![3u8; 100]);
+    let (da, db, dc) = (digest_of(&a), digest_of(&b), digest_of(&c));
+
+    layout.store_blob(&da, &a).await.unwrap();
+    layout.store_blob(&db, &b).await.unwrap();
+    layout.get_blob(&upstream, repo, &da).await.unwrap(); // 命中。a が b より新しくなる
+    layout.store_blob(&dc, &c).await.unwrap();
+    layout.run_maintenance_once().await.unwrap();
+
+    assert!(blob_exists(root.path(), &da), "命中した blob が退避された");
+    assert!(!blob_exists(root.path(), &db), "最も古い blob が残っている");
+    assert!(blob_exists(root.path(), &dc));
+}
+
+/// REQ-0023: 退避は上限ちょうどではなく、上限の 90% まで下げる
+/// （上限すれすれで 1 件ずつ退避し続けないため）。
+#[tokio::test]
+async fn eviction_lowers_usage_to_the_low_watermark() {
+    let root = tempdir().unwrap();
+    let layout = Layout::new(root.path(), Some(1000)).unwrap();
+    let mut digests = Vec::new();
+    for i in 0..5u8 {
+        let content = vec![i; 250];
+        let digest = digest_of(&content);
+        layout.store_blob(&digest, &content).await.unwrap();
+        digests.push(digest);
+    }
+    assert_eq!(layout.stored_bytes(), 1250);
+
+    let report = layout.run_maintenance_once().await.unwrap();
+
+    // 1250 → 750（900 以下になる最少の件数）。古い 2 件だけが消える。
+    assert_eq!(report.evicted, digests[..2].to_vec());
+    assert_eq!(layout.stored_bytes(), 750);
+}
+
+/// REQ-0023 / REQ-0014: タグから辿れるマニフェストは退避しない（stale 応答と
+/// タグ拒否の導出が読む）。どのタグからも辿れないマニフェストは退避する。
+/// 保存の経路（`store_blob` / 取得）に関係なく、タグから辿れるかで決まる。
+#[tokio::test]
+async fn tag_referenced_manifest_is_not_evicted() {
+    let root = tempdir().unwrap();
+    let layout = Layout::new(root.path(), Some(300)).unwrap();
+    let tagged = br#"{"schemaVersion":2,"layers":[],"pad":"tagged-manifest"}"#.to_vec();
+    let untagged = br#"{"schemaVersion":2,"layers":[],"pad":"untagged-manifest"}"#.to_vec();
+    let (d_tagged, d_untagged) = (digest_of(&tagged), digest_of(&untagged));
+
+    layout.store_blob(&d_tagged, &tagged).await.unwrap();
+    layout.store_blob(&d_untagged, &untagged).await.unwrap();
+    layout
+        .put_tag("docker.io", "library/nginx", "latest", &d_tagged)
+        .await
+        .unwrap();
+    for i in 0..3u8 {
+        let content = vec![i; 150];
+        layout
+            .store_blob(&digest_of(&content), &content)
+            .await
+            .unwrap();
+    }
+    layout.run_maintenance_once().await.unwrap();
+
+    assert!(
+        blob_exists(root.path(), &d_tagged),
+        "タグ参照のマニフェストが退避された"
+    );
+    assert!(
+        !blob_exists(root.path(), &d_untagged),
+        "未参照のマニフェストが残っている"
+    );
+}
+
+/// REQ-0074: 起動後の最初の維持管理が、索引を実体から再構成する。実体だけが
+/// ある blob（索引が空のまま運用してきた保存領域）を数え、実体の無い記録は
+/// 捨てる。
+#[tokio::test]
+async fn maintenance_reconciles_the_index_with_the_disk() {
+    let root = tempdir().unwrap();
+    let (a, b) = (vec![1u8; 100], vec![2u8; 100]);
+    let (da, db) = (digest_of(&a), digest_of(&b));
+    {
+        let layout = Layout::new(root.path(), Some(u64::MAX)).unwrap();
+        layout.store_blob(&da, &a).await.unwrap();
+        layout.store_blob(&db, &b).await.unwrap();
+        layout.flush_access().await.unwrap();
+    }
+    // 再起動の間に、a の実体が消え、索引に無い c が現れた
+    std::fs::remove_file(
+        root.path()
+            .join("blobs/sha256")
+            .join(da.strip_prefix("sha256:").unwrap()),
+    )
+    .unwrap();
+    let c = vec![3u8; 50];
+    let dc = digest_of(&c);
+    std::fs::write(
+        root.path()
+            .join("blobs/sha256")
+            .join(dc.strip_prefix("sha256:").unwrap()),
+        &c,
+    )
+    .unwrap();
+
+    // 上限を 120 にして、再構成の後の退避で「実体だけにあった c」（最も古い
+    // 参照として登録される）が先に選ばれることまで確かめる。
+    let layout = Layout::new(root.path(), Some(120)).unwrap();
+    assert_eq!(layout.stored_bytes(), 200, "再構成の前は索引の記録のまま");
+
+    let report = layout.run_maintenance_once().await.unwrap();
+
+    assert_eq!(
+        report.evicted,
+        vec![dc],
+        "c（実体だけにあった blob）が最古として退避される"
+    );
+    assert_eq!(
+        layout.stored_bytes(),
+        100,
+        "残るのは b だけ（a は実体が無く記録も捨てた）"
+    );
+}
+
+/// REQ-0074: 容量を超えていなければ、維持管理を待っている側は起こされない
+/// （命中のたびに維持管理が走らないように）。
+#[tokio::test]
+async fn within_capacity_does_not_wake_the_maintenance_waiter() {
+    let root = tempdir().unwrap();
+    let layout = Layout::new(root.path(), Some(1000)).unwrap();
+    let content = vec![7u8; 100];
+
+    layout
+        .store_blob(&digest_of(&content), &content)
+        .await
+        .unwrap();
+
+    let woke = tokio::time::timeout(
+        std::time::Duration::from_millis(200),
+        layout.wait_for_maintenance_request(),
+    )
+    .await;
+    assert!(woke.is_err(), "容量内なのに維持管理が起こされた");
+}
+
+/// REQ-0074: 容量を超えると、維持管理を待っている側が起こされる。
+#[tokio::test]
+async fn exceeding_capacity_wakes_the_maintenance_waiter() {
+    let root = tempdir().unwrap();
+    let layout = Layout::new(root.path(), Some(10)).unwrap();
+    let content = vec![7u8; 100];
+
+    layout
+        .store_blob(&digest_of(&content), &content)
+        .await
+        .unwrap();
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        layout.wait_for_maintenance_request(),
+    )
+    .await
+    .expect("容量超過が通知されない");
+}
+
+fn manifest_with(config: &[u8], layers: &[&[u8]]) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({
+        "schemaVersion": 2,
+        "config": {"digest": digest_of(config), "mediaType": "application/vnd.oci.image.config.v1+json", "size": 0},
+        "layers": layers.iter().map(|l| serde_json::json!({
+            "digest": digest_of(l), "mediaType": "application/vnd.oci.image.layer.v1.tar", "size": 0
+        })).collect::<Vec<_>>(),
+    }))
+    .unwrap()
+}
+
+/// REQ-0025: タグの置換で回収するのは、置き換えられたマニフェストが参照
+/// していたもののうち、他から辿れなくなったものだけ。新旧で共有するレイヤー
+/// と、タグに載らない（ダイジェストで取得された）無関係な blob は残す。
+#[tokio::test]
+async fn tag_replacement_collects_only_what_the_old_manifest_released() {
+    let root = tempdir().unwrap();
+    let layout = Layout::new(root.path(), Some(u64::MAX)).unwrap();
+    let (old_config, new_config) = (b"old config".as_slice(), b"new config".as_slice());
+    let (old_layer, shared_layer) = (b"old layer".as_slice(), b"shared layer".as_slice());
+    let pinned = b"fetched by digest only".to_vec();
+    let old_manifest = manifest_with(old_config, &[old_layer, shared_layer]);
+    let new_manifest = manifest_with(new_config, &[shared_layer]);
+
+    for bytes in [
+        old_config,
+        new_config,
+        old_layer,
+        shared_layer,
+        pinned.as_slice(),
+        old_manifest.as_slice(),
+        new_manifest.as_slice(),
+    ] {
+        layout.store_blob(&digest_of(bytes), bytes).await.unwrap();
+    }
+    layout
+        .put_tag("docker.io", "library/app", "v1", &digest_of(&old_manifest))
+        .await
+        .unwrap();
+    layout
+        .put_tag("docker.io", "library/app", "v1", &digest_of(&new_manifest))
+        .await
+        .unwrap();
+
+    let exists = |bytes: &[u8]| blob_exists(root.path(), &digest_of(bytes));
+    assert!(
+        !exists(&old_manifest),
+        "置換された旧マニフェストが残っている"
+    );
+    assert!(!exists(old_config), "旧 config が残っている");
+    assert!(!exists(old_layer), "旧レイヤーが残っている");
+    assert!(exists(shared_layer), "新旧で共有するレイヤーまで消えている");
+    assert!(exists(&new_manifest) && exists(new_config));
+    assert!(exists(&pinned), "タグと無関係な blob まで回収している");
+}
+
+/// REQ-0025: タグの削除でも、そのタグだけが参照していたものを回収する。
+#[tokio::test]
+async fn removed_tag_releases_its_blobs() {
+    let root = tempdir().unwrap();
+    let layout = Layout::new(root.path(), Some(u64::MAX)).unwrap();
+    let (config, layer) = (b"config".as_slice(), b"layer".as_slice());
+    let manifest = manifest_with(config, &[layer]);
+    for bytes in [config, layer, manifest.as_slice()] {
+        layout.store_blob(&digest_of(bytes), bytes).await.unwrap();
+    }
+    layout
+        .put_tag("docker.io", "library/app", "v1", &digest_of(&manifest))
+        .await
+        .unwrap();
+
+    layout
+        .remove_tag("docker.io", "library/app", "v1")
+        .await
+        .unwrap();
+
+    for bytes in [config, layer, manifest.as_slice()] {
+        assert!(!blob_exists(root.path(), &digest_of(bytes)));
+    }
 }
