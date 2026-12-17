@@ -1,0 +1,83 @@
+# 管理画面のブラウザテスト（Issue 26 / REQ-0068 / REQ-0069 〜 0073）
+#
+# Playwright で、本物の oci-cache 実行ファイルの管理用待ち受けを操作する。
+# ブラウザの導入とビルドで時間がかかるため、管理画面・管理 API・拒否リストに
+# 関わる変更のときだけ実行する。Node の依存は e2e/ に閉じており、他のワークフロー
+# には影響しない。
+name: e2e
+
+on:
+  pull_request:
+    paths:
+      - "ui-admin/**"
+      - "src/server/admin.rs"
+      - "src/storage/deny_index.rs"
+      - "src/ui/mod.rs"
+      - "ui/style.css"
+      - "src/server/mod.rs"
+      - "src/config.rs"
+      - "src/main.rs"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "e2e/**"
+      - ".github/workflows/e2e.yml"
+  push:
+    branches: [main]
+    paths:
+      - "ui-admin/**"
+      - "src/server/admin.rs"
+      - "src/storage/deny_index.rs"
+      - "src/ui/mod.rs"
+      - "ui/style.css"
+      - "src/server/mod.rs"
+      - "src/config.rs"
+      - "src/main.rs"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "e2e/**"
+      - ".github/workflows/e2e.yml"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  admin-ui:
+    name: 管理画面
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-e2e-${{ hashFiles('Cargo.lock') }}
+
+      - name: 実行ファイルのビルド
+        run: cargo build --locked
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: e2e/package-lock.json
+
+      - name: 依存の導入
+        working-directory: e2e
+        run: npm ci
+
+      - name: ブラウザの導入
+        working-directory: e2e
+        run: npx playwright install --with-deps chromium
+
+      - name: ブラウザテスト
+        working-directory: e2e
+        run: npx playwright test --trace off

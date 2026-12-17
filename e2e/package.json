@@ -1,0 +1,11 @@
+{
+  "name": "oci-cache-e2e",
+  "private": true,
+  "description": "管理画面のブラウザテスト（Issue 26）。Rust 側へ Node の依存を持ち込まないため、この e2e/ に閉じ込める",
+  "scripts": {
+    "test": "playwright test --trace off"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.63.0"
+  }
+}
