@@ -1069,14 +1069,14 @@ async fn background_maintenance_flushes_access_records_periodically() {
         housekeeping_interval: Duration::from_secs(3600),
         ..only_ticks()
     };
-    let task = spawn_maintenance(Arc::clone(&layout), schedule);
     let content = vec![5u8; 10];
-
+    // 維持管理を起動する前に確かめる（起動後だと、周期の永続化と競合する）。
     layout
         .store_blob(&digest_of(&content), &content)
         .await
         .unwrap();
     assert!(layout.has_unflushed_access(), "保存の直後は未永続化のはず");
+    let task = spawn_maintenance(Arc::clone(&layout), schedule);
 
     eventually("周期の永続化が行われない", || {
         !layout.has_unflushed_access()
@@ -1425,4 +1425,115 @@ async fn temp_files_become_stale_after_one_hour() {
 
     assert!(younger.exists(), "59 分前の一時ファイルを消した");
     assert!(!older.exists(), "61 分前の一時ファイルが残っている");
+}
+
+/// REQ-0074（CodeRabbit 指摘）: 先頭の候補が消せなくても、退避は次の候補へ進む。
+/// 止まると、他に消せるものがあっても容量を下げられないまま周期ごとに同じ所で失敗する。
+#[tokio::test]
+async fn eviction_continues_past_a_candidate_that_cannot_be_removed() {
+    let root = tempdir().unwrap();
+    let layout = Layout::new(root.path(), Some(1000)).unwrap();
+    let mut digests = Vec::new();
+    for i in 0..5u8 {
+        let content = vec![i; 250];
+        let digest = digest_of(&content);
+        layout.store_blob(&digest, &content).await.unwrap();
+        digests.push(digest);
+    }
+    // 最古の blob を、unlink できないもの（ディレクトリ）に差し替える
+    let stuck = root
+        .path()
+        .join("blobs/sha256")
+        .join(digests[0].trim_start_matches("sha256:"));
+    std::fs::remove_file(&stuck).unwrap();
+    std::fs::create_dir(&stuck).unwrap();
+
+    let report = layout.run_maintenance_once().await.unwrap();
+
+    assert_eq!(report.evicted, digests[1..3].to_vec());
+    assert!(stuck.exists(), "消せなかった候補は残る");
+}
+
+/// REQ-0074 / REQ-0075（CodeRabbit 指摘）: 回収が失敗し続けても、同じ周期の残骸の削除と
+/// 索引の最適化は行われる。
+#[tokio::test]
+async fn housekeeping_runs_the_other_steps_when_collection_fails() {
+    let root = tempdir().unwrap();
+    let layout = Layout::new(root.path(), Some(u64::MAX)).unwrap();
+    let old_manifest = manifest_with(b"c1", &[]);
+    let new_manifest = manifest_with(b"c2", &[]);
+    for bytes in [old_manifest.as_slice(), new_manifest.as_slice()] {
+        layout.store_blob(&digest_of(bytes), bytes).await.unwrap();
+    }
+    for manifest in [&old_manifest, &new_manifest] {
+        layout
+            .put_tag("docker.io", "library/app", "v1", &digest_of(manifest))
+            .await
+            .unwrap();
+    }
+    // 回収の対象（置き換えられた古いマニフェスト）を、unlink できないものに差し替える
+    let stuck = root
+        .path()
+        .join("blobs/sha256")
+        .join(digest_of(&old_manifest).trim_start_matches("sha256:"));
+    std::fs::remove_file(&stuck).unwrap();
+    std::fs::create_dir(&stuck).unwrap();
+    let old_temp = root.path().join("blobs/sha256").join(format!(
+        "{}.tmp.1.0",
+        hex::encode(Sha256::digest(b"leftover"))
+    ));
+    std::fs::write(&old_temp, b"partial").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&old_temp)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(2 * 60 * 60))
+        .unwrap();
+
+    let result = layout.run_housekeeping_once().await;
+
+    assert!(result.is_err(), "回収の失敗は呼び出し側に返る");
+    assert!(
+        !old_temp.exists(),
+        "回収の失敗で、古い一時ファイルの削除が飛ばされた"
+    );
+}
+
+/// REQ-0074（Opus 指摘）: 削除が全体的に失敗した周期でも、参照の順序は失われない。
+/// 復旧後の退避は、失敗の前と同じく古い順に消す。
+#[tokio::test]
+async fn failed_eviction_keeps_the_reference_order() {
+    let root = tempdir().unwrap();
+    let layout = Layout::new(root.path(), Some(1000)).unwrap();
+    let mut blobs = Vec::new();
+    for i in 0..5u8 {
+        let content = vec![i; 250];
+        let digest = digest_of(&content);
+        layout.store_blob(&digest, &content).await.unwrap();
+        blobs.push((digest, content));
+    }
+    let path_of = |digest: &str| {
+        root.path()
+            .join("blobs/sha256")
+            .join(digest.trim_start_matches("sha256:"))
+    };
+    // 最新の 1 件（退避しない）以外の全てを、unlink できないものにする
+    for (digest, _) in &blobs[..4] {
+        std::fs::remove_file(path_of(digest)).unwrap();
+        std::fs::create_dir(path_of(digest)).unwrap();
+    }
+    assert!(layout.run_maintenance_once().await.is_err());
+
+    // 復旧する
+    for (digest, content) in &blobs[..4] {
+        std::fs::remove_dir(path_of(digest)).unwrap();
+        std::fs::write(path_of(digest), content).unwrap();
+    }
+    let report = layout.run_maintenance_once().await.unwrap();
+
+    let oldest_two: Vec<String> = blobs[..2]
+        .iter()
+        .map(|(digest, _)| digest.clone())
+        .collect();
+    assert_eq!(report.evicted, oldest_two);
 }

@@ -268,6 +268,12 @@ requirements:
       - kind: test
         ref: tests/storage.rs::temp_files_become_stale_after_one_hour
       - kind: test
+        ref: tests/storage.rs::eviction_continues_past_a_candidate_that_cannot_be_removed
+      - kind: test
+        ref: tests/storage.rs::housekeeping_runs_the_other_steps_when_collection_fails
+      - kind: test
+        ref: tests/storage.rs::failed_eviction_keeps_the_reference_order
+      - kind: test
         ref: tests/storage.rs::background_maintenance_evicts_when_capacity_is_exceeded
       - kind: test
         ref: tests/storage.rs::background_maintenance_evicts_periodically_without_notification

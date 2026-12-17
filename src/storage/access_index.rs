@@ -155,6 +155,16 @@ impl AccessIndex {
         }
     }
 
+    /// 記録が無い `digest` を、元の連番のまま登録し直す。退避で消せなかった候補を、
+    /// 参照の順序を失わずに索引へ戻すために使う（記録があれば、より新しい参照を
+    /// 優先して何もしない）。
+    pub fn restore(&self, digest: &str, size: u64, seq: u64) {
+        let mut state = self.lock();
+        if !state.entries.contains_key(digest) {
+            state.insert(digest, Entry { size, seq });
+        }
+    }
+
     /// `digest` の記録を削除する（blob 本体を消す前後に使う）。
     pub fn remove(&self, digest: &str) -> bool {
         self.lock().remove(digest)

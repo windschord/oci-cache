@@ -333,8 +333,19 @@ impl ManifestCache {
                     Ok(path) => tokio::fs::try_exists(&path).await.unwrap_or(false),
                     Err(_) => false,
                 };
-                let path = self.digest_store.get(upstream, repository, digest).await?;
-                let content = tokio::fs::read(&path).await.map_err(BlobFetchError::Io)?;
+                // 取得（または命中）から読み込みまでの間に、定期的な退避が実体を
+                // 消すことがある。その時は取得し直す（blob の配信経路と同じ扱い）。
+                let mut attempt = 0;
+                let content = loop {
+                    let path = self.digest_store.get(upstream, repository, digest).await?;
+                    match tokio::fs::read(&path).await {
+                        Ok(content) => break content,
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound && attempt < 2 => {
+                            attempt += 1;
+                        }
+                        Err(err) => return Err(BlobFetchError::Io(err).into()),
+                    }
+                };
                 let media_type = parse_media_type(&content);
                 if !is_acceptable(media_type.as_deref(), accept) {
                     return Err(ManifestFetchError::NotAcceptable);
