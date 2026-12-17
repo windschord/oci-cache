@@ -23,6 +23,7 @@ use oci_client::{Reference, RegistryOperation};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 use crate::routing::Upstream;
+use crate::storage::{AccessIndex, StoredTagState};
 
 use super::blob::{BlobCache, BlobFetchError, BlobSource, OciBlobSource};
 
@@ -297,6 +298,8 @@ pub struct ManifestCache {
     /// 保存した内容を別の上流への要求にも誤って使い回す）。
     tag_state: Mutex<HashMap<(String, String, String), TagState>>,
     tag_ttl: Duration,
+    /// 再検証状態の永続化先（REQ-0080）。`None` なら主記憶だけ。
+    persist: Option<Arc<AccessIndex>>,
 }
 
 impl ManifestCache {
@@ -320,7 +323,79 @@ impl ManifestCache {
             source,
             tag_state: Mutex::new(HashMap::new()),
             tag_ttl,
+            persist: None,
         }
+    }
+
+    /// 再検証状態を `index` へも保持する（REQ-0080）。保持済みの状態を読み込み、
+    /// 以降の更新を索引の主記憶上の変更に積む（redb への書き込みは索引の定期の
+    /// 書き出しが行う）。
+    ///
+    /// 最終再検証の時刻は壁時計（UNIX 時刻）で保存し、読み込み時に経過時間を
+    /// 求めて `Instant` へ直す。保存時刻が現在より未来（時計が戻った）の状態は、
+    /// 経過時間を判定できないので読み込まない（上流へ取り直す側に倒す）。
+    pub fn with_persistence(mut self, index: Arc<AccessIndex>) -> Self {
+        match index.load_tag_states() {
+            Ok(stored) => {
+                let now_unix = unix_now();
+                let now = tokio::time::Instant::now();
+                let mut states = self.tag_state.lock().unwrap();
+                for item in stored {
+                    let Some(elapsed) = now_unix.checked_sub(item.fetched_at_unix) else {
+                        continue;
+                    };
+                    let Some(fetched_at) = now.checked_sub(Duration::from_secs(elapsed)) else {
+                        continue;
+                    };
+                    states.insert(
+                        (item.upstream, item.repository, item.tag),
+                        TagState {
+                            digest: item.digest,
+                            fetched_at,
+                        },
+                    );
+                }
+            }
+            Err(err) => {
+                tracing::warn!(%err, "タグの再検証状態を読み込めませんでした。空から始めます");
+            }
+        }
+        self.persist = Some(index);
+        self
+    }
+
+    /// 再検証状態を更新する。永続化先があれば、そちらにも積む（REQ-0080）。
+    /// `only_if_digest` を渡すと、現在の状態がそのダイジェストのままの時だけ
+    /// 更新する（確認と更新を同じロックの中で行う）。更新したかを返す。
+    fn put_tag_state(
+        &self,
+        key: (String, String, String),
+        state: TagState,
+        only_if_digest: Option<&str>,
+    ) -> bool {
+        let mut tag_state = self.tag_state.lock().unwrap();
+        if let Some(expected) = only_if_digest {
+            if !tag_state
+                .get(&key)
+                .is_some_and(|current| current.digest == expected)
+            {
+                return false;
+            }
+        }
+        if let Some(index) = &self.persist {
+            // `fetched_at` は `Instant`。壁時計へは、現在との差を引いて直す。
+            let age = tokio::time::Instant::now().saturating_duration_since(state.fetched_at);
+            let (upstream, repository, tag) = key.clone();
+            index.record_tag_state(&StoredTagState {
+                upstream,
+                repository,
+                tag,
+                digest: state.digest.clone(),
+                fetched_at_unix: unix_now().saturating_sub(age.as_secs()),
+            });
+        }
+        tag_state.insert(key, state);
+        true
     }
 
     /// REQ-0018: 組み立て済みの `ManifestCache` の有効期間だけを差し替える。
@@ -525,22 +600,14 @@ impl ManifestCache {
                             // 書き戻すと、新しい状態を巻き戻してしまう。現在の
                             // 状態が `HEAD` 前と同じ時だけ書き戻し、違えば書き戻さず
                             // 下の `GET` で現在のタグの内容を取り直す。
-                            let unchanged = {
-                                let mut tag_state = self.tag_state.lock().unwrap();
-                                let unchanged = tag_state
-                                    .get(&key)
-                                    .is_some_and(|current| current.digest == state.digest);
-                                if unchanged {
-                                    tag_state.insert(
-                                        key.clone(),
-                                        TagState {
-                                            digest: state.digest.clone(),
-                                            fetched_at: now,
-                                        },
-                                    );
-                                }
-                                unchanged
-                            };
+                            let unchanged = self.put_tag_state(
+                                key.clone(),
+                                TagState {
+                                    digest: state.digest.clone(),
+                                    fetched_at: now,
+                                },
+                                Some(&state.digest),
+                            );
                             if unchanged {
                                 return Ok(ManifestResponse {
                                     content,
@@ -564,12 +631,13 @@ impl ManifestCache {
         {
             Ok((content, digest)) => {
                 self.digest_store.store(&digest, &content).await?;
-                self.tag_state.lock().unwrap().insert(
+                self.put_tag_state(
                     key,
                     TagState {
                         digest: digest.clone(),
                         fetched_at: now,
                     },
+                    None,
                 );
                 Ok(ManifestResponse {
                     media_type: parse_media_type(&content),
@@ -758,6 +826,13 @@ impl ManifestCache {
         let path = self.digest_store.blob_path(digest)?;
         tokio::fs::read(&path).await.map_err(BlobFetchError::Io)
     }
+}
+
+/// 現在の UNIX 時刻（秒）。再検証状態の永続化に使う（REQ-0080）。
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
 }
 
 /// `err` が上流の付けたダイジェストと受信内容の食い違い（REQ-0076）かを判定する。

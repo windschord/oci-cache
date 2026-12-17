@@ -220,3 +220,25 @@ requirements:
     verification:
       - kind: test
         ref: tests/cache.rs::persistence_requires_anonymous_pull_success
+
+  - id: REQ-0080
+    title: タグの再検証状態の再起動後の保持
+    statement: システムはタグ参照マニフェストの最終再検証時刻を再起動後も保持し、再起動直後でも有効期間内は上流へ問い合わせてはならない
+    type: functional
+    status: active
+    priority: must
+    stories: [US-004]
+    depends_on: [REQ-0011]
+    terms: [マニフェスト, 上流レジストリ]
+    tags: [cache, storage]
+    rationale:
+      why: 最終再検証時刻が再起動で消えると、保存済みの全タグが再起動の直後に一斉に再検証の対象となり、Docker Hub の要求回数制限を消費する。時刻は壁時計で保存し、読み込み時に経過時間から有効期間を判定する。保存時刻が現在より未来（時計が戻った）の場合は、有効期間を判定できないので保持した状態を使わず、期限切れと同じく再取得する。統計は保持しない
+      source: 2026-12-17 ユーザー承認（Issue #18 の判断）
+      decided_at: 2026-12-17
+    verification:
+      - kind: server-test
+        ref: tests/cache.rs::fresh_tag_state_survives_restart_through_the_server
+      - kind: server-test
+        ref: tests/cache.rs::expired_tag_state_is_revalidated_after_restart_through_the_server
+      - kind: server-test
+        ref: tests/cache.rs::tag_state_saved_in_the_future_is_not_trusted_after_restart

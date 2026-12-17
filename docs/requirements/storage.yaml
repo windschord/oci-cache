@@ -321,11 +321,12 @@ requirements:
       - kind: test
         ref: tests/storage.rs::within_capacity_does_not_wake_the_maintenance_waiter
 
+  # --- 墓標: 索引の最適化は、保持内容が増えたため REQ-0081 へ置換された ---
   - id: REQ-0075
     title: 索引の定期的な最適化
     statement: システムはアクセス記録を保持する索引ファイル（index.redb）の肥大化を抑える最適化を、定期的に実行しなければならない
     type: quality
-    status: active
+    status: superseded
     priority: should
     stories: [US-005]
     depends_on: [REQ-0074]
@@ -334,11 +335,29 @@ requirements:
       why: 索引は退避や更新のたびに書き換えられ、長期間の運用で未使用の領域が溜まってファイルが肥大する。保存領域の容量を制御する目的（REQ-0023）に対し、索引自身が領域を食い続けるのは本末転倒であるため
       source: 2026-12-15 #14 の設計相談。運用者の指示（メンテナンスや最適化を定期的に行いたい）
       decided_at: 2026-12-15
+      retired_why: 索引ファイルの保持内容にルーティングメモとタグの再検証状態が加わったため（Issue #18 B3-1）。REQ-0081 に置き換えた
+
+  - id: REQ-0081
+    title: 索引の定期的な最適化
+    statement: システムはアクセス記録・ルーティングメモ・タグの再検証状態を保持する索引ファイル（index.redb）の肥大化を抑える最適化を、定期的に実行しなければならない
+    type: quality
+    status: active
+    priority: should
+    stories: [US-005]
+    supersedes: [REQ-0075]
+    depends_on: [REQ-0074, REQ-0079, REQ-0080]
+    tags: [storage]
+    rationale:
+      why: 索引は退避や更新のたびに書き換えられ、長期間の運用で未使用の領域が溜まってファイルが肥大する。保存領域の容量を制御する目的（REQ-0023）に対し、索引自身が領域を食い続けるのは本末転倒であるため。ルーティングメモ（REQ-0079）とタグの再検証状態（REQ-0080）も同じファイルに保持するので、それらを含めた全体を最適化の対象にする
+      source: 2026-12-17 ユーザー承認（Issue #18 の判断）。REQ-0075 の保持内容の拡張による置換
+      decided_at: 2026-12-17
     verification:
       - kind: test
         ref: tests/storage.rs::maintenance_compacts_the_access_index
       - kind: test
         ref: tests/storage.rs::housekeeping_runs_the_index_compaction
+      - kind: test
+        ref: tests/storage.rs::index_compaction_keeps_routing_memo_and_tag_state
 
   - id: REQ-0077
     title: 保存内容の抜き取り検査

@@ -98,17 +98,22 @@ impl AppState {
     pub fn try_new(config: RoutingConfig, root: impl Into<PathBuf>) -> Result<Self, StartupError> {
         let root = root.into();
         let probe = HttpUpstreamProbe::new(reqwest::Client::new());
-        let memo = Arc::new(InMemoryRoutingMemo::default());
-        let router = UpstreamRouter::new(config.clone(), probe, memo);
         // 上流ごとの認証状態は取得元が持つため、3つの取得経路で1つを共有する。
         let source = Arc::new(OciBlobSource::new());
-        let manifest_cache = ManifestCache::new(root.clone(), Arc::clone(&source));
-        let layout = crate::ui::new_layout(root.clone(), source).map_err(|source| {
-            StartupError::Storage {
-                path: root.clone(),
-                source,
-            }
-        })?;
+        let layout =
+            crate::ui::new_layout(root.clone(), Arc::clone(&source)).map_err(|source| {
+                StartupError::Storage {
+                    path: root.clone(),
+                    source,
+                }
+            })?;
+        // REQ-0079 / REQ-0080: ルーティングメモとタグの再検証状態は、保存領域の
+        // 索引（`index.redb`）に保持する。同じファイルを開けるのは 1 か所だけなので、
+        // `Layout` が開いた索引を共有する。
+        let index = layout.access_index();
+        let memo = Arc::new(InMemoryRoutingMemo::persistent(Arc::clone(&index)));
+        let router = UpstreamRouter::new(config.clone(), probe, memo);
+        let manifest_cache = ManifestCache::new(root.clone(), source).with_persistence(index);
         let deny_path = root.join("denylist.redb");
         let deny = DenyIndex::open(&deny_path).map_err(|source| StartupError::DenyList {
             path: deny_path,
@@ -177,7 +182,7 @@ impl AppState {
         &self.deny
     }
 
-    /// 保存領域の定期メンテナンス（REQ-0074 / REQ-0075）のタスクを起動する。
+    /// 保存領域の定期メンテナンス（REQ-0074 / REQ-0081）のタスクを起動する。
     /// 起動は配信を始める前後のどちらでもよい。戻り値のハンドルで止められる。
     pub fn spawn_maintenance(
         &self,

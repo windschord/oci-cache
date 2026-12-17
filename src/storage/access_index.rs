@@ -10,6 +10,11 @@
 //! だけで済ませ、変更は [`AccessIndex::flush`] がまとめて 1 回の書き込みで
 //! 永続化する。永続化前にプロセスが終了しても失われるのは直近の参照順序の
 //! 更新だけで、blob 本体は失われない（再起動後は実体から再構成する）。
+//!
+//! 同じファイルに、ルーティングメモ（REQ-0079）とタグの再検証状態（REQ-0080）
+//! も保持する。これらも同じ方式で、記録は呼び出し側の主記憶に持ち、変更だけを
+//! ここへ積んで [`AccessIndex::flush`] が同じ書き込みで永続化する（応答の経路で
+//! redb の書き込みを待たない）。負のキャッシュ（REQ-0004）と統計は保持しない。
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -20,6 +25,66 @@ use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 
 const SIZE_TABLE: TableDefinition<&str, u64> = TableDefinition::new("blob_size");
 const ACCESS_TABLE: TableDefinition<&str, u64> = TableDefinition::new("blob_last_access");
+/// ルーティングメモ（REQ-0079）。リポジトリ参照 → 上流の識別子。
+const ROUTING_TABLE: TableDefinition<&str, &str> = TableDefinition::new("routing_memo");
+/// ルーティングメモを記録した時の設定順序の指紋など、単独の値。
+const META_TABLE: TableDefinition<&str, &str> = TableDefinition::new("meta");
+const ROUTING_FINGERPRINT_KEY: &str = "routing_order_fingerprint";
+/// タグの再検証状態（REQ-0080）。`上流 NUL リポジトリ NUL タグ` → (ダイジェスト, 最終再検証の UNIX 時刻（秒）)。
+const TAG_TABLE: TableDefinition<&str, (&str, u64)> = TableDefinition::new("tag_state");
+
+/// 永続化されたタグの再検証状態の 1 件。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredTagState {
+    pub upstream: String,
+    pub repository: String,
+    pub tag: String,
+    pub digest: String,
+    /// 最終再検証の時刻（UNIX 時刻・秒。壁時計）。
+    pub fetched_at_unix: u64,
+}
+
+/// 永続化されたルーティングメモ。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StoredRouting {
+    /// 記録した時の設定順序の指紋。
+    pub fingerprint: Option<String>,
+    pub entries: Vec<(String, String)>,
+}
+
+/// 表ひとつ分の、永続化されていない変更。`clear` は「表の全消去が先にある」。
+#[derive(Debug)]
+struct Pending<V> {
+    clear: bool,
+    ops: HashMap<String, Option<V>>,
+}
+
+impl<V> Default for Pending<V> {
+    fn default() -> Self {
+        Self {
+            clear: false,
+            ops: HashMap::new(),
+        }
+    }
+}
+
+impl<V> Pending<V> {
+    fn is_empty(&self) -> bool {
+        !self.clear && self.ops.is_empty()
+    }
+
+    /// 書き込みに失敗した古い変更 `older` を、より新しい現在の変更の下へ戻す。
+    fn restore(&mut self, older: Pending<V>) {
+        if self.clear {
+            // 現在の変更は全消去を含むので、それより古い変更は意味を持たない。
+            return;
+        }
+        let newer = std::mem::take(&mut self.ops);
+        self.clear = older.clear;
+        self.ops = older.ops;
+        self.ops.extend(newer);
+    }
+}
 
 /// 1 件の記録。退避の候補を選ぶために [`AccessIndex::snapshot`] が返す。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +109,10 @@ struct State {
     dirty: HashSet<String>,
     /// 永続化されていない削除。
     removed: HashSet<String>,
+    routing: Pending<String>,
+    /// 永続化されていない、設定順序の指紋の更新。
+    routing_fingerprint: Option<String>,
+    tags: Pending<(String, u64)>,
 }
 
 impl State {
@@ -69,6 +138,10 @@ impl State {
     }
 }
 
+fn tag_key(upstream: &str, repository: &str, tag: &str) -> String {
+    format!("{upstream}\0{repository}\0{tag}")
+}
+
 pub struct AccessIndex {
     /// 通常の読み書きは共有で、最適化（`compact`）だけが排他で取る。
     db: RwLock<Database>,
@@ -89,6 +162,9 @@ impl AccessIndex {
             // 表を作っておく（初回の読み取りで「表が無い」にならないように）。
             write_txn.open_table(SIZE_TABLE)?;
             write_txn.open_table(ACCESS_TABLE)?;
+            write_txn.open_table(ROUTING_TABLE)?;
+            write_txn.open_table(META_TABLE)?;
+            write_txn.open_table(TAG_TABLE)?;
         }
         write_txn.commit()?;
 
@@ -189,10 +265,96 @@ impl AccessIndex {
         }
     }
 
+    /// 永続化されたルーティングメモを読む（起動時に 1 回、REQ-0079）。
+    pub fn load_routing(&self) -> Result<StoredRouting, redb::Error> {
+        let db = self
+            .db
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let read_txn = db.begin_read()?;
+        let meta = read_txn.open_table(META_TABLE)?;
+        let fingerprint = meta
+            .get(ROUTING_FINGERPRINT_KEY)?
+            .map(|guard| guard.value().to_string());
+        let table = read_txn.open_table(ROUTING_TABLE)?;
+        let mut entries = Vec::new();
+        for item in table.iter()? {
+            let (key, value) = item?;
+            entries.push((key.value().to_string(), value.value().to_string()));
+        }
+        Ok(StoredRouting {
+            fingerprint,
+            entries,
+        })
+    }
+
+    /// ルーティングメモの 1 件の記録を、次の `flush` で永続化する。
+    pub fn record_route(&self, repository: &str, upstream_id: &str) {
+        self.lock()
+            .routing
+            .ops
+            .insert(repository.to_string(), Some(upstream_id.to_string()));
+    }
+
+    /// ルーティングメモの 1 件の破棄を、次の `flush` で永続化する（REQ-0056）。
+    pub fn forget_route(&self, repository: &str) {
+        self.lock().routing.ops.insert(repository.to_string(), None);
+    }
+
+    /// ルーティングメモを全て破棄し、以降の記録の前提となる設定順序の指紋を
+    /// 改める（REQ-0058）。次の `flush` で永続化する。
+    pub fn reset_routes(&self, fingerprint: &str) {
+        let mut state = self.lock();
+        state.routing.clear = true;
+        state.routing.ops.clear();
+        state.routing_fingerprint = Some(fingerprint.to_string());
+    }
+
+    /// 永続化されたタグの再検証状態を全件読む（起動時に 1 回、REQ-0080）。
+    pub fn load_tag_states(&self) -> Result<Vec<StoredTagState>, redb::Error> {
+        let db = self
+            .db
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let read_txn = db.begin_read()?;
+        let table = read_txn.open_table(TAG_TABLE)?;
+        let mut states = Vec::new();
+        for item in table.iter()? {
+            let (key, value) = item?;
+            let mut parts = key.value().splitn(3, '\0');
+            let (Some(upstream), Some(repository), Some(tag)) =
+                (parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            let (digest, fetched_at_unix) = value.value();
+            states.push(StoredTagState {
+                upstream: upstream.to_string(),
+                repository: repository.to_string(),
+                tag: tag.to_string(),
+                digest: digest.to_string(),
+                fetched_at_unix,
+            });
+        }
+        Ok(states)
+    }
+
+    /// タグの再検証状態を、次の `flush` で永続化する。
+    pub fn record_tag_state(&self, state: &StoredTagState) {
+        self.lock().tags.ops.insert(
+            tag_key(&state.upstream, &state.repository, &state.tag),
+            Some((state.digest.clone(), state.fetched_at_unix)),
+        );
+    }
+
     /// 永続化されていない変更があるか。
     pub fn has_unflushed_changes(&self) -> bool {
         let state = self.lock();
-        !state.dirty.is_empty() || !state.removed.is_empty()
+        !state.dirty.is_empty()
+            || !state.removed.is_empty()
+            || !state.routing.is_empty()
+            || state.routing_fingerprint.is_some()
+            || !state.tags.is_empty()
     }
 
     pub fn contains(&self, digest: &str) -> bool {
@@ -227,18 +389,26 @@ impl AccessIndex {
             .flush_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (upserts, removals) = {
+        let (upserts, removals, routing, fingerprint, tags) = {
             let mut state = self.lock();
-            if state.dirty.is_empty() && state.removed.is_empty() {
+            if state.dirty.is_empty()
+                && state.removed.is_empty()
+                && state.routing.is_empty()
+                && state.routing_fingerprint.is_none()
+                && state.tags.is_empty()
+            {
                 return Ok(());
             }
+            let routing = std::mem::take(&mut state.routing);
+            let fingerprint = state.routing_fingerprint.take();
+            let tags = std::mem::take(&mut state.tags);
             let dirty = std::mem::take(&mut state.dirty);
             let removed = std::mem::take(&mut state.removed);
             let upserts: Vec<(String, Entry)> = dirty
                 .into_iter()
                 .filter_map(|digest| state.entries.get(&digest).map(|entry| (digest, *entry)))
                 .collect();
-            (upserts, removed)
+            (upserts, removed, routing, fingerprint, tags)
         };
 
         let result = (|| -> Result<(), redb::Error> {
@@ -257,6 +427,29 @@ impl AccessIndex {
                 for (digest, entry) in &upserts {
                     sizes.insert(digest.as_str(), entry.size)?;
                     access.insert(digest.as_str(), entry.seq)?;
+                }
+                let mut routes = write_txn.open_table(ROUTING_TABLE)?;
+                if routing.clear {
+                    routes.retain(|_, _| false)?;
+                }
+                for (repository, upstream) in &routing.ops {
+                    match upstream {
+                        Some(upstream) => routes.insert(repository.as_str(), upstream.as_str())?,
+                        None => routes.remove(repository.as_str())?,
+                    };
+                }
+                if let Some(fingerprint) = &fingerprint {
+                    let mut meta = write_txn.open_table(META_TABLE)?;
+                    meta.insert(ROUTING_FINGERPRINT_KEY, fingerprint.as_str())?;
+                }
+                let mut tag_table = write_txn.open_table(TAG_TABLE)?;
+                for (key, value) in &tags.ops {
+                    match value {
+                        Some((digest, fetched_at)) => {
+                            tag_table.insert(key.as_str(), (digest.as_str(), *fetched_at))?
+                        }
+                        None => tag_table.remove(key.as_str())?,
+                    };
                 }
             }
             write_txn.commit()?;
@@ -277,11 +470,16 @@ impl AccessIndex {
                     state.removed.insert(digest);
                 }
             }
+            state.routing.restore(routing);
+            if state.routing_fingerprint.is_none() {
+                state.routing_fingerprint = fingerprint;
+            }
+            state.tags.restore(tags);
         }
         result
     }
 
-    /// 索引ファイルを最適化する（REQ-0075）。削除で空いた領域を詰めてファイルの
+    /// 索引ファイルを最適化する（REQ-0081）。削除で空いた領域を詰めてファイルの
     /// 肥大を抑える。永続化されていない変更を先に書き出してから行う。
     /// 戻り値は、領域を詰める作業をしたか（これ以上詰められなければ `false`）。
     pub fn compact(&self) -> Result<bool, redb::Error> {

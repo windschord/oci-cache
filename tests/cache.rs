@@ -2874,3 +2874,112 @@ async fn tag_manifest_with_matching_digest_header_is_stored_and_served() {
     let hex = digest.strip_prefix("sha256:").unwrap();
     assert!(dir.path().join("blobs/sha256").join(hex).exists());
 }
+
+// タグの再検証状態の再起動後の保持（REQ-0080）。
+//
+// 「再起動」は、同じデータディレクトリに対して `AppState` を作り直すことで
+// 表す。`index.redb` は同時に 1 か所しか開けないので、先に作った状態は
+// 破棄してから作り直す。
+
+/// 最初の起動でタグ `latest` を取得して保存し、索引を書き出して終了する。
+async fn first_run_fetching_latest(dir: &std::path::Path, upstream: &MockServer, manifest: &[u8]) {
+    let state = server_state(dir, &upstream.uri(), None);
+    let app = build_router_shared(state.clone());
+    let (status, _, body) = server_get(&app, &format!("/v2/{SERVER_REPO}/manifests/latest")).await;
+    assert_eq!(
+        (status, body.as_slice()),
+        (axum::http::StatusCode::OK, manifest)
+    );
+    state.layout().flush_access().await.unwrap();
+}
+
+/// REQ-0080: 再起動の直後でも、有効期間内のタグは上流へ問い合わせない（`HEAD` も
+/// `GET` も 0 回）。
+#[tokio::test]
+async fn fresh_tag_state_survives_restart_through_the_server() {
+    let manifest = server_manifest();
+    let upstream = serving_upstream(&manifest, b"x").await;
+    let dir = tempdir().unwrap();
+    first_run_fetching_latest(dir.path(), &upstream, &manifest).await;
+    upstream.reset().await;
+
+    let app = build_router_shared(server_state(dir.path(), &upstream.uri(), None));
+    let (status, _, body) = server_get(&app, &format!("/v2/{SERVER_REPO}/manifests/latest")).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(body, manifest);
+    assert!(
+        upstream.received_requests().await.unwrap().is_empty(),
+        "再起動後に有効期間内のタグを上流へ問い合わせている"
+    );
+}
+
+/// REQ-0080 / REQ-0011: 有効期間を過ぎていれば、再起動後でも上流へ再検証する。
+#[tokio::test]
+async fn expired_tag_state_is_revalidated_after_restart_through_the_server() {
+    let manifest = server_manifest();
+    let upstream = serving_upstream(&manifest, b"x").await;
+    let dir = tempdir().unwrap();
+    first_run_fetching_latest(dir.path(), &upstream, &manifest).await;
+    upstream.reset().await;
+    switch_upstream_for_head_revalidation(
+        &upstream,
+        ResponseTemplate::new(200).insert_header("Docker-Content-Digest", digest_of(&manifest)),
+        Some(&manifest),
+    )
+    .await;
+
+    // 有効期間 0（常に期限切れ）で再起動する。
+    let app = build_router_shared(server_state(
+        dir.path(),
+        &upstream.uri(),
+        Some(Duration::ZERO),
+    ));
+    let (status, _, body) = server_get(&app, &format!("/v2/{SERVER_REPO}/manifests/latest")).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(body, manifest);
+    let heads = upstream
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|request| {
+            request.method.as_str() == "HEAD"
+                && request.url.path() == format!("/v2/{SERVER_REPO}/manifests/latest")
+        })
+        .count();
+    assert_eq!(heads, 1, "期限切れのタグを再検証していない");
+}
+
+/// REQ-0080: 保存時刻が現在より未来（時計が戻った）の状態は信用せず、上流へ
+/// 問い合わせる。
+#[tokio::test]
+async fn tag_state_saved_in_the_future_is_not_trusted_after_restart() {
+    let manifest = server_manifest();
+    let upstream = serving_upstream(&manifest, b"x").await;
+    let dir = tempdir().unwrap();
+    first_run_fetching_latest(dir.path(), &upstream, &manifest).await;
+    {
+        let index = oci_cache::storage::AccessIndex::open(dir.path().join("index.redb")).unwrap();
+        let mut states = index.load_tag_states().unwrap();
+        assert_eq!(states.len(), 1, "再検証状態が永続化されていない");
+        let mut state = states.remove(0);
+        state.fetched_at_unix += 24 * 60 * 60;
+        index.record_tag_state(&state);
+        index.flush().unwrap();
+    }
+    upstream.reset().await;
+    switch_upstream_for_head_revalidation(
+        &upstream,
+        ResponseTemplate::new(200).insert_header("Docker-Content-Digest", digest_of(&manifest)),
+        Some(&manifest),
+    )
+    .await;
+
+    let app = build_router_shared(server_state(dir.path(), &upstream.uri(), None));
+    let (status, _, _) = server_get(&app, &format!("/v2/{SERVER_REPO}/manifests/latest")).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert!(
+        !upstream.received_requests().await.unwrap().is_empty(),
+        "未来の時刻の状態を有効期間内として扱っている"
+    );
+}

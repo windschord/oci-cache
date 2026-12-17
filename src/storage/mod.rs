@@ -23,7 +23,7 @@ mod integrity;
 mod maintenance;
 mod tag_index;
 
-pub use access_index::{AccessIndex, AccessRecord};
+pub use access_index::{AccessIndex, AccessRecord, StoredRouting, StoredTagState};
 pub use deny_index::{
     canonical_repository, tag_ref, validate_value, DenyEntry, DenyError, DenyIndex, DenyKind,
 };
@@ -121,6 +121,12 @@ impl Layout {
             integrity_budget_bytes: INTEGRITY_SAMPLE_BYTES,
             integrity_hook: None,
         })
+    }
+
+    /// アクセス記録の索引（`index.redb`）。ルーティングメモとタグの再検証状態
+    /// （REQ-0079 / REQ-0080）も同じファイルに保持するため、共有する。
+    pub fn access_index(&self) -> Arc<AccessIndex> {
+        Arc::clone(&self.access)
     }
 
     pub fn capacity_bytes(&self) -> u64 {
@@ -263,7 +269,7 @@ impl Layout {
         })
     }
 
-    /// 維持管理のうち長い周期で行うもの（REQ-0074 / REQ-0075）。blob の退避とは
+    /// 維持管理のうち長い周期で行うもの（REQ-0074 / REQ-0081）。blob の退避とは
     /// 別の周期で、次を行う。
     /// - タグから外れたマニフェストと、それが参照していたものの回収（REQ-0025）
     /// - 取得途中の残骸（古い一時ファイル）の削除

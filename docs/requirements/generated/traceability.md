@@ -21,6 +21,7 @@
 | US-001 | REQ-0058 | 上流レジストリの設定順序が変更された時、システムはルーティングメモの記録を破棄し、以降の要求では順序フォールバックを再実行しなければならない | test:tests/routing.rs::routing_memo_discarded_when_upstream_order_changes | - |
 | US-001 | REQ-0059 | システムは上流レジストリへの問い合わせの既定の待ち時間を5秒としなければならない | test:tests/routing.rs::upstream_probe_timeout_default_is_5_seconds | - |
 | US-001 | REQ-0078 | システムは docker.io 以外の上流（ghcr.io、quay.io）も、クライアントのレジストリごとのミラー設定（containerd の hosts.toml）を通じて、イメージ参照を書き換えずに経由できなければならない | server-test:tests/routing.rs::ns_hint_for_ghcr_and_quay_reaches_each_upstream_without_rewriting_the_reference, review:README.md のクライアント設定の説明が hosts.toml の構成と一致することの確認手順 | ○ |
+| US-001 | REQ-0079 | システムはルーティングメモの記録を再起動後も保持しなければならない（設定順序が変わっていれば、REQ-0058 により破棄する） | server-test:tests/routing.rs::routing_memo_survives_restart_through_the_server, server-test:tests/routing.rs::routing_memo_is_discarded_on_restart_when_upstream_order_changed, test:tests/routing.rs::discarded_routing_memo_entry_stays_discarded_after_restart | ○ |
 | US-002 | REQ-0001 | クライアントが名前空間ヒントを付与して要求を送信した時、システムは名前空間ヒントが示す上流レジストリのみに問い合わせなければならない | test:tests/routing.rs::ns_hint_selects_single_upstream | - |
 | US-002 | REQ-0006 | システムはクライアントが指定するイメージ参照に、上流レジストリを識別するための追加のパス要素を要求してはならない | server-test:tests/routing.rs::pull_path_has_no_upstream_prefix | ○ |
 | US-002 | REQ-0030 | システムは OCI Distribution Specification が定める取得系エンドポイントに準拠して応答しなければならない | test:tests/conformance.rs::oci_distribution_spec_pull_suite | - |
@@ -53,6 +54,8 @@
 | US-004 | REQ-0017 | 利用者が Web UI から再取得を指示した時、システムは有効期間の残りにかかわらず上流レジストリへ問い合わせ、保存内容を更新しなければならない | server-test:tests/ui.rs::force_refresh_bypasses_remaining_ttl | ○ |
 | US-004 | REQ-0018 | 運用者がタグ参照マニフェストまたはネガティブキャッシュの有効期間を設定した時、システムは既定値ではなく設定された値を有効期間として使用しなければならない | test:tests/cache.rs::configured_ttl_overrides_default | - |
 | US-004 | REQ-0045 | 利用者が強制再取得を指示した時、システムは同一のイメージに対する次の強制再取得の指示を、設定された抑止時間が経過するまで受け付けてはならない | server-test:tests/ui.rs::force_refresh_rejected_within_cooldown | ○ |
+| US-004 | REQ-0079 | システムはルーティングメモの記録を再起動後も保持しなければならない（設定順序が変わっていれば、REQ-0058 により破棄する） | server-test:tests/routing.rs::routing_memo_survives_restart_through_the_server, server-test:tests/routing.rs::routing_memo_is_discarded_on_restart_when_upstream_order_changed, test:tests/routing.rs::discarded_routing_memo_entry_stays_discarded_after_restart | ○ |
+| US-004 | REQ-0080 | システムはタグ参照マニフェストの最終再検証時刻を再起動後も保持し、再起動直後でも有効期間内は上流へ問い合わせてはならない | server-test:tests/cache.rs::fresh_tag_state_survives_restart_through_the_server, server-test:tests/cache.rs::expired_tag_state_is_revalidated_after_restart_through_the_server, server-test:tests/cache.rs::tag_state_saved_in_the_future_is_not_trusted_after_restart | ○ |
 | US-005 | REQ-0021 | 複数の上流レジストリから取得したイメージが同一ダイジェストの blob を含む時、システムはその blob を1つだけ保存しなければならない | test:tests/storage.rs::identical_blob_stored_once_across_upstreams | - |
 | US-005 | REQ-0023 | 保存済みデータの合計サイズが設定された上限に達した時、システムは最終参照時刻が古い blob から順に削除しなければならない | test:tests/storage.rs::eviction_removes_least_recently_used_blob, test:tests/storage.rs::access_records_survive_restart_after_flush, test:tests/storage.rs::recently_hit_blob_survives_eviction, test:tests/storage.rs::eviction_lowers_usage_to_the_low_watermark, test:tests/storage.rs::tag_referenced_manifest_is_not_evicted, test:tests/storage.rs::eviction_skips_a_blob_referenced_after_it_was_selected, server-test:tests/cache.rs::served_manifest_and_blob_are_recorded_in_the_storage_index, test:tests/storage.rs::recording_a_hit_does_not_create_a_record_for_a_vanished_blob, server-test:tests/cache.rs::a_cache_hit_through_the_server_keeps_the_blob_from_eviction | ○ |
 | US-005 | REQ-0025 | マニフェストが削除または置換された時、システムはどのマニフェストからも参照されなくなった blob を削除しなければならない | test:tests/storage.rs::unreferenced_blob_is_collected, test:tests/storage.rs::gc_still_follows_an_image_index_larger_than_the_derivation_limit, test:tests/storage.rs::gc_skips_temp_files_in_the_blob_directory, test:tests/storage.rs::startup_removes_leftover_temp_files, test:tests/storage.rs::tag_replacement_collects_only_what_the_old_manifest_released, test:tests/storage.rs::removed_tag_releases_its_blobs | - |
@@ -60,7 +63,7 @@
 | US-005 | REQ-0027 | 運用者が保存領域の上限を設定した時、システムは既定値ではなく設定された値を上限として使用しなければならない | test:tests/storage.rs::configured_capacity_overrides_default, test:tests/storage.rs::storage_capacity_from_the_config_file_is_applied | - |
 | US-005 | REQ-0028 | 退避によって削除された blob が以降の要求で必要になった時、システムは記録された上流レジストリからその blob を再取得しなければならない | test:tests/storage.rs::evicted_blob_is_refetched_on_demand, server-test:tests/cache.rs::evicted_blob_is_refetched_by_the_server | ○ |
 | US-005 | REQ-0074 | システムは容量超過の blob の退避、参照されなくなったマニフェストと blob の回収、取得途中の残骸の削除、アクセス記録の永続化を、クライアントからの要求の処理とは別に定期的に実行しなければならない | test:tests/storage.rs::maintenance_default_schedule_matches_the_requirement, test:tests/storage.rs::eviction_stops_exactly_at_ninety_percent_of_capacity, test:tests/storage.rs::temp_files_become_stale_after_one_hour, test:tests/storage.rs::eviction_continues_past_a_candidate_that_cannot_be_removed, test:tests/storage.rs::housekeeping_runs_the_other_steps_when_collection_fails, test:tests/storage.rs::failed_eviction_keeps_the_reference_order, test:tests/storage.rs::background_maintenance_evicts_when_capacity_is_exceeded, test:tests/storage.rs::background_maintenance_evicts_periodically_without_notification, test:tests/storage.rs::background_maintenance_flushes_access_records_periodically, test:tests/storage.rs::background_maintenance_runs_housekeeping_periodically, test:tests/storage.rs::maintenance_task_is_restarted_after_a_panic, test:tests/storage.rs::background_maintenance_collects_released_content_after_tag_replacement, test:tests/storage.rs::tag_replacement_does_not_collect_inside_the_request, test:tests/storage.rs::housekeeping_removes_only_old_temp_files, test:tests/storage.rs::maintenance_reconciles_the_index_with_the_disk, test:tests/storage.rs::exceeding_capacity_wakes_the_maintenance_waiter, test:tests/storage.rs::within_capacity_does_not_wake_the_maintenance_waiter | - |
-| US-005 | REQ-0075 | システムはアクセス記録を保持する索引ファイル（index.redb）の肥大化を抑える最適化を、定期的に実行しなければならない | test:tests/storage.rs::maintenance_compacts_the_access_index, test:tests/storage.rs::housekeeping_runs_the_index_compaction | - |
+| US-005 | REQ-0081 | システムはアクセス記録・ルーティングメモ・タグの再検証状態を保持する索引ファイル（index.redb）の肥大化を抑える最適化を、定期的に実行しなければならない | test:tests/storage.rs::maintenance_compacts_the_access_index, test:tests/storage.rs::housekeeping_runs_the_index_compaction, test:tests/storage.rs::index_compaction_keeps_routing_memo_and_tag_state | - |
 | US-006 | REQ-0043 | システムは Web UI の静的資産を実行ファイルに埋め込み、追加のファイル配置を伴わずに配信しなければならない | server-test:tests/ui.rs::assets_served_from_embedded_bundle | ○ |
 | US-006 | REQ-0050 | システムは外部のデータベースと追加の常駐プロセスを必要とせず、単一の実行ファイルで動作しなければならない | review:配布物が単一実行ファイルであることの確認手順 | - |
 | US-006 | REQ-0051 | システムは blob を上流レジストリから取得してクライアントへ中継する時、その blob の全体を主記憶上に保持してはならない | test:tests/platform.rs::large_blob_relay_does_not_buffer_whole_body | - |
@@ -95,8 +98,8 @@
 
 ## カバレッジ
 
-- 検証手段が定義された有効要求: 72/72（100%）
-- サーバ経路を通る検証（server-test）がある有効要求: 38/72
+- 検証手段が定義された有効要求: 74/74（100%）
+- サーバ経路を通る検証（server-test）がある有効要求: 40/74
 
 ## サーバ経由の検証がない有効な機能要求
 

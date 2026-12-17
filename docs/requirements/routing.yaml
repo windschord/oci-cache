@@ -288,3 +288,27 @@ requirements:
         ref: tests/routing.rs::ns_hint_for_ghcr_and_quay_reaches_each_upstream_without_rewriting_the_reference
       - kind: review
         ref: README.md のクライアント設定の説明が hosts.toml の構成と一致することの確認手順
+
+  - id: REQ-0079
+    title: ルーティングメモの再起動後の保持
+    statement: システムはルーティングメモの記録を再起動後も保持しなければならない（設定順序が変わっていれば、REQ-0058 により破棄する）
+    type: functional
+    status: active
+    priority: must
+    stories: [US-001, US-004]
+    depends_on: [REQ-0003, REQ-0058]
+    terms: [ルーティングメモ, 上流レジストリ]
+    tags: [routing, storage]
+    rationale:
+      why: 記録が再起動で消えると、再起動のたびに全リポジトリで順序フォールバックの探索をやり直し、Docker Hub の要求回数制限を消費して応答も遅くなる。設定順序が変わった場合に古い記録を残すと REQ-0007 の決定的な解決が崩れるので、REQ-0058 に従って破棄する。負のキャッシュ（REQ-0004）は有効期間が短く、誤って残した時の害が大きいので保持しない
+      source: 2026-12-17 ユーザー承認（Issue #18 の判断）
+      decided_at: 2026-12-17
+      alternatives_rejected:
+        - 負のキャッシュ（REQ-0004）も保持する
+    verification:
+      - kind: server-test
+        ref: tests/routing.rs::routing_memo_survives_restart_through_the_server
+      - kind: server-test
+        ref: tests/routing.rs::routing_memo_is_discarded_on_restart_when_upstream_order_changed
+      - kind: test
+        ref: tests/routing.rs::discarded_routing_memo_entry_stays_discarded_after_restart

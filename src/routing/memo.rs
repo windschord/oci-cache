@@ -1,10 +1,12 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use crate::storage::AccessIndex;
+
 /// リポジトリ参照と、その参照を解決した上流レジストリの対応の記録。
 ///
-/// 永続化（`index.redb` への保存）は保存領域を扱うフェーズ（REQ-0020）で
-/// 行う。ここでは `Router` が依存するインターフェースだけを定める。
+/// `Router` が依存するインターフェース。再起動後も保持する実装（REQ-0079）は
+/// [`InMemoryRoutingMemo::persistent`]。
 ///
 /// `generation` は設定順序（指紋）が変わるたびに進む世代番号。同じメモを
 /// 複数の `Router` で共有する場合、設定の再読み込みで新しい `Router` が
@@ -52,9 +54,37 @@ struct Inner {
 }
 
 /// `RoutingMemoStore` のインメモリ実装。
+///
+/// [`InMemoryRoutingMemo::persistent`] で作ると、記録の追加・破棄と設定順序の
+/// 指紋を `index.redb` へも反映する（REQ-0079）。反映は索引の主記憶上の
+/// 変更に積むだけで、redb への書き込み（fsync）は索引の定期の書き出しが
+/// 行う。応答の経路で書き込みを待たないため。負の記録（REQ-0004）は保持しない。
 #[derive(Default)]
 pub struct InMemoryRoutingMemo {
     inner: Mutex<Inner>,
+    persist: Option<Arc<AccessIndex>>,
+}
+
+impl InMemoryRoutingMemo {
+    /// `index` に保持された記録を読み込んで始める（REQ-0079）。読み込めなければ
+    /// 空から始める（設定順序の指紋も無いため、最初の `activate_order` が
+    /// 永続側も作り直す）。
+    pub fn persistent(index: Arc<AccessIndex>) -> Self {
+        let mut inner = Inner::default();
+        match index.load_routing() {
+            Ok(stored) => {
+                inner.entries = stored.entries.into_iter().collect();
+                inner.order_fingerprint = stored.fingerprint;
+            }
+            Err(err) => {
+                tracing::warn!(%err, "ルーティングメモを読み込めませんでした。空から始めます");
+            }
+        }
+        Self {
+            inner: Mutex::new(inner),
+            persist: Some(index),
+        }
+    }
 }
 
 impl RoutingMemoStore for InMemoryRoutingMemo {
@@ -71,10 +101,17 @@ impl RoutingMemoStore for InMemoryRoutingMemo {
         inner
             .entries
             .insert(repository.to_string(), upstream_id.to_string());
+        if let Some(index) = &self.persist {
+            index.record_route(repository, upstream_id);
+        }
     }
 
     fn discard(&self, repository: &str) {
-        self.inner.lock().unwrap().entries.remove(repository);
+        let mut inner = self.inner.lock().unwrap();
+        inner.entries.remove(repository);
+        if let Some(index) = &self.persist {
+            index.forget_route(repository);
+        }
     }
 
     fn activate_order(&self, fingerprint: &str) -> u64 {
@@ -90,6 +127,10 @@ impl RoutingMemoStore for InMemoryRoutingMemo {
             inner.negative_entries.clear();
             inner.generation += 1;
             inner.order_fingerprint = Some(fingerprint.to_string());
+            if let Some(index) = &self.persist {
+                // REQ-0058 / REQ-0079: 設定順序が変わっていれば、永続側も破棄する。
+                index.reset_routes(fingerprint);
+            }
         }
         inner.generation
     }
