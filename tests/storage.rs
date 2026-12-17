@@ -1892,6 +1892,40 @@ async fn integrity_sampling_keeps_an_entry_replaced_after_it_was_read() {
     assert!(layout.stored_bytes() > 0, "アクセス記録まで外した");
 }
 
+/// REQ-0077: 破損の判定の後、削除の直前に正常な実体へ置き換わっても、それを消さない。
+/// パスで確認してから unlink する方式では、確認と削除の間のこの置き換えを防げない。
+#[tokio::test]
+async fn integrity_sampling_keeps_an_entry_replaced_just_before_removal() {
+    use oci_cache::storage::IntegrityStage;
+
+    let root = tempdir().unwrap();
+    let mut layout = Layout::new(root.path(), Some(u64::MAX)).unwrap();
+    let content = b"content refetched right before removal".to_vec();
+    let digest = digest_of(&content);
+    layout.store_blob(&digest, &content).await.unwrap();
+    let path = layout.blob_path(&digest).unwrap();
+    std::fs::write(&path, b"bit rot").unwrap();
+    let before = layout.stored_bytes();
+    let (replace_path, healthy) = (path.clone(), content.clone());
+    layout.set_integrity_hook(hook_at(IntegrityStage::Removing, move |_| {
+        let tmp = replace_path.with_extension("tmp.refetch");
+        std::fs::write(&tmp, &healthy).unwrap();
+        std::fs::rename(&tmp, &replace_path).unwrap();
+    }));
+
+    let report = layout.verify_integrity_once(u64::MAX).await.unwrap();
+
+    assert!(report.corrupted.is_empty(), "置き換えられた実体を数えた");
+    assert_eq!(std::fs::read(&path).unwrap(), content, "正常な実体を消した");
+    assert_eq!(layout.stored_bytes(), before, "アクセス記録を戻していない");
+    let leftovers: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .filter(|name| name.to_string_lossy().contains(".tmp."))
+        .collect();
+    assert!(leftovers.is_empty(), "隔離名が残った: {leftovers:?}");
+}
+
 /// REQ-0077: sha512 で保存された内容も検査する（破損は削除し、正常なものは残す）。
 #[tokio::test]
 async fn integrity_sampling_covers_sha512_content() {

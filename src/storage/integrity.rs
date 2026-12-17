@@ -53,7 +53,7 @@ pub enum IntegrityStage {
     Reading,
     /// 読み終えてダイジェストを計算した後、破損の判定と削除へ進む前。
     Hashed,
-    /// 破損と判定し、同一性を確かめた後、実体を削除する直前。
+    /// 破損と判定した後、実体を隔離して削除する直前。
     Removing,
 }
 
@@ -258,13 +258,15 @@ impl Layout {
     /// 取り直される。
     ///
     /// 読んでから削除するまでの間に、同じダイジェストの正常な実体が再取得されて
-    /// 置き換わっていることがある（保存は rename で置き換える）。削除の直前に
-    /// ファイルの同一性を取り直し、読んだ時と違えば古い検査結果で消さない
-    /// （破損にも数えない）。この確認と削除の間にはごく短い隙が残るが、
-    /// 置き換えが起きるのは破損した実体を取り直す時に限られ、取り直された内容も
-    /// 次の検査で確かめられる。
+    /// 置き換わっていることがある（保存は rename で置き換える）。パスで同一性を
+    /// 確かめてから unlink すると、確認と削除の間に置き換わった正常な実体を消す隙が
+    /// 残る。そこで、まず同じディレクトリ内の隔離名（`.tmp.` を含むので、一時ファイルの
+    /// 掃除の対象になり、blob の一覧にも出ない）へ rename で原子的に移す。rename は
+    /// inode を保つため、移した先で取った同一性は、まさに移したファイルのものになる。
+    /// 読んだ時と同じなら隔離したものを削除し、違えば（置き換わっていた正常な実体を
+    /// 移してしまった）元のパスへ上書きせずに戻す。破損にも数えない。
     ///
-    /// 破損の件数は、実体を実際に削除できた時だけ数える。削除に失敗したら、
+    /// 破損の件数は、実体を実際に削除できた時だけ数える。失敗したら、
     /// 外した記録（サイズと連番）を戻す。戻さないと実体が残ったまま使用量から
     /// 漏れ、容量の退避が働かなくなる。
     async fn discard_corrupted(
@@ -277,22 +279,6 @@ impl Layout {
         let Ok(path) = self.blobs.blob_path(digest) else {
             return;
         };
-        match tokio::fs::metadata(&path).await {
-            Ok(meta) if FileIdentity::of(&meta) == *read => {}
-            Ok(_) => {
-                tracing::info!(
-                    %digest,
-                    "検査の間に実体が置き換わっていたため、削除しませんでした"
-                );
-                return;
-            }
-            // 既に退避・回収が消していた。
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
-            Err(err) => {
-                tracing::warn!(%digest, %err, "破損した内容の状態を確かめられませんでした");
-                return;
-            }
-        }
         tracing::warn!(
             %digest, %actual,
             "保存内容が保存名のダイジェストと一致しません。破損として削除します"
@@ -301,20 +287,71 @@ impl Layout {
         if let Some(hook) = &self.integrity_hook {
             hook(IntegrityStage::Removing, digest);
         }
-        match self.unlink_blob(digest).await {
-            Ok(true) => {
-                metrics::counter!("oci_cache_integrity_corrupted_total").increment(1);
-                report.corrupted.push(digest.to_string());
+        let restore_record = || {
+            if let Some((size, seq)) = taken {
+                self.access.restore(digest, size, seq);
             }
+        };
+        static QUARANTINE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let mut quarantine_name = path.file_name().unwrap_or_default().to_os_string();
+        quarantine_name.push(format!(
+            ".tmp.quarantine.{}.{}",
+            std::process::id(),
+            QUARANTINE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let quarantine = path.with_file_name(quarantine_name);
+
+        match tokio::fs::rename(&path, &quarantine).await {
+            Ok(()) => {}
             // 退避・回収が先に消していた。破損の削除としては数えない。
-            Ok(false) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
             Err(err) => {
-                if let Some((size, seq)) = taken {
-                    self.access.restore(digest, size, seq);
-                }
-                tracing::warn!(%digest, %err, "破損した内容を削除できませんでした");
+                restore_record();
+                tracing::warn!(%digest, %err, "破損した内容を隔離できませんでした");
+                return;
             }
         }
+        let moved = tokio::fs::symlink_metadata(&quarantine)
+            .await
+            .map(|meta| FileIdentity::of(&meta));
+        if matches!(&moved, Ok(identity) if identity == read) {
+            match tokio::fs::remove_file(&quarantine).await {
+                Ok(()) => {
+                    metrics::counter!("oci_cache_integrity_corrupted_total").increment(1);
+                    report.corrupted.push(digest.to_string());
+                }
+                Err(err) => {
+                    // 消せなかった実体は元の名前へ戻し、記録も戻す。
+                    let _ = tokio::fs::hard_link(&quarantine, &path).await;
+                    restore_record();
+                    tracing::warn!(%digest, %err, "破損した内容を削除できませんでした");
+                }
+            }
+            return;
+        }
+
+        // 読んだものと別の実体（置き換わった正常な実体など）を移した。破損とは扱わず戻す。
+        tracing::info!(
+            %digest,
+            "検査の間に実体が置き換わっていたため、削除しませんでした"
+        );
+        match tokio::fs::hard_link(&quarantine, &path).await {
+            // 元のパスへ戻せた。隔離名は不要。
+            Ok(()) => {
+                let _ = tokio::fs::remove_file(&quarantine).await;
+            }
+            // さらに新しい実体が元のパスにある。上書きせず、隔離したものを捨てる。
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                let _ = tokio::fs::remove_file(&quarantine).await;
+            }
+            // ハードリンクできない種類（ディレクトリなど）は、元のパスが空いている時だけ戻す。
+            Err(_) => {
+                if tokio::fs::symlink_metadata(&path).await.is_err() {
+                    let _ = tokio::fs::rename(&quarantine, &path).await;
+                }
+            }
+        }
+        restore_record();
     }
 }
 

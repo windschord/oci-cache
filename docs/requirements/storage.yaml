@@ -361,6 +361,8 @@ requirements:
       - kind: test
         ref: tests/storage.rs::integrity_sampling_keeps_an_entry_replaced_after_it_was_read
       - kind: test
+        ref: tests/storage.rs::integrity_sampling_keeps_an_entry_replaced_just_before_removal
+      - kind: test
         ref: tests/storage.rs::integrity_sampling_covers_sha512_content
       - kind: test
         ref: tests/storage.rs::integrity_sampling_restores_the_record_when_removal_fails
