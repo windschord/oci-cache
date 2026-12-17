@@ -256,8 +256,10 @@ impl Layout {
     /// - 取得途中の残骸（古い一時ファイル）の削除
     /// - 索引ファイルの最適化
     pub async fn run_housekeeping_once(&self) -> Result<MaintenanceReport, BlobFetchError> {
-        let collected = self.collect_pending_garbage().await?;
-        let temp_files_removed = self.remove_old_temp_files(STALE_TEMP_FILE_AGE).await?;
+        // 3 つの作業は互いに従属しない。回収が失敗し続けても、残骸の削除と索引の
+        // 最適化は行う（失敗は最後に返す）。
+        let collected = self.collect_pending_garbage().await;
+        let temp_files_removed = self.remove_old_temp_files(STALE_TEMP_FILE_AGE).await;
         // 最適化の失敗は、回収・残骸の削除の結果を失わせない（ログに残して続ける）。
         let access = Arc::clone(&self.access);
         let compacted = match tokio::task::spawn_blocking(move || access.compact()).await {
@@ -272,8 +274,8 @@ impl Layout {
             }
         };
         Ok(MaintenanceReport {
-            collected,
-            temp_files_removed,
+            collected: collected?,
+            temp_files_removed: temp_files_removed?,
             index_compacted: compacted,
             ..Default::default()
         })
@@ -291,10 +293,18 @@ impl Layout {
             return Ok(Vec::new());
         }
         let _guard = self.tag_write_lock.lock().await;
+        // 排他の間はタグの集合が変わらないため、現行の集合は 1 回だけ求める。
+        let live = match self.compute_live_set().await {
+            Ok(live) => live,
+            Err(err) => {
+                self.lock_pending().extend(pending);
+                return Err(err);
+            }
+        };
         let mut collected = Vec::new();
         let mut remaining = pending.into_iter();
         while let Some(released) = remaining.next() {
-            match self.collect_released(&released).await {
+            match self.collect_released(&released, &live).await {
                 Ok(removed) => collected.extend(removed),
                 Err(err) => {
                     let mut pending = self.lock_pending();
@@ -325,6 +335,11 @@ impl Layout {
 
     /// `blobs/sha256/` に残った一時ファイルのうち、`min_age` より古いものを
     /// 削除する。取得中のもの（直近に更新されているもの）には触れない。
+    ///
+    /// 上流が応答を途中で止めたまま `min_age` を超えた取得は、残骸と区別できず
+    /// 削除される。その取得は確定の rename が `NotFound` で失敗するだけで、内容は
+    /// 保存されず壊れもしない（再試行で成功する）。取得の追跡を清掃と共有する設計に
+    /// すると取得経路が複雑になるため、この限界を受け入れている。
     async fn remove_old_temp_files(
         &self,
         min_age: std::time::Duration,
@@ -432,6 +447,7 @@ impl Layout {
         let records = self.access.snapshot();
         let newest = records.last().map(|record| record.digest.clone());
         let mut evicted = Vec::new();
+        let mut first_error = None;
         for record in records {
             if remaining <= target {
                 break;
@@ -448,9 +464,12 @@ impl Layout {
             let removed = match self.unlink_blob(&record.digest).await {
                 Ok(removed) => removed,
                 Err(err) => {
-                    // 消せなかった実体を、索引の外に置き去りにしない。
+                    // 消せなかった実体を、索引の外に置き去りにしない。最古として
+                    // 再登録されるため、ここで止まると次の実行も同じ候補で失敗し、
+                    // 他に消せるものがあっても容量を下げられない。次の候補へ進む。
                     self.access.register_untracked(&record.digest, record.size);
-                    return Err(err);
+                    first_error.get_or_insert(err);
+                    continue;
                 }
             };
             remaining = remaining.saturating_sub(record.size);
@@ -459,7 +478,15 @@ impl Layout {
                 evicted.push(record.digest);
             }
         }
-        Ok(evicted)
+        // 何も退避できず、削除の失敗があった時だけ失敗として返す（進んだ分は有効）。
+        match first_error {
+            Some(err) if evicted.is_empty() => Err(err),
+            Some(err) => {
+                tracing::warn!(%err, "一部の blob を退避できませんでした");
+                Ok(evicted)
+            }
+            None => Ok(evicted),
+        }
     }
 
     /// 記録と実体を削除する。何かを削除したかを返す（元から無ければ `false`）。
@@ -599,9 +626,12 @@ impl Layout {
     /// 限るのはそのため。置き換えられたマニフェストの実体が読めない（既に退避
     /// された・壊れている）場合は、そのマニフェスト自身だけが対象になり、
     /// config・layers は残る（誤って消さない側に倒し、退避に任せる）。
-    async fn collect_released(&self, released: &str) -> Result<Vec<String>, BlobFetchError> {
+    async fn collect_released(
+        &self,
+        released: &str,
+        live: &LiveSet,
+    ) -> Result<Vec<String>, BlobFetchError> {
         let candidates = self.walk(vec![released.to_string()]).await;
-        let live = self.compute_live_set().await?;
         let mut removed = Vec::new();
         for digest in candidates.manifests.iter().chain(candidates.blobs.iter()) {
             if !live.contains(digest) && self.remove_blob(digest).await? {
