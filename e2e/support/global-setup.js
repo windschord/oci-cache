@@ -47,7 +47,9 @@ async function waitFor(url, label, hasExited = () => false) {
   for (let i = 0; i < 100; i++) {
     if (hasExited()) break;
     try {
-      const response = await fetch(url);
+      // 応答を返さない相手（解放したポートを別プロセスが取った等）で待ち続けないよう、
+      // 1 回の確認に期限を付ける。期限切れは下の catch で起動待ちとして扱う。
+      const response = await fetch(url, { signal: AbortSignal.timeout(1000) });
       if (response.status < 500) return;
     } catch (_) {
       // 起動待ち
@@ -155,9 +157,16 @@ module.exports = async function globalSetup() {
       stdio: ["ignore", "pipe", "pipe"],
     });
     const started = child;
+    // 実行できないファイル（EACCES 等）は spawn が非同期に error を出す。listener が
+    // 無いと未処理例外になり後始末（cleanup）が走らないため、起動失敗として扱う。
+    let spawnError = null;
+    started.on("error", (err) => {
+      spawnError = err;
+    });
     started.stdout.on("data", (d) => log.push(String(d)));
     started.stderr.on("data", (d) => log.push(String(d)));
-    const hasExited = () => started.exitCode !== null || started.signalCode !== null;
+    const hasExited = () =>
+      spawnError !== null || started.exitCode !== null || started.signalCode !== null;
 
     const clientUrl = `http://127.0.0.1:${clientPort}`;
     const adminUrl = `http://127.0.0.1:${adminPort}`;
@@ -169,6 +178,11 @@ module.exports = async function globalSetup() {
       process.env.E2E_ADMIN_TOKEN = ADMIN_TOKEN;
       return;
     } catch (err) {
+      if (spawnError !== null) {
+        // 実行ファイル自体を起動できない場合は、別ポートで再試行しても直らない
+        lastError = new Error(`oci-cache を起動できません: ${spawnError.message}`);
+        break;
+      }
       lastError = new Error(`${err.message}（${attempt}/${START_ATTEMPTS} 回目）\n${log.join("")}`);
       await stopChild(started);
     }
