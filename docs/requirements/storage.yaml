@@ -239,6 +239,8 @@ requirements:
       - kind: server-test
         ref: tests/cache.rs::tag_manifest_digest_mismatch_is_not_masked_by_stale_content
       - kind: server-test
+        ref: tests/cache.rs::tag_manifest_with_malformed_digest_header_is_not_treated_as_mismatch
+      - kind: server-test
         ref: tests/cache.rs::tag_manifest_with_matching_digest_header_is_stored_and_served
 
   # --- 保存領域の維持管理（#14） ---

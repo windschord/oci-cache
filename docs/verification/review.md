@@ -5,7 +5,8 @@
 状態が残るため。
 
 対象は REQ-0050 / REQ-0053 / REQ-0055 / REQ-0078 の4件。要求そのものは
-`docs/requirements/platform.yaml` にあり、こちらが正である。
+`docs/requirements/` の YAML（REQ-0050 / 0053 / 0055 は `platform.yaml`、
+REQ-0078 は `routing.yaml`）にあり、こちらが正である。
 
 実施時期はいずれもリリース用のタグを打つ前。REQ-0055 だけは実装の変更が
 入るたびの PR レビューでも見る。

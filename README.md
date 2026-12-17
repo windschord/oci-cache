@@ -65,7 +65,13 @@ GET /v2/library/nginx/manifests/latest
 - **containerd（kubeadm など）**: `/etc/containerd/certs.d/<host>/hosts.toml` で、docker.io / ghcr.io / quay.io のそれぞれに本システムをミラーとして指定できる。このとき containerd が `?ns=<元のレジストリ>` を付けるので、本システムは上流を確定でき、イメージ参照は書き換えない
 - **Docker の containerd image store**: `/etc/docker/certs.d/<host>/hosts.toml` が読まれるとされる。**実機での確認は未了**
 
-`hosts.toml` の例（ghcr.io 用。`/etc/containerd/certs.d/ghcr.io/hosts.toml`）。docker.io・quay.io も同じ形で、`server` だけを変える。
+`hosts.toml` の例（ghcr.io 用。`/etc/containerd/certs.d/ghcr.io/hosts.toml`）。上流ごとにディレクトリ名と `server` が変わる。
+
+| 上流 | ディレクトリ | `server` |
+|---|---|---|
+| docker.io | `certs.d/docker.io/` | `https://registry-1.docker.io`（docker.io 自体ではなく実体のホスト） |
+| ghcr.io | `certs.d/ghcr.io/` | `https://ghcr.io` |
+| quay.io | `certs.d/quay.io/` | `https://quay.io` |
 
 ```toml
 server = "https://ghcr.io"
@@ -73,6 +79,9 @@ server = "https://ghcr.io"
 [host."https://cache.example:5000"]
   capabilities = ["pull", "resolve"]
 ```
+
+- 本システムを TLS なしで待ち受けさせる場合は、`skip_verify` ではなく `http` スキームで書く（`[host."http://cache.example:5000"]`）。`skip_verify` は TLS の証明書検証を省くだけで、HTTP 接続にはならない
+- containerd 1.x では、`/etc/containerd/config.toml` に `[plugins."io.containerd.grpc.v1.cri".registry]` の `config_path = "/etc/containerd/certs.d"` を設定しないと `certs.d` が読まれない。2.x では既定で読まれる版もあるが、バージョンにより必要なため、使う版の文書で確認すること
 
 `capabilities` を pull と resolve に限るのは、本システムが書き込み系を実装しないため（REQ-0031）。
 

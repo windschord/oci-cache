@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use oci_client::errors::{OciDistributionError, OciErrorCode};
+use oci_client::errors::{DigestError, OciDistributionError, OciErrorCode};
 use oci_client::secrets::RegistryAuth;
 use oci_client::{Reference, RegistryOperation};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
@@ -702,6 +702,22 @@ impl ManifestCache {
     }
 }
 
+/// `err` が上流の付けたダイジェストと受信内容の食い違い（REQ-0076）かを判定する。
+///
+/// `DigestError` のうち本当の不一致である `VerificationError` だけを対象にする。
+/// ヘッダの形式不正（`InvalidHeader` / `UnsupportedAlgorithm` / `MissingAlgorithm`）
+/// は「一致しない」ではなく不一致でない誤りで、REQ-0076 の対象外のため、
+/// 従来どおり `Err(err)` 節（stale 可）で扱う。
+fn is_digest_mismatch(err: &BlobFetchError) -> bool {
+    matches!(
+        err,
+        BlobFetchError::Pull {
+            source: OciDistributionError::DigestError(DigestError::VerificationError { .. }),
+            ..
+        }
+    )
+}
+
 /// `err` が認証・認可の拒否（≒非公開化）を表すかを判定する。
 ///
 /// `resolve_auth` 内で検出される `AuthenticationRequired` / `UntrustedRealm`
@@ -717,16 +733,6 @@ impl ManifestCache {
 /// 失敗等も同じ型で返る）ため、`Pull` と同様に `source` の内容で判定する
 /// （CodeRabbit レビュー指摘2回目: 一律に認可拒否と断定すると、本来は
 /// stale で救えたはずの一時的な失敗まで即時エラーにしてしまう）。
-fn is_digest_mismatch(err: &BlobFetchError) -> bool {
-    matches!(
-        err,
-        BlobFetchError::Pull {
-            source: OciDistributionError::DigestError(_),
-            ..
-        }
-    )
-}
-
 fn is_authorization_denial(err: &BlobFetchError) -> bool {
     match err {
         BlobFetchError::AuthenticationRequired { .. } | BlobFetchError::UntrustedRealm { .. } => {

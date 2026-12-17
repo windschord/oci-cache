@@ -85,7 +85,7 @@
 | US-007 | REQ-0073 | 運用者が管理用待ち受けで Web UI を開いた時、システムはキャッシュ済みのイメージとタグの一覧を提示し、選んだタグの拒否と、その解除の操作を提供しなければならない。タグ以外の対象は、運用者が選ぶ操作と分けて提供しなければならない | server-test:tests/access.rs::admin_images_lists_cached_tags, server-test:tests/access.rs::admin_ui_offers_tag_selection | ○ |
 | US-008 | REQ-0024 | 上流レジストリから blob を取得した時、システムは受信した内容から計算したダイジェストが要求したダイジェストと一致しない場合、その内容を保存せず誤りを返さなければならない | test:tests/storage.rs::digest_mismatch_rejects_and_does_not_store | - |
 | US-008 | REQ-0029 | ダイジェストを指定してマニフェストを上流レジストリから取得した時、システムは受信した内容から計算したダイジェストが要求したダイジェストと一致しない場合、その内容を保存せず誤りを返さなければならない | test:tests/storage.rs::manifest_digest_mismatch_rejects_and_does_not_store | - |
-| US-008 | REQ-0076 | タグを指定してマニフェストを上流から取得した時、上流が返した Docker-Content-Digest と、受信内容から計算したダイジェストが一致しない場合、システムはその内容を保存せず誤りを返さなければならない | server-test:tests/cache.rs::tag_manifest_with_mismatched_digest_header_is_rejected_and_not_stored, server-test:tests/cache.rs::tag_manifest_digest_mismatch_is_not_masked_by_stale_content, server-test:tests/cache.rs::tag_manifest_with_matching_digest_header_is_stored_and_served | ○ |
+| US-008 | REQ-0076 | タグを指定してマニフェストを上流から取得した時、上流が返した Docker-Content-Digest と、受信内容から計算したダイジェストが一致しない場合、システムはその内容を保存せず誤りを返さなければならない | server-test:tests/cache.rs::tag_manifest_with_mismatched_digest_header_is_rejected_and_not_stored, server-test:tests/cache.rs::tag_manifest_digest_mismatch_is_not_masked_by_stale_content, server-test:tests/cache.rs::tag_manifest_with_malformed_digest_header_is_not_treated_as_mismatch, server-test:tests/cache.rs::tag_manifest_with_matching_digest_header_is_stored_and_served | ○ |
 | US-009 | REQ-0020 | システムは保存するデータの配置を OCI Image Layout 仕様に準拠させなければならない | test:tests/storage.rs::layout_conforms_to_oci_image_layout | - |
 
 ## ストーリー未紐付けの有効要求

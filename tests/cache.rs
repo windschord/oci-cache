@@ -2596,6 +2596,58 @@ async fn tag_manifest_digest_mismatch_is_not_masked_by_stale_content() {
     assert_eq!(status, axum::http::StatusCode::BAD_GATEWAY);
 }
 
+/// REQ-0076: 形式が不正な `Docker-Content-Digest`（アルゴリズムを欠く等）は
+/// 「ダイジェストの不一致」ではなく不一致でない誤りであり、REQ-0076 の対象外。
+/// 不一致の拒否（検証失敗の誤りは stale にしない）の対象に含めず、従来どおり
+/// 通常の誤りとして扱う。期限切れの後に上流が形式不正のヘッダを返しても、
+/// 保存済みの内容を stale（REQ-0014）で返せることを固定する。
+#[tokio::test]
+async fn tag_manifest_with_malformed_digest_header_is_not_treated_as_mismatch() {
+    let manifest = server_manifest();
+    let upstream = serving_upstream(&manifest, b"x").await;
+    let dir = tempdir().unwrap();
+    let app = build_router_shared(server_state(
+        dir.path(),
+        &upstream.uri(),
+        Some(Duration::ZERO),
+    ));
+    let uri = format!("/v2/{SERVER_REPO}/manifests/latest");
+    let (status, _, _) = server_get(&app, &uri).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+
+    // 期限切れの後、上流が形式不正のダイジェストを付けて返すようになる
+    upstream.reset().await;
+    for (route, body) in [
+        ("/v2/".to_string(), String::new()),
+        (format!("/v2/{SERVER_REPO}/tags/list"), "{}".to_string()),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(route))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .mount(&upstream)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path(format!("/v2/{SERVER_REPO}/manifests/latest")))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(manifest.clone())
+                .insert_header("Docker-Content-Digest", "garbage"),
+        )
+        .mount(&upstream)
+        .await;
+    let (status, headers, body) = server_get(&app, &uri).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "502 になってはならない");
+    assert_eq!(body, manifest);
+    assert!(
+        headers
+            .get("Warning")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|w| w.contains("110")),
+        "stale として返される: {headers:?}"
+    );
+}
+
 /// REQ-0076: 一致する `Docker-Content-Digest` なら通常どおり保存・配信する。
 #[tokio::test]
 async fn tag_manifest_with_matching_digest_header_is_stored_and_served() {
