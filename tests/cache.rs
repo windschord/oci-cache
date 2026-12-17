@@ -2085,8 +2085,8 @@ async fn expired_tag_manifest_is_not_served_when_made_private_even_if_credential
     let result = cache.get(&credentialed, repository, &reference).await;
 
     assert!(
-        result.is_err(),
-        "非公開化後も保存済みを配信している: {:?}",
+        matches!(result, Err(BlobFetchError::AuthenticationRequired { .. })),
+        "非公開化後も保存済みを配信している、または別の失敗: {:?}",
         result.map(|response| response.stale)
     );
     // 匿名では取れないと判定した時点で止まり、認証情報を使った HEAD / GET を送らない
@@ -2098,6 +2098,202 @@ async fn expired_tag_manifest_is_not_served_when_made_private_even_if_credential
             "{http_method} を送っている"
         );
     }
+}
+
+/// REQ-0013: 期限切れのタグの再検証で、ダイジェスト確認の前の匿名アクセス確認が
+/// 拒否（403）され、続く `GET` 側の確認が一時障害（429）になっても、保存済みの
+/// 内容を stale として返さない。拒否を捨てて `GET` へ進むと、2 回目の確認の
+/// 一時障害が stale 応答への道を開き、非公開化された内容を配信してしまう。
+/// 不透明トークン（JWT でない）の上流で、確認が実際の匿名 `HEAD` になる経路。
+#[tokio::test]
+async fn expired_tag_manifest_is_not_served_stale_when_denial_is_followed_by_throttling() {
+    let manifest = server_manifest();
+    let upstream = MockServer::start().await;
+    let realm = format!("{}/token", upstream.uri());
+    let manifest_path = format!("/v2/{SERVER_REPO}/manifests/latest");
+    let mount_common = || async {
+        Mock::given(method("GET"))
+            .and(path("/v2/"))
+            .respond_with(ResponseTemplate::new(401).insert_header(
+                "WWW-Authenticate",
+                format!(r#"Bearer realm="{realm}",service="registry.docker.io""#),
+            ))
+            .mount(&upstream)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/token"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"token": "opaque-token"})),
+            )
+            .mount(&upstream)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/v2/{SERVER_REPO}/tags/list")))
+            .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+            .mount(&upstream)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(manifest_path.clone()))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(manifest.clone()))
+            .mount(&upstream)
+            .await;
+    };
+    // 公開状態: 匿名確認の HEAD は 200
+    mount_common().await;
+    Mock::given(method("HEAD"))
+        .and(path(manifest_path.clone()))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Docker-Content-Digest", digest_of(&manifest).as_str()),
+        )
+        .mount(&upstream)
+        .await;
+    let dir = tempdir().unwrap();
+    let (app, uri) = expired_tag_server(&upstream, dir.path()).await;
+
+    // 非公開化: 匿名確認の HEAD が 1 回目は 403、2 回目以降は 429
+    upstream.reset().await;
+    mount_common().await;
+    Mock::given(method("HEAD"))
+        .and(path(manifest_path.clone()))
+        .respond_with(ResponseTemplate::new(403))
+        .up_to_n_times(1)
+        .mount(&upstream)
+        .await;
+    Mock::given(method("HEAD"))
+        .and(path(manifest_path))
+        .respond_with(ResponseTemplate::new(429))
+        .mount(&upstream)
+        .await;
+
+    let (status, headers, body) = server_get(&app, &uri).await;
+    assert_ne!(
+        status,
+        axum::http::StatusCode::OK,
+        "非公開化後も保存済みを配信している: {headers:?}"
+    );
+    assert_ne!(body, manifest);
+}
+
+/// 上流が到達不能と判定された後の再取得は `HEAD` を省いて `GET` だけにする。
+/// 外側の期限（`probe_timeout`）に遅い `HEAD` が含まれると、`GET` の時間が
+/// 無くなって、取れたはずの内容の代わりに stale を返してしまう。
+#[tokio::test]
+async fn refetch_after_unreachable_skips_slow_head_and_uses_get() {
+    let old_manifest = server_manifest();
+    let upstream = serving_upstream(&old_manifest, b"x").await;
+    let dir = tempdir().unwrap();
+    let (app, uri) = expired_tag_server(&upstream, dir.path()).await;
+
+    // 存在確認は 503（到達不能の判定）。HEAD は遅く（ダイジェストは保存済みと一致）、
+    // GET は即座に新しい内容を返す
+    let new_manifest = String::from_utf8(old_manifest.clone())
+        .unwrap()
+        .replace(
+            "\"layers\":[]",
+            "\"layers\":[],\"annotations\":{\"v\":\"2\"}",
+        )
+        .into_bytes();
+    assert_ne!(new_manifest, old_manifest);
+    upstream.reset().await;
+    Mock::given(method("GET"))
+        .and(path(format!("/v2/{SERVER_REPO}/tags/list")))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&upstream)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v2/"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&upstream)
+        .await;
+    Mock::given(method("HEAD"))
+        .and(path(format!("/v2/{SERVER_REPO}/manifests/latest")))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Docker-Content-Digest", digest_of(&old_manifest).as_str())
+                .set_delay(Duration::from_secs(10)),
+        )
+        .mount(&upstream)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/v2/{SERVER_REPO}/manifests/latest")))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(new_manifest.clone()))
+        .mount(&upstream)
+        .await;
+
+    let (status, headers, body) = server_get(&app, &uri).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(body, new_manifest, "GET の結果ではなく stale を返している");
+    assert!(headers.get("warning").is_none(), "{headers:?}");
+    assert_eq!(manifest_head_and_get_counts(&upstream).await.0, 0);
+}
+
+/// REQ-0017: `HEAD` の待ち中に強制再取得が新しいダイジェストを保存した時、
+/// `HEAD` 前に読んだ古いダイジェストで状態を書き戻さず、現在のタグの内容を返す。
+#[tokio::test]
+async fn head_match_does_not_overwrite_digest_stored_by_concurrent_force_refresh() {
+    let old_manifest = server_manifest();
+    let upstream = serving_upstream(&old_manifest, b"x").await;
+    let dir = tempdir().unwrap();
+    let cache = Arc::new(ManifestCache::with_tag_ttl(
+        dir.path(),
+        OciBlobSource::new(),
+        Duration::from_millis(50),
+    ));
+    let docker = Upstream::new("docker.io", upstream.uri());
+    let reference = ManifestReference::Tag("latest".to_string());
+    let first = cache.get(&docker, SERVER_REPO, &reference).await.unwrap();
+    assert_eq!(first.content, old_manifest);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let new_manifest = String::from_utf8(old_manifest.clone())
+        .unwrap()
+        .replace(
+            "\"layers\":[]",
+            "\"layers\":[],\"annotations\":{\"v\":\"2\"}",
+        )
+        .into_bytes();
+    upstream.reset().await;
+    for route in ["/v2/".to_string()] {
+        Mock::given(method("GET"))
+            .and(path(route))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&upstream)
+            .await;
+    }
+    // HEAD は古いダイジェストを遅れて返す。GET は新しい内容を返す
+    Mock::given(method("HEAD"))
+        .and(path(format!("/v2/{SERVER_REPO}/manifests/latest")))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Docker-Content-Digest", digest_of(&old_manifest).as_str())
+                .set_delay(Duration::from_millis(800)),
+        )
+        .mount(&upstream)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/v2/{SERVER_REPO}/manifests/latest")))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(new_manifest.clone()))
+        .mount(&upstream)
+        .await;
+
+    let revalidating = {
+        let (cache, docker, reference) = (Arc::clone(&cache), docker.clone(), reference.clone());
+        tokio::spawn(async move { cache.get(&docker, SERVER_REPO, &reference).await })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let forced = cache
+        .force_refresh(&docker, SERVER_REPO, "latest")
+        .await
+        .unwrap();
+    assert_eq!(forced.content, new_manifest);
+
+    let revalidated = revalidating.await.unwrap().unwrap();
+    assert_eq!(
+        revalidated.content, new_manifest,
+        "強制再取得の後に古い内容へ巻き戻している"
+    );
 }
 
 /// REQ-0014 / REQ-0013 の趣旨: 有効期間を過ぎたタグ参照が、上流の認可の拒否
