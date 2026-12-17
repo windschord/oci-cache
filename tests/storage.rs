@@ -1479,3 +1479,42 @@ async fn housekeeping_runs_the_other_steps_when_collection_fails() {
         "回収の失敗で、古い一時ファイルの削除が飛ばされた"
     );
 }
+
+/// REQ-0074（Opus 指摘）: 削除が全体的に失敗した周期でも、参照の順序は失われない。
+/// 復旧後の退避は、失敗の前と同じく古い順に消す。
+#[tokio::test]
+async fn failed_eviction_keeps_the_reference_order() {
+    let root = tempdir().unwrap();
+    let layout = Layout::new(root.path(), Some(1000)).unwrap();
+    let mut blobs = Vec::new();
+    for i in 0..5u8 {
+        let content = vec![i; 250];
+        let digest = digest_of(&content);
+        layout.store_blob(&digest, &content).await.unwrap();
+        blobs.push((digest, content));
+    }
+    let path_of = |digest: &str| {
+        root.path()
+            .join("blobs/sha256")
+            .join(digest.trim_start_matches("sha256:"))
+    };
+    // 最新の 1 件（退避しない）以外の全てを、unlink できないものにする
+    for (digest, _) in &blobs[..4] {
+        std::fs::remove_file(path_of(digest)).unwrap();
+        std::fs::create_dir(path_of(digest)).unwrap();
+    }
+    assert!(layout.run_maintenance_once().await.is_err());
+
+    // 復旧する
+    for (digest, content) in &blobs[..4] {
+        std::fs::remove_dir(path_of(digest)).unwrap();
+        std::fs::write(path_of(digest), content).unwrap();
+    }
+    let report = layout.run_maintenance_once().await.unwrap();
+
+    let oldest_two: Vec<String> = blobs[..2]
+        .iter()
+        .map(|(digest, _)| digest.clone())
+        .collect();
+    assert_eq!(report.evicted, oldest_two);
+}

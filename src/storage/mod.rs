@@ -464,10 +464,11 @@ impl Layout {
             let removed = match self.unlink_blob(&record.digest).await {
                 Ok(removed) => removed,
                 Err(err) => {
-                    // 消せなかった実体を、索引の外に置き去りにしない。最古として
-                    // 再登録されるため、ここで止まると次の実行も同じ候補で失敗し、
-                    // 他に消せるものがあっても容量を下げられない。次の候補へ進む。
-                    self.access.register_untracked(&record.digest, record.size);
+                    // 消せなかった実体を、索引の外に置き去りにしない。元の連番のまま
+                    // 戻すので、失敗が続いても参照の順序は失われない。ここで止まると
+                    // 次の実行も同じ候補で失敗し、他に消せるものがあっても容量を
+                    // 下げられないため、次の候補へ進む。
+                    self.access.restore(&record.digest, record.size, record.seq);
                     first_error.get_or_insert(err);
                     continue;
                 }
@@ -633,7 +634,9 @@ impl Layout {
     ) -> Result<Vec<String>, BlobFetchError> {
         let candidates = self.walk(vec![released.to_string()]).await;
         let mut removed = Vec::new();
-        for digest in candidates.manifests.iter().chain(candidates.blobs.iter()) {
+        // 葉（config・layers）を先に、マニフェストを後に消す。途中で失敗して
+        // 再試行する時に、マニフェストが残っていれば参照先をもう一度辿れる。
+        for digest in candidates.blobs.iter().chain(candidates.manifests.iter()) {
             if !live.contains(digest) && self.remove_blob(digest).await? {
                 removed.push(digest.clone());
             }

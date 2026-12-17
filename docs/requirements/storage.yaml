@@ -272,6 +272,8 @@ requirements:
       - kind: test
         ref: tests/storage.rs::housekeeping_runs_the_other_steps_when_collection_fails
       - kind: test
+        ref: tests/storage.rs::failed_eviction_keeps_the_reference_order
+      - kind: test
         ref: tests/storage.rs::background_maintenance_evicts_when_capacity_is_exceeded
       - kind: test
         ref: tests/storage.rs::background_maintenance_evicts_periodically_without_notification
