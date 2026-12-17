@@ -30,8 +30,13 @@ const ROUTING_TABLE: TableDefinition<&str, &str> = TableDefinition::new("routing
 /// ルーティングメモを記録した時の設定順序の指紋など、単独の値。
 const META_TABLE: TableDefinition<&str, &str> = TableDefinition::new("meta");
 const ROUTING_FINGERPRINT_KEY: &str = "routing_order_fingerprint";
-/// タグの再検証状態（REQ-0080）。`上流 NUL リポジトリ NUL タグ` → (ダイジェスト, 最終再検証の UNIX 時刻（秒）)。
-const TAG_TABLE: TableDefinition<&str, (&str, u64)> = TableDefinition::new("tag_state");
+/// タグの再検証状態（REQ-0080）。`上流 NUL リポジトリ NUL タグ` → (ダイジェスト, 最終再検証の UNIX 時刻（ミリ秒）)。
+///
+/// 秒で保存していた旧形式の表（`tag_state`）とは名前を分けてある。同じ名前で
+/// 単位だけ変えると、旧い値をミリ秒として読んでしまい、誤って「大昔」に解釈する。
+const TAG_TABLE: TableDefinition<&str, (&str, u64)> = TableDefinition::new("tag_state_ms");
+/// 旧形式（秒）の表。起動時に捨てる（期限切れ扱いで再検証される）。
+const LEGACY_TAG_TABLE: TableDefinition<&str, (&str, u64)> = TableDefinition::new("tag_state");
 
 /// 永続化されたタグの再検証状態の 1 件。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,8 +45,8 @@ pub struct StoredTagState {
     pub repository: String,
     pub tag: String,
     pub digest: String,
-    /// 最終再検証の時刻（UNIX 時刻・秒。壁時計）。
-    pub fetched_at_unix: u64,
+    /// 最終再検証の時刻（UNIX 時刻・ミリ秒。壁時計）。
+    pub fetched_at_unix_ms: u64,
 }
 
 /// 永続化されたルーティングメモ。
@@ -166,6 +171,8 @@ impl AccessIndex {
             write_txn.open_table(META_TABLE)?;
             write_txn.open_table(TAG_TABLE)?;
         }
+        // 秒で保存していた旧形式の表は読み捨てる。
+        write_txn.delete_table(LEGACY_TAG_TABLE)?;
         write_txn.commit()?;
 
         let read_txn = db.begin_read()?;
@@ -310,8 +317,20 @@ impl AccessIndex {
         state.routing_fingerprint = Some(fingerprint.to_string());
     }
 
+    /// タグの再検証状態を全て破棄する（接続先の設定が変わった時。REQ-0080）。
+    /// 次の `flush` で永続化する。
+    pub fn reset_tags(&self) {
+        let mut state = self.lock();
+        state.tags.clear = true;
+        state.tags.ops.clear();
+    }
+
     /// 永続化されたタグの再検証状態を全件読む（起動時に 1 回、REQ-0080）。
+    /// 全消去が未反映なら、表に残っている内容は破棄済みとして空を返す。
     pub fn load_tag_states(&self) -> Result<Vec<StoredTagState>, redb::Error> {
+        if self.lock().tags.clear {
+            return Ok(Vec::new());
+        }
         let db = self
             .db
             .read()
@@ -327,13 +346,13 @@ impl AccessIndex {
             else {
                 continue;
             };
-            let (digest, fetched_at_unix) = value.value();
+            let (digest, fetched_at_unix_ms) = value.value();
             states.push(StoredTagState {
                 upstream: upstream.to_string(),
                 repository: repository.to_string(),
                 tag: tag.to_string(),
                 digest: digest.to_string(),
-                fetched_at_unix,
+                fetched_at_unix_ms,
             });
         }
         Ok(states)
@@ -343,7 +362,7 @@ impl AccessIndex {
     pub fn record_tag_state(&self, state: &StoredTagState) {
         self.lock().tags.ops.insert(
             tag_key(&state.upstream, &state.repository, &state.tag),
-            Some((state.digest.clone(), state.fetched_at_unix)),
+            Some((state.digest.clone(), state.fetched_at_unix_ms)),
         );
     }
 
@@ -443,6 +462,9 @@ impl AccessIndex {
                     meta.insert(ROUTING_FINGERPRINT_KEY, fingerprint.as_str())?;
                 }
                 let mut tag_table = write_txn.open_table(TAG_TABLE)?;
+                if tags.clear {
+                    tag_table.retain(|_, _| false)?;
+                }
                 for (key, value) in &tags.ops {
                     match value {
                         Some((digest, fetched_at)) => {

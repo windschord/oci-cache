@@ -957,6 +957,39 @@ async fn routing_memo_is_discarded_on_restart_when_upstream_order_changed() {
     assert_eq!(manifest_requests(&docker_server, repo, "v2").await, 0);
 }
 
+/// REQ-0079 / REQ-0058: 上流の id と順序が同じでも、再起動で接続先（`base_url`）が
+/// 変わっていれば、旧い接続先で記録したメモは使わず、新しい接続先を探索する。
+#[tokio::test]
+async fn routing_memo_is_discarded_on_restart_when_upstream_base_url_changed() {
+    let (docker, docker_server) = spawn_upstream("docker.io").await;
+    let (ghcr, ghcr_server) = spawn_upstream("ghcr.io").await;
+    let repo = "acme/tool";
+    register_not_found(&docker_server, repo).await;
+    serve_repository(&ghcr_server, repo).await;
+    let root = tempfile::tempdir().unwrap();
+
+    {
+        let state = restart_state(vec![docker, ghcr], root.path());
+        let app = oci_cache::server::build_router_shared(state.clone());
+        assert_eq!(get_manifest(&app, repo, "latest").await, StatusCode::OK);
+        state.layout().flush_access().await.unwrap();
+    }
+
+    // id と順序はそのままで、ghcr.io の接続先だけ別のサーバに替える。
+    // 記録（ghcr.io）が使われていれば docker.io は探索されない。
+    let (docker, docker_server) = spawn_upstream("docker.io").await;
+    let (ghcr, ghcr_server) = spawn_upstream("ghcr.io").await;
+    register_not_found(&docker_server, repo).await;
+    serve_repository(&ghcr_server, repo).await;
+    let state = restart_state(vec![docker, ghcr], root.path());
+    let app = oci_cache::server::build_router_shared(state);
+    assert_eq!(get_manifest(&app, repo, "v2").await, StatusCode::OK);
+    assert!(
+        !docker_server.received_requests().await.unwrap().is_empty(),
+        "接続先が変わったのに、旧い記録のまま探索していない"
+    );
+}
+
 /// REQ-0079 / REQ-0056: 破棄した記録は、再起動後に復活しない。古い世代からの
 /// 書き込みは永続側にも反映しない。
 #[test]

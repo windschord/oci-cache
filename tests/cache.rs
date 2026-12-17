@@ -2963,7 +2963,7 @@ async fn tag_state_saved_in_the_future_is_not_trusted_after_restart() {
         let mut states = index.load_tag_states().unwrap();
         assert_eq!(states.len(), 1, "再検証状態が永続化されていない");
         let mut state = states.remove(0);
-        state.fetched_at_unix += 24 * 60 * 60;
+        state.fetched_at_unix_ms += 24 * 60 * 60 * 1000;
         index.record_tag_state(&state);
         index.flush().unwrap();
     }
@@ -2995,7 +2995,7 @@ async fn tag_state_saved_in_the_future_is_served_stale_when_upstream_is_down() {
     {
         let index = oci_cache::storage::AccessIndex::open(dir.path().join("index.redb")).unwrap();
         let mut state = index.load_tag_states().unwrap().remove(0);
-        state.fetched_at_unix += 24 * 60 * 60;
+        state.fetched_at_unix_ms += 24 * 60 * 60 * 1000;
         index.record_tag_state(&state);
         index.flush().unwrap();
     }
@@ -3012,6 +3012,64 @@ async fn tag_state_saved_in_the_future_is_served_stale_when_upstream_is_down() {
             .and_then(|value| value.to_str().ok())
             .is_some_and(|value| value.starts_with("110")),
         "未来の時刻の状態が stale として返されていない: {headers:?}"
+    );
+}
+
+/// REQ-0080: 上流の id と順序が同じでも接続先（`base_url`）が変わっていれば、
+/// 旧い接続先で確かめたタグの再検証状態は使わず、新しい接続先へ問い合わせる。
+#[tokio::test]
+async fn tag_state_is_discarded_on_restart_when_upstream_base_url_changed() {
+    let manifest = server_manifest();
+    let old_upstream = serving_upstream(&manifest, b"x").await;
+    let dir = tempdir().unwrap();
+    first_run_fetching_latest(dir.path(), &old_upstream, &manifest).await;
+
+    // 同じ id・同じ順序で、接続先だけ別のサーバへ差し替えて再起動する。
+    let new_upstream = serving_upstream(&manifest, b"x").await;
+    let app = build_router_shared(server_state(dir.path(), &new_upstream.uri(), None));
+    let (status, _, body) = server_get(&app, &format!("/v2/{SERVER_REPO}/manifests/latest")).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(body, manifest);
+    let asked = new_upstream
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .any(|request| request.url.path() == format!("/v2/{SERVER_REPO}/manifests/latest"));
+    assert!(
+        asked,
+        "旧い接続先で検証した状態を新しい接続先でも使っている"
+    );
+}
+
+/// REQ-0080: 秒で保存していた旧形式の値は誤って解釈せず読み捨てる。
+#[tokio::test]
+async fn legacy_second_based_tag_state_is_ignored() {
+    let manifest = server_manifest();
+    let upstream = serving_upstream(&manifest, b"x").await;
+    let dir = tempdir().unwrap();
+    first_run_fetching_latest(dir.path(), &upstream, &manifest).await;
+    {
+        let db = redb::Database::create(dir.path().join("index.redb")).unwrap();
+        let txn = db.begin_write().unwrap();
+        {
+            let legacy: redb::TableDefinition<&str, (&str, u64)> =
+                redb::TableDefinition::new("tag_state");
+            let mut table = txn.open_table(legacy).unwrap();
+            table
+                .insert("a\0b\0c", ("sha256:x", 1_700_000_000u64))
+                .unwrap();
+        }
+        txn.commit().unwrap();
+    }
+    let index = oci_cache::storage::AccessIndex::open(dir.path().join("index.redb")).unwrap();
+    assert!(
+        index
+            .load_tag_states()
+            .unwrap()
+            .iter()
+            .all(|state| state.digest != "sha256:x"),
+        "旧形式の値を読み込んでいる"
     );
 }
 

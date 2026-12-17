@@ -1261,7 +1261,7 @@ fn index_compaction_keeps_routing_memo_and_tag_state() {
         repository: "acme/tool".to_string(),
         tag: "latest".to_string(),
         digest: digest_of(b"manifest"),
-        fetched_at_unix: 1_700_000_000,
+        fetched_at_unix_ms: 1_700_000_000_123,
     });
     for i in 0..5_000 {
         index.touch(&format!("sha256:{i:064x}"), 1);
@@ -1285,7 +1285,7 @@ fn index_compaction_keeps_routing_memo_and_tag_state() {
     let tags = index.load_tag_states().unwrap();
     assert_eq!(tags.len(), 1);
     assert_eq!(tags[0].tag, "latest");
-    assert_eq!(tags[0].fetched_at_unix, 1_700_000_000);
+    assert_eq!(tags[0].fetched_at_unix_ms, 1_700_000_000_123);
 }
 
 /// REQ-0027: 設定ファイルの `[storage] capacity` が、保存領域の上限として

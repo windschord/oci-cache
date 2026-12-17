@@ -342,13 +342,13 @@ impl ManifestCache {
     pub fn with_persistence(mut self, index: Arc<AccessIndex>) -> Self {
         match index.load_tag_states() {
             Ok(stored) => {
-                let now_unix = unix_now();
+                let now_unix_ms = unix_now_ms();
                 let now = tokio::time::Instant::now();
                 let mut states = self.tag_state.lock().unwrap();
                 for item in stored {
-                    let fetched_at = now_unix
-                        .checked_sub(item.fetched_at_unix)
-                        .and_then(|elapsed| now.checked_sub(Duration::from_secs(elapsed)));
+                    let fetched_at = now_unix_ms
+                        .checked_sub(item.fetched_at_unix_ms)
+                        .and_then(|elapsed| now.checked_sub(Duration::from_millis(elapsed)));
                     states.insert(
                         (item.upstream, item.repository, item.tag),
                         TagState {
@@ -388,9 +388,10 @@ impl ManifestCache {
             // `fetched_at` は `Instant`。壁時計へは、現在との差を引いて直す。
             // 時刻が不明（期限切れ扱い）の状態は 0（UNIX 時刻の起点）で保存し、
             // 読み込み時にも期限切れへ戻る。
-            let fetched_at_unix = state.fetched_at.map_or(0, |fetched_at| {
+            let fetched_at_unix_ms = state.fetched_at.map_or(0, |fetched_at| {
                 let age = tokio::time::Instant::now().saturating_duration_since(fetched_at);
-                unix_now().saturating_sub(age.as_secs())
+                let age_ms = u64::try_from(age.as_millis()).unwrap_or(u64::MAX);
+                unix_now_ms().saturating_sub(age_ms)
             });
             let (upstream, repository, tag) = key.clone();
             index.record_tag_state(&StoredTagState {
@@ -398,7 +399,7 @@ impl ManifestCache {
                 repository,
                 tag,
                 digest: state.digest.clone(),
-                fetched_at_unix,
+                fetched_at_unix_ms,
             });
         }
         tag_state.insert(key, state);
@@ -836,11 +837,14 @@ impl ManifestCache {
     }
 }
 
-/// 現在の UNIX 時刻（秒）。再検証状態の永続化に使う（REQ-0080）。
-fn unix_now() -> u64 {
+/// 現在の UNIX 時刻（ミリ秒）。再検証状態の永続化に使う（REQ-0080）。
+/// 秒単位だと復元時に有効期間が最大 1 秒ずれるため、ミリ秒で持つ。
+fn unix_now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_secs())
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        })
 }
 
 /// `err` が上流の付けたダイジェストと受信内容の食い違い（REQ-0076）かを判定する。

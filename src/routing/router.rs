@@ -52,7 +52,7 @@ where
     /// （REQ-0058）。破棄しないと、REQ-0007 が定める「設定順序が最も先で
     /// ある上流を返す」が新しい順序の下では満たされなくなる。
     pub fn new(config: RoutingConfig, probe: P, memo: M) -> Self {
-        let fingerprint = order_fingerprint(&config.upstreams);
+        let fingerprint = config.fingerprint();
         let generation = memo.activate_order(&fingerprint);
         Self {
             config,
@@ -198,12 +198,4 @@ where
         // REQ-0057: 待ち時間を超えたら失敗として扱う
         .unwrap_or(ProbeOutcome::Unreachable)
     }
-}
-
-fn order_fingerprint(upstreams: &[Upstream]) -> String {
-    upstreams
-        .iter()
-        .map(|upstream| upstream.id.as_str())
-        .collect::<Vec<_>>()
-        .join("\u{0}")
 }

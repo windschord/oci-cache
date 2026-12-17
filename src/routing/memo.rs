@@ -130,6 +130,9 @@ impl RoutingMemoStore for InMemoryRoutingMemo {
             if let Some(index) = &self.persist {
                 // REQ-0058 / REQ-0079: 設定順序が変わっていれば、永続側も破棄する。
                 index.reset_routes(fingerprint);
+                // 接続先が変わった以上、旧い接続先で確かめたタグの再検証状態も
+                // 信用しない（REQ-0080）。
+                index.reset_tags();
             }
         }
         inner.generation
