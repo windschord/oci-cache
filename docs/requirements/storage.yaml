@@ -235,7 +235,38 @@ requirements:
       decided_at: 2026-12-15
       alternatives_rejected:
         - 要求の処理の中で毎回、退避と回収を同期的に行う
+    measures:
+      - subject: storage.maintenance.flush_interval
+        op: "=="
+        value: 30
+        unit: s
+      - subject: storage.maintenance.evict_interval
+        op: "=="
+        value: 60
+        unit: s
+      - subject: storage.maintenance.housekeeping_interval
+        op: "=="
+        value: 6
+        unit: h
+      - subject: storage.maintenance.notification_min_gap
+        op: "=="
+        value: 10
+        unit: s
+      - subject: storage.eviction.low_watermark
+        op: "=="
+        value: 90
+        unit: percent
+      - subject: storage.temp_file.stale_age
+        op: "=="
+        value: 60
+        unit: min
     verification:
+      - kind: test
+        ref: tests/storage.rs::maintenance_default_schedule_matches_the_requirement
+      - kind: test
+        ref: tests/storage.rs::eviction_stops_exactly_at_ninety_percent_of_capacity
+      - kind: test
+        ref: tests/storage.rs::temp_files_become_stale_after_one_hour
       - kind: test
         ref: tests/storage.rs::background_maintenance_evicts_when_capacity_is_exceeded
       - kind: test
