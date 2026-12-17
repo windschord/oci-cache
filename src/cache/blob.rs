@@ -398,6 +398,50 @@ impl OciBlobSource {
         }
     }
 
+    /// タグ参照マニフェストの再検証用に、`HEAD` で `Docker-Content-Digest` だけを
+    /// 取得する（REQ-0011 / US-004）。Docker Hub は manifests への `HEAD` を
+    /// pull の回数制限に数えないため、`GET` の前にこれで済ませられれば回数制限を
+    /// 消費しない。
+    ///
+    /// 成功してダイジェストが得られた時だけ `Some` を返す。拒否（401/403）・不存在・
+    /// `HEAD` 非対応（405 等）・ヘッダ欠落・通信失敗はすべて `None` にして、
+    /// 呼び出し側に `GET` で取り直させる。判断を `GET` の結果に一本化することで、
+    /// 認可拒否や stale 応答の扱い（非公開化を stale で迂回させない）を既存の
+    /// 取得処理から変えない。`auth` は `resolve_auth` が返したもの（匿名アクセスの
+    /// 確認を通過済み）。
+    pub(crate) async fn head_manifest_digest(
+        &self,
+        upstream: &Upstream,
+        repository: &str,
+        tag: &str,
+        auth: &RegistryAuth,
+        accept: &[&str],
+    ) -> Option<String> {
+        let url = format!("{}/v2/{repository}/manifests/{tag}", upstream.base_url);
+        let mut request = self
+            .probe_client
+            .head(&url)
+            .header(reqwest::header::ACCEPT, accept.join(","))
+            .timeout(ANONYMOUS_ACCESS_PROBE_TIMEOUT);
+        if let RegistryAuth::Bearer(token) = auth {
+            request = request.bearer_auth(token);
+        }
+        let response = request.send().await.ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        let digest = response
+            .headers()
+            .get("docker-content-digest")?
+            .to_str()
+            .ok()?
+            .trim();
+        // 保存済みのダイジェストと文字列で比べるだけだが、不正な値は一致しても
+        // 意味が無いので形式を確かめる（`sha256:` + 64 桁の16進のみ受け入れる）。
+        let hex = digest.strip_prefix("sha256:")?;
+        (hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then(|| digest.to_string())
+    }
+
     /// 匿名トークンで、取得しようとしている対象（`object_path`）へ実際に
     /// 到達できるかを `HEAD` で確認する。`GET` ではなく `HEAD` を使うのは
     /// 本文を転送せずに済むうえ、ghcr.io は `GET` にだけリダイレクト
