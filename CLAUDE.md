@@ -98,6 +98,14 @@ tests/platform.rs     REQ-0050 〜 0055
 tests/access.rs       REQ-0060 〜 0073
 ```
 
+#### 検証手段の種別（部品の単体テストとサーバ経由のテストを区別する）
+
+`traceability.md` の「検証手段が定義された有効要求」は、テスト名が登録されていることしか示さない。部品（`BlobCache` / `ManifestCache` / `Layout` など）を直接呼ぶテストだけが Green でも、配信経路（`build_router` / `build_router_shared`）に結線されていないことがある（#13 / #14 で US-004 / US-005 がこれで満たされていなかった）。
+
+- 要求がクライアントから見える振る舞いなら、`verification` に **`kind: server-test`** でサーバ経由のテストを登録する。部品の単体テストは従来どおり `kind: test`
+- `server-test` が指すテストは、関数本体（または同じファイルの補助関数経由）で `build_router` 系を通っていなければならない。`validate --check-tests` が `E-NOT-SERVER-ROUTED` で検査する
+- `traceability.md` の「サーバ経由」列と「サーバ経由の検証がない有効な機能要求」で、結線が未確認の要求を一覧できる。新しい機能要求を足したら、この一覧に残さない（設定の既定値など、サーバを通す意味がないものは理由を PR 本文に書く）
+
 テストを実装したら `validate --check-tests` が通るようになる。全テストが揃った時点で `.github/workflows/req-lint.yml` の `--check-tests` を有効化する。
 
 ## 設計上の要点

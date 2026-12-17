@@ -39,7 +39,10 @@ REQ_TYPES = {"functional", "quality", "constraint"}
 REQ_STATUS = {"draft", "active", "deprecated", "superseded"}
 REQ_PRIORITY = {"must", "should", "could", "wont"}
 STORY_STATUS = {"draft", "active", "done", "dropped"}
-VERIFY_KINDS = {"test", "manual", "review", "metric"}
+# server-test: サーバ（build_router 系）の経路を実際に通るテスト。部品を直接呼ぶ test と区別する（Issue #20）
+SERVER_TEST_KIND = "server-test"
+VERIFY_KINDS = {"test", SERVER_TEST_KIND, "manual", "review", "metric"}
+SERVER_ENTRY_MARK = "build_router"  # サーバ経由とみなす関数名の目印（build_router / build_router_shared）
 OPS = {"<", "<=", ">", ">=", "==", "!="}
 
 LIVE_STATUS = {"draft", "active"}  # 生きている要求
@@ -744,6 +747,42 @@ def check_duplicates(reg: Registry) -> list[dict]:
     return out
 
 
+# --------------------------------------------------------------------------
+# サーバ経路の検査（server-test）
+# --------------------------------------------------------------------------
+
+_RUST_FN_RE = re.compile(r"^(?:pub\s+)?(?:async\s+)?fn\s+([A-Za-z0-9_]+)", re.M)
+
+
+def _rust_fn_bodies(text: str) -> dict[str, str]:
+    """列0から始まる Rust 関数の本体を名前ごとに返す（rustfmt 済みで閉じ括弧が列0にある前提）."""
+    bodies: dict[str, str] = {}
+    for m in _RUST_FN_RE.finditer(text):
+        end = text.find("\n}", m.end())
+        bodies[m.group(1)] = text[m.start(): end if end >= 0 else len(text)]
+    return bodies
+
+
+def server_routed_tests(path: Path) -> dict[str, bool]:
+    """テストファイル内の各関数が、サーバ経路を通るかを返す.
+
+    関数本体が build_router 系を呼ぶか、同じファイルの補助関数（それ自身が到達するもの）を
+    呼ぶ場合に真とする。補助関数は固定点まで辿る。
+    """
+    bodies = _rust_fn_bodies(path.read_text(encoding="utf-8"))
+    routed = {n for n, b in bodies.items() if SERVER_ENTRY_MARK in b}
+    changed = True
+    while changed:
+        changed = False
+        for n, b in bodies.items():
+            if n in routed:
+                continue
+            if any(re.search(rf"\b{re.escape(h)}\s*\(", b) for h in routed):
+                routed.add(n)
+                changed = True
+    return {n: n in routed for n in bodies}
+
+
 def check_coverage(reg: Registry, check_tests: bool, repo_root: Path) -> list[dict]:
     """テスト条件＝要求とユーザーストーリーが満たされること、を担保する検査."""
     out = []
@@ -760,13 +799,25 @@ def check_coverage(reg: Registry, check_tests: bool, repo_root: Path) -> list[di
                                "どのユーザーストーリーにも紐付いていない機能要求です"))
         if check_tests:
             for v in r.get("verification") or []:
-                if not isinstance(v, dict) or v.get("kind") != "test":
+                if not isinstance(v, dict) or v.get("kind") not in {"test", SERVER_TEST_KIND}:
                     continue
                 ref = str(v.get("ref") or "")
                 path = repo_root / ref.split("::", 1)[0]
                 if not path.exists():
                     out.append(finding(LEVEL_ERROR, "E-TESTMISS", rid,
                                        f"verification が指すテストファイルが存在しません: {ref}"))
+                    continue
+                if v.get("kind") != SERVER_TEST_KIND:
+                    continue
+                fn = ref.split("::", 1)[1] if "::" in ref else ""
+                routed = server_routed_tests(path)
+                if fn not in routed:
+                    out.append(finding(LEVEL_ERROR, "E-TESTMISS", rid,
+                                       f"verification が指すテスト関数が見つかりません: {ref}"))
+                elif not routed[fn]:
+                    out.append(finding(LEVEL_ERROR, "E-NOT-SERVER-ROUTED", rid,
+                                       f"{SERVER_TEST_KIND} が指すテストが {SERVER_ENTRY_MARK} 系を経由していません: {ref}",
+                                       "部品を直接呼ぶテストなら kind を test にするか、サーバ経由のテストを指してください"))
 
     for sid, s in reg.stories.items():
         if s.get("status") in {"dropped"}:
@@ -875,13 +926,24 @@ def gen_index(reg: Registry) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _has_server_test(r: dict) -> bool:
+    """要求がサーバ経路を通る検証（server-test）を1つ以上持つか."""
+    return any(isinstance(v, dict) and v.get("kind") == SERVER_TEST_KIND
+               for v in r.get("verification") or [])
+
+
+def _server_mark(r: dict) -> str:
+    """トレーサビリティ表の「サーバ経由」列の記号."""
+    return "○" if _has_server_test(r) else "-"
+
+
 def gen_traceability(reg: Registry) -> str:
     """ストーリー→要求→検証手段のトレーサビリティ表を生成する."""
     lines = ["# トレーサビリティマトリクス（自動生成 / 手で編集しないこと）", "",
              "ユーザーストーリー → 要求 → 検証手段。テストの合格条件はこの表がすべて埋まっていること。",
              "取下げ（dropped）のストーリーは達成対象外のため掲載しない。", "",
-             "| ストーリー | 要求 | 要求文 | 検証手段 |",
-             "|------------|------|--------|----------|"]
+             "| ストーリー | 要求 | 要求文 | 検証手段 | サーバ経由 |",
+             "|------------|------|--------|----------|------------|"]
     covered: set[str] = set()
     for sid in sorted(reg.stories):
         # dropped は達成対象から外れているため、合格条件の表に載せない
@@ -889,13 +951,13 @@ def gen_traceability(reg: Registry) -> str:
             continue
         acc = reg.story_reqs(sid)
         if not acc:
-            lines.append(f"| {sid} | (なし) | - | **未定義** |")
+            lines.append(f"| {sid} | (なし) | - | **未定義** | - |")
             continue
         for rid in acc:
             covered.add(rid)
             r = reg.requirements.get(rid, {})
             ver = ", ".join(f"{v.get('kind')}:{v.get('ref')}" for v in r.get("verification") or []) or "**未定義**"
-            lines.append(f"| {sid} | {rid} | {r.get('statement','')} | {ver} |")
+            lines.append(f"| {sid} | {rid} | {r.get('statement','')} | {ver} | {_server_mark(r)} |")
 
     orphans = [rid for rid, r in sorted(reg.requirements.items())
                if r.get("status") == "active" and rid not in covered]
@@ -907,6 +969,17 @@ def gen_traceability(reg: Registry) -> str:
     rate = f"{len(verified)}/{len(active)}" if active else "0/0"
     pct = f"{len(verified) / len(active) * 100:.0f}%" if active else "-"
     lines += ["", "## カバレッジ", "", f"- 検証手段が定義された有効要求: {rate}（{pct}）"]
+    server = [r for r in active if _has_server_test(r)]
+    lines += [f"- サーバ経路を通る検証（{SERVER_TEST_KIND}）がある有効要求: {len(server)}/{len(active)}"]
+
+    # 検証手段の定義だけでは配信経路への結線は保証されない（Issue #20）。
+    # 機能要求のうちサーバ経由の検証が無いものを、確認が済んでいない要求として一覧する。
+    unrouted = sorted(rid for rid, r in reg.requirements.items()
+                      if r.get("status") == "active" and r.get("type") == "functional"
+                      and not _has_server_test(r))
+    lines += ["", "## サーバ経由の検証がない有効な機能要求", "",
+              "部品の単体テストだけで検証されている要求。配信経路への結線が未確認の可能性がある。", ""]
+    lines += [f"- {rid}: {reg.requirements[rid].get('title','')}" for rid in unrouted] or ["- なし"]
     return "\n".join(lines) + "\n"
 
 
