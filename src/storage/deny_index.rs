@@ -529,10 +529,14 @@ fn canonical_sources(sources: &[String]) -> Vec<String> {
 
 /// 正規化で重複した 2 行を `base` に 1 つにまとめる。
 fn merge_entry(base: &mut DenyEntry, other: DenyEntry) {
-    base.registered_at = base.registered_at.min(other.registered_at);
-    if other.manual && !base.manual {
+    // 理由は `registered_at` を採った行（古い方＝最初に登録した方）に揃える。
+    // redb のキー順で決まると、登録時刻と理由の基準が食い違うため。ただし手動登録の
+    // 理由は、由来から組み立てただけの理由より優先する。
+    let other_is_older = other.registered_at < base.registered_at;
+    if (other.manual && !base.manual) || (other.manual == base.manual && other_is_older) {
         base.reason = other.reason;
     }
+    base.registered_at = base.registered_at.min(other.registered_at);
     base.manual |= other.manual;
     for source in other.sources {
         if !base.sources.contains(&source) {
@@ -1009,6 +1013,8 @@ mod tests {
                 .unwrap();
             assert_eq!(repo.value, "library/nginx");
             assert_eq!(repo.registered_at, 10);
+            // 理由も、古い方（最初に登録した行）に揃える
+            assert_eq!(repo.reason, "古い");
             assert!(index.is_tag_denied("library/redis", "7"));
             // 解除が再起動で巻き戻らない
             assert!(index.remove(DenyKind::Repository, "nginx").unwrap());

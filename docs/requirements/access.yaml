@@ -12,7 +12,7 @@ requirements:
     depends_on: [REQ-0010, REQ-0012]
     terms: [拒否リスト, ダイジェスト]
     tags: [security, cache]
-    design_refs: [https://github.com/windschord/oci-cache/pull/24]
+    design_refs: [https://github.com/windschord/oci-cache/pull/24, https://github.com/windschord/oci-cache/pull/34]
     rationale:
       why: REQ-0010 / 0012 は保存済みの内容を上流レジストリへ問い合わせずに返すため、保存後に非公開化された内容や、セキュリティ上の理由で配信が不適切になった内容が保持期限まで配信され続ける。運用者が保持期限を待たずに配信を止める手段がなければ、US-007 が避けようとする、上流レジストリのアクセス制御を迂回する経路が残る。状態番号を要求文に書かなければ 404 や 410 も適合してしまい、止めた理由が利用者へ伝わらない
       source: 2026-12-14 運用者の指示（Issue 15）。保持期限までは返してよいが、不適切な場合は即時に返さない手段が欲しいという方針
@@ -195,8 +195,6 @@ requirements:
     verification:
       - kind: server-test
         ref: tests/access.rs::admin_ui_offers_denylist_controls
-      - kind: server-test
-        ref: tests/access.rs::admin_ui_explains_tag_denial_limits
 
   - id: REQ-0069
     title: タグを指定した拒否
@@ -208,7 +206,7 @@ requirements:
     depends_on: [REQ-0060]
     terms: [拒否リスト]
     tags: [security, ui]
-    design_refs: [https://github.com/windschord/oci-cache/pull/25]
+    design_refs: [https://github.com/windschord/oci-cache/pull/25, https://github.com/windschord/oci-cache/pull/34]
     rationale:
       why: 運用者が配信を止めたいのは「このイメージのこのタグ」であり、ダイジェストは運用者が普段意識する単位ではない。ダイジェストを調べて登録させる方式では、緊急時に操作を誤り、止めたつもりのタグが配信され続ける。タグ名そのものを拒否し、指す先が後から変わっても拒否を続けることで、運用者の認識と動作が一致する。キャッシュ済みのタグに限るのは、導出に上流への問い合わせが要らないようにするため
       source: 2026-12-15 運用者の指示（Issue 22。選択したイメージと、ブロックしたいタグを指定する形にしてほしい。既定案で進めるという確認あり）
@@ -240,7 +238,7 @@ requirements:
     depends_on: [REQ-0069, REQ-0062]
     terms: [拒否リスト, ダイジェスト]
     tags: [security]
-    design_refs: [https://github.com/windschord/oci-cache/pull/25]
+    design_refs: [https://github.com/windschord/oci-cache/pull/25, https://github.com/windschord/oci-cache/pull/34]
     rationale:
       why: キャッシュはダイジェスト単位で共有されており、リポジトリ参照やタグ名の照合だけでは、別のリポジトリ参照とダイジェストを指定した取得で、止めたはずの内容が返る（Issue 22）。クライアントは層の名前を知るためにマニフェストを必ず取得するので、マニフェストを止めれば通常の取得は成立しない。マニフェストは他のイメージと共有されることがほとんど無いので、巻き添えも出にくい
       source: 2026-12-15 運用者の指示（Issue 22 の対策として、タグを指定する形で進める）
@@ -258,6 +256,8 @@ requirements:
         ref: tests/storage.rs::tag_contents_does_not_read_manifests_larger_than_the_limit
       - kind: server-test
         ref: tests/access.rs::tag_denial_covers_every_upstream_that_holds_the_tag
+      - kind: server-test
+        ref: tests/access.rs::tag_denial_covers_single_element_name_stored_on_other_upstream
 
   - id: REQ-0071
     title: config と層の拒否は運用者が選んだ時だけ

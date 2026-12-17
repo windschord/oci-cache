@@ -181,24 +181,46 @@ async fn add_tag(
         .value
         .rsplit_once(':')
         .expect("validate_value が : を含むことを確かめた");
-    // 保存名は `library/nginx`。運用者が書いた `nginx` も同じ対象として調べる（L2）。
-    let repository = crate::storage::canonical_repository(repository);
-    let repository = repository.as_str();
+    // 保存名は `library/nginx` だが、docker.io 以外の上流は `nginx` のまま保存する
+    // ことがある。元の名前と正規形の両方で内容を引いて合わせる（REQ-0070）。
+    let canonical = crate::storage::canonical_repository(repository);
+    let repository = canonical.as_str();
+    let original = request
+        .value
+        .rsplit_once(':')
+        .map(|(r, _)| r)
+        .unwrap_or_default();
     // 「タグが指す内容を読む → 拒否を確定する」の間、タグ索引の更新を止める。
     // 読んだ後で別の要求がタグを新しい内容へ更新すると、新しい内容が導出から漏れる。
     let _tags = app.layout().lock_tags().await;
-    let contents = match app.layout().tag_contents(repository, tag).await {
-        Ok(Some(contents)) => contents,
-        Ok(None) => return Err(AddError::NotCached),
-        Err(err) => {
-            tracing::error!(error = %err, "タグの内容を調べられませんでした");
-            return Err(AddError::DeriveFailed);
-        }
-    };
-    let mut digests = contents.manifests;
-    if request.include_layers {
-        digests.extend(contents.blobs);
+    let mut names = vec![repository];
+    if original != repository {
+        names.push(original);
     }
+    let mut found = false;
+    let mut digests: Vec<String> = Vec::new();
+    for name in names {
+        match app.layout().tag_contents(name, tag).await {
+            Ok(Some(contents)) => {
+                found = true;
+                digests.extend(contents.manifests);
+                if request.include_layers {
+                    digests.extend(contents.blobs);
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::error!(error = %err, "タグの内容を調べられませんでした");
+                return Err(AddError::DeriveFailed);
+            }
+        }
+    }
+    if !found {
+        return Err(AddError::NotCached);
+    }
+    // 両方の名前で同じ内容を指すことがあるので、重複を除く。
+    digests.sort();
+    digests.dedup();
     // 上流が置いた内容に、取得の経路が受け付けない書き方のダイジェスト（sha256・
     // sha512 の正規形以外 / `crate::names::is_valid_digest`）があっても、タグの拒否
     // そのものは成立させる（緊急の停止が、上流の内容次第で使えなくなってはならない）。

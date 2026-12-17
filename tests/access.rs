@@ -1851,6 +1851,67 @@ async fn single_element_tag_is_denied_as_library_path() {
     );
 }
 
+/// REQ-0070: docker.io 以外の上流は `nginx` を 1 要素の名前のまま保存する。
+/// `library/nginx` と `nginx` の両方に同じタグがある時、どちらの内容の
+/// ダイジェストも拒否する（正規形でしか引かないと `nginx` 側が漏れる）。
+#[tokio::test]
+async fn tag_denial_covers_single_element_name_stored_on_other_upstream() {
+    let (docker, ghcr) = (MockServer::start().await, MockServer::start().await);
+    let (from_docker, from_ghcr) = (image("c-d", "l-d"), image("c-g", "l-g"));
+    register_anonymous_v2(&docker).await;
+    register_anonymous_v2(&ghcr).await;
+    publish(&docker, REPO, "1.27", &from_docker).await;
+    publish(&ghcr, "nginx", "1.27", &from_ghcr).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = RoutingConfig {
+        upstreams: vec![
+            Upstream::new("docker.io", docker.uri()),
+            Upstream::new("ghcr.io", ghcr.uri()),
+        ],
+        probe_timeout: Duration::from_secs(5),
+        ..Default::default()
+    };
+    let state = Arc::new(AppState::new(config, dir.path()));
+    let client = build_router_shared(state.clone());
+    let admin = build_admin_router(state, TOKEN);
+    assert_eq!(
+        get_status(&client, &format!("/v2/{REPO}/manifests/1.27?ns=docker.io")).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        get_status(&client, "/v2/nginx/manifests/1.27?ns=ghcr.io").await,
+        StatusCode::OK
+    );
+
+    assert_eq!(
+        deny_tag(&admin, "nginx:1.27", false).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        get_status(
+            &client,
+            &format!(
+                "/v2/{REPO}/manifests/{}?ns=docker.io",
+                from_docker.manifest_digest
+            )
+        )
+        .await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        get_status(
+            &client,
+            &format!(
+                "/v2/nginx/manifests/{}?ns=ghcr.io",
+                from_ghcr.manifest_digest
+            )
+        )
+        .await,
+        StatusCode::FORBIDDEN
+    );
+}
+
 /// REQ-0040: 拒否中の対象もカタログから消さず、`denied: true` を付けて返す
 /// （リポジトリ・タグ・ダイジェストのいずれの拒否でも）。拒否していないものは
 /// `denied: false`。
