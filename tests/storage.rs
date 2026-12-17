@@ -1000,6 +1000,7 @@ fn only_notifications() -> MaintenanceSchedule {
         flush_interval: Duration::from_secs(3600),
         evict_interval: Duration::from_secs(3600),
         housekeeping_interval: Duration::from_secs(3600),
+        integrity_interval: Duration::from_secs(3600),
         min_gap: Duration::ZERO,
     }
 }
@@ -1011,6 +1012,7 @@ fn only_ticks() -> MaintenanceSchedule {
         flush_interval: Duration::from_millis(50),
         evict_interval: Duration::from_millis(50),
         housekeeping_interval: Duration::from_millis(50),
+        integrity_interval: Duration::from_secs(3600),
         min_gap: Duration::from_secs(3600),
     }
 }
@@ -1610,6 +1612,9 @@ async fn corrupted_blob_is_removed_and_refetched_through_the_server() {
 
     let stored = state.layout().blob_path(&digest).unwrap();
     std::fs::write(&stored, b"bit rot: the stored bytes were altered").unwrap();
+    // 破損の件数は report で厳密に確かめる。メトリクスの記録先はプロセスで 1 つで、
+    // 同じファイルの他の検査テストも並行して増やすため、/metrics は「系列が出ていて、
+    // 自分の分だけは増えた」ことだけを確かめる。
     let before = corrupted_total().await;
 
     let report = state
@@ -1619,7 +1624,10 @@ async fn corrupted_blob_is_removed_and_refetched_through_the_server() {
         .unwrap();
     assert_eq!(report.corrupted, vec![digest.clone()]);
     assert!(!stored.exists(), "破損した blob が削除されていない");
-    assert_eq!(corrupted_total().await, before + 1.0);
+    assert!(
+        corrupted_total().await >= before + 1.0,
+        "破損の累計カウンタが増えていない"
+    );
 
     let requests_before = server.received_requests().await.unwrap().len();
     let (status, body) = get(uri).await;
@@ -1663,27 +1671,23 @@ async fn integrity_sampling_stops_at_the_limit_and_continues_next_time() {
             .await
             .unwrap();
     }
-    // 検査の順序は未検査どうしではダイジェスト順なので、最後の 1 件を壊す。
-    let mut digests: Vec<String> = contents.iter().map(|c| digest_of(c)).collect();
-    digests.sort();
-    let broken = digests[2].clone();
-    std::fs::write(layout.blob_path(&broken).unwrap(), b"altered").unwrap();
+    // 未検査どうしの順は起動ごとに変わるので、どれが先に読まれるかは決め打たず、
+    // 3 件とも壊しておく。1 回目は 2 件まで、2 回目は残りの 1 件を見つける。
+    for content in &contents {
+        std::fs::write(layout.blob_path(&digest_of(content)).unwrap(), b"altered").unwrap();
+    }
 
     let first = layout.verify_integrity_once(20).await.unwrap();
     assert_eq!(first.checked, 2, "上限を超えて読んでいる");
-    assert_eq!(first.checked_bytes, 20);
-    assert!(first.corrupted.is_empty());
-    assert!(blob_exists(root.path(), &broken));
+    assert_eq!(first.checked_bytes, 14, "壊した後の 7 バイト × 2 件");
+    assert_eq!(first.corrupted.len(), 2);
 
     let second = layout.verify_integrity_once(20).await.unwrap();
-    assert_eq!(
-        second.corrupted,
-        vec![broken.clone()],
-        "続きから検査していない"
-    );
-    assert!(!blob_exists(root.path(), &broken));
-    assert!(blob_exists(root.path(), &digests[0]));
-    assert!(blob_exists(root.path(), &digests[1]));
+    assert_eq!(second.corrupted.len(), 1, "続きから検査していない");
+    assert!(!first.corrupted.contains(&second.corrupted[0]));
+    for content in &contents {
+        assert!(!blob_exists(root.path(), &digest_of(content)));
+    }
 }
 
 /// REQ-0077: 上限より大きい 1 件でも、先頭なら読む（読まないと永久に検査されない）。
@@ -1701,10 +1705,10 @@ async fn integrity_sampling_reads_an_oversized_first_item() {
     assert_eq!(report.corrupted, vec![digest]);
 }
 
-/// REQ-0077: 定期メンテナンス（housekeeping）が、マニフェストと blob の破損を
-/// 検査して削除し、アクセス記録からも外す。取得途中の一時ファイルは対象外。
+/// REQ-0077: 検査が、マニフェストと blob の破損を削除し、アクセス記録からも外す。
+/// 取得途中の一時ファイルは対象外。
 #[tokio::test]
-async fn housekeeping_removes_corrupted_manifests_and_blobs() {
+async fn integrity_sampling_removes_corrupted_manifests_and_blobs() {
     let root = tempdir().unwrap();
     let layout = Layout::new(root.path(), Some(u64::MAX)).unwrap();
     let layer = b"layer".to_vec();
@@ -1716,8 +1720,7 @@ async fn housekeeping_removes_corrupted_manifests_and_blobs() {
         .store_blob(&manifest_digest, &manifest)
         .await
         .unwrap();
-    let stored_before = layout.stored_bytes();
-    assert!(stored_before > 0);
+    assert!(layout.stored_bytes() > 0);
     std::fs::write(layout.blob_path(&manifest_digest).unwrap(), b"{}").unwrap();
     std::fs::write(layout.blob_path(&layer_digest).unwrap(), b"altered").unwrap();
     let temp = root.path().join("blobs/sha256").join(format!(
@@ -1726,9 +1729,9 @@ async fn housekeeping_removes_corrupted_manifests_and_blobs() {
     ));
     std::fs::write(&temp, b"partial download").unwrap();
 
-    let report = layout.run_housekeeping_once().await.unwrap();
+    let report = layout.verify_integrity_once(u64::MAX).await.unwrap();
 
-    let mut corrupted = report.integrity_corrupted.clone();
+    let mut corrupted = report.corrupted.clone();
     corrupted.sort();
     let mut expected = vec![manifest_digest.clone(), layer_digest.clone()];
     expected.sort();
@@ -1739,7 +1742,89 @@ async fn housekeeping_removes_corrupted_manifests_and_blobs() {
     assert!(temp.exists(), "取得途中の一時ファイルは対象外");
 }
 
-/// REQ-0077: 周期（6 時間。housekeeping に載せる）と 1 回の検査量（1 GiB）が
+/// REQ-0077: 未検査どうしの巡回の開始位置は起動ごとに変わり、1 回の検査量が
+/// 少なくても、順に回れば全件が検査される（頻繁な再起動で後ろの blob が
+/// 永久に検査されない、ということが無い）。
+#[tokio::test]
+async fn integrity_sampling_rotates_unchecked_start_between_runs() {
+    let contents: Vec<Vec<u8>> = (0..40u8).map(|n| vec![n; 10]).collect();
+    let mut first_picked = std::collections::HashSet::new();
+    for round in 0..12 {
+        let root = tempdir().unwrap();
+        let layout = Layout::new(root.path(), Some(u64::MAX)).unwrap();
+        for content in &contents {
+            layout
+                .store_blob(&digest_of(content), content)
+                .await
+                .unwrap();
+            std::fs::write(layout.blob_path(&digest_of(content)).unwrap(), b"x").unwrap();
+        }
+        // 全件を壊してあるので、1 件だけ読む回の破損が、最初に選ばれたもの。
+        let first = layout.verify_integrity_once(1).await.unwrap();
+        assert_eq!(first.corrupted.len(), 1);
+        first_picked.insert(first.corrupted[0].clone());
+        if round == 0 {
+            // 1 件ずつ続ければ全件に届く。
+            let mut all = first.corrupted.clone();
+            for _ in 0..contents.len() - 1 {
+                all.extend(layout.verify_integrity_once(1).await.unwrap().corrupted);
+            }
+            all.sort();
+            all.dedup();
+            assert_eq!(all.len(), contents.len());
+        }
+    }
+    assert!(
+        first_picked.len() > 1,
+        "起動が変わっても、毎回同じ blob から検査している"
+    );
+}
+
+/// REQ-0077: 検査が長く読んでいる間も、アクセス記録の書き出しは進む（検査が
+/// 他の維持管理を止めない）。検査の対象は、読むのに時間が掛かる巨大な疎ファイル
+/// （破損として削除されるのは、読み終えた後）。書き出しが済んだ時点で
+/// 疎ファイルが残っていれば、検査はまだ読んでいる最中だった。
+#[tokio::test]
+async fn integrity_sampling_does_not_block_other_maintenance() {
+    let root = tempdir().unwrap();
+    let layout = Arc::new(Layout::new(root.path(), Some(u64::MAX)).unwrap());
+    let huge = digest_of(b"huge blob that is slow to read");
+    let huge_path = layout.blob_path(&huge).unwrap();
+    std::fs::create_dir_all(huge_path.parent().unwrap()).unwrap();
+    std::fs::File::create(&huge_path)
+        .unwrap()
+        .set_len(256 * 1024 * 1024)
+        .unwrap();
+    let schedule = MaintenanceSchedule {
+        flush_interval: Duration::from_millis(50),
+        evict_interval: Duration::from_secs(3600),
+        housekeeping_interval: Duration::from_secs(3600),
+        integrity_interval: Duration::from_millis(20),
+        min_gap: Duration::from_secs(3600),
+    };
+    let task = spawn_maintenance(Arc::clone(&layout), schedule);
+    // 検査が読み始めるのを待ってから、書き出すべき記録を作る。
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let content = vec![5u8; 10];
+    layout
+        .store_blob(&digest_of(&content), &content)
+        .await
+        .unwrap();
+    assert!(layout.has_unflushed_access());
+
+    eventually(
+        "検査の最中に、アクセス記録が書き出されない",
+        || !layout.has_unflushed_access(),
+    )
+    .await;
+    assert!(
+        huge_path.exists(),
+        "検査が先に終わっている（独立性を確かめられない）"
+    );
+    task.abort();
+}
+
+/// REQ-0077: 周期（6 時間。独立した検査のタスク）と 1 回の検査量（1 GiB）が
 /// 要求の measures と一致する。
 #[test]
 fn integrity_sampling_defaults_match_the_requirement() {
@@ -1747,7 +1832,7 @@ fn integrity_sampling_defaults_match_the_requirement() {
     let layout = Layout::new(root.path(), Some(u64::MAX)).unwrap();
     assert_eq!(layout.integrity_budget_bytes(), 1024 * 1024 * 1024);
     assert_eq!(
-        MaintenanceSchedule::default().housekeeping_interval,
+        MaintenanceSchedule::default().integrity_interval,
         Duration::from_secs(6 * 60 * 60)
     );
 }

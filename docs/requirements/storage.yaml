@@ -326,7 +326,7 @@ requirements:
     terms: [blob, マニフェスト, ダイジェスト]
     tags: [storage]
     rationale:
-      why: 取得時の検証（REQ-0029）は保存の前にしか働かず、保存後の破損（ディスク障害・手作業による改変）は読み出すまで見つからない。破損した内容が配信され続けると、誤った内容が以降のすべての配備へ伝播するため。全件を毎回読むと保存領域が大きい時に I/O を占有するので、周期と 1 回の検査量に上限を設けて抜き取りにする
+      why: 取得時の検証（REQ-0029）は保存の前にしか働かず、保存後の破損（ディスク障害・手作業による改変）は読み出すまで見つからない。破損した内容が配信され続けると、誤った内容が以降のすべての配備へ伝播するため。全件を毎回読むと保存領域が大きい時に I/O を占有するので、周期と 1 回の検査量に上限を設けて抜き取りにする。1 回の上限より大きい blob は、その回で 1 件目なら上限を超えて読む（読まないと永久に未検査になるため）。未検査のものを最優先で読むので、新しい blob が 1 周期に上限以上入り続ける間は検査済みのものの再検査は行われない（抜き取りであり、再検査の周期は保証しない）。検査は他の維持管理（アクセス記録の書き出し・退避）を止めないよう、独立したタスクで行う
       source: 2026-12-17 ユーザー承認（Issue #16 の判断）
       decided_at: 2026-12-17
       alternatives_rejected:
@@ -351,6 +351,10 @@ requirements:
       - kind: test
         ref: tests/storage.rs::integrity_sampling_reads_an_oversized_first_item
       - kind: test
-        ref: tests/storage.rs::housekeeping_removes_corrupted_manifests_and_blobs
+        ref: tests/storage.rs::integrity_sampling_removes_corrupted_manifests_and_blobs
       - kind: test
         ref: tests/storage.rs::integrity_sampling_defaults_match_the_requirement
+      - kind: test
+        ref: tests/storage.rs::integrity_sampling_does_not_block_other_maintenance
+      - kind: test
+        ref: tests/storage.rs::integrity_sampling_rotates_unchecked_start_between_runs

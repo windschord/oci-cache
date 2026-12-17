@@ -8,7 +8,18 @@
 //! 全件を毎回読むと保存領域が大きい時に I/O を占有するため、1 回の検査量に上限
 //! を設け、検査してから最も時間が経ったもの（未検査を最優先）から順に進める。
 //! 「最後に検査した順」は主記憶にだけ持つ。再起動で順序が初期化されても、
-//! 未検査として最初からやり直すだけで、検査の網羅性は損なわれない。
+//! 未検査として最初からやり直すだけで、検査の網羅性は損なわれない。ただし
+//! 未検査どうしの順を毎回ダイジェスト順にすると、頻繁に再起動する運用では
+//! 後ろの blob に順番が回らないため、未検査どうしは起動ごとに乱数で決めた
+//! 位置から巡回する。
+//!
+//! 仕様上の限界: 未検査を最優先にするため、新しい blob が 1 周期（6 時間）に
+//! 1 回の検査量（1 GiB）以上入り続ける間は、検査済みのものの再検査は行われない。
+//! 検査は保存済みの内容のうち未検査のものを確かめる抜き取りであり、再検査の
+//! 周期を保証するものではない。
+//!
+//! 検査は退避・回収と並行して動く。同じ blob を両方が消す場合は、先に消した
+//! 側だけが数え、後から来た側は「既に無い」として何もしない。
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -34,11 +45,29 @@ pub struct IntegrityReport {
 }
 
 /// 検査の順序を決める、主記憶上の記録。
-#[derive(Default)]
 pub(super) struct VerifiedLog {
     /// ダイジェスト → 最後に検査した時の連番（大きいほど新しい）。
     last_checked: HashMap<String, u64>,
     next_seq: u64,
+    /// 未検査どうしの巡回の開始位置（起動ごとに乱数で決める 16 進 64 文字）。
+    /// ダイジェスト順の固定にすると、頻繁に再起動する運用では順序の後ろの
+    /// blob が永久に検査されないため。
+    start: String,
+}
+
+impl VerifiedLog {
+    pub(super) fn new() -> Self {
+        use std::hash::{BuildHasher, RandomState};
+        let state = RandomState::new();
+        let start: String = (0u64..4)
+            .map(|n| format!("{:016x}", state.hash_one(n)))
+            .collect();
+        Self {
+            last_checked: HashMap::new(),
+            next_seq: 0,
+            start,
+        }
+    }
 }
 
 impl Layout {
@@ -66,9 +95,6 @@ impl Layout {
         &self,
         budget_bytes: u64,
     ) -> Result<IntegrityReport, BlobFetchError> {
-        // 破損を一度も検出していなくても、メトリクスの系列を出しておく。
-        metrics::counter!("oci_cache_integrity_corrupted_total").increment(0);
-
         let plan = self.plan_integrity_check(budget_bytes).await?;
         let mut report = IntegrityReport::default();
         for (digest, size) in plan {
@@ -125,12 +151,22 @@ impl Layout {
             on_disk.iter().map(|(digest, _)| digest.as_str()).collect();
         log.last_checked
             .retain(|digest, _| present.contains(digest.as_str()));
-        // 未検査は 0 として最優先にする。同順位はダイジェスト順で決定的にする。
+        // 未検査は 0 として最優先にする。同順位はダイジェスト順に並べた上で、
+        // 未検査の部分だけ起動時に決めた開始位置から巡回する。
         on_disk.sort_by(|a, b| {
             let seq_a = log.last_checked.get(&a.0).copied().unwrap_or(0);
             let seq_b = log.last_checked.get(&b.0).copied().unwrap_or(0);
             seq_a.cmp(&seq_b).then_with(|| a.0.cmp(&b.0))
         });
+        let unchecked = on_disk
+            .iter()
+            .take_while(|(digest, _)| !log.last_checked.contains_key(digest))
+            .count();
+        let start_at = format!("sha256:{}", log.start);
+        let offset = on_disk[..unchecked].partition_point(|(digest, _)| *digest < start_at);
+        if unchecked > 0 {
+            on_disk[..unchecked].rotate_left(offset % unchecked);
+        }
         let mut plan = Vec::new();
         let mut consumed = 0u64;
         for (digest, size) in on_disk {
@@ -168,10 +204,12 @@ impl Layout {
             "保存内容が保存名のダイジェストと一致しません。破損として削除します"
         );
         match self.remove_blob(digest).await {
-            Ok(_) => {
+            Ok(true) => {
                 metrics::counter!("oci_cache_integrity_corrupted_total").increment(1);
                 report.corrupted.push(digest.to_string());
             }
+            // 退避・回収が先に消していた。破損の削除としては数えない。
+            Ok(false) => {}
             Err(err) => {
                 tracing::warn!(%digest, %err, "破損した内容を削除できませんでした");
             }
