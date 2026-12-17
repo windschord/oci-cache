@@ -34,6 +34,10 @@ requirements:
         ref: tests/access.rs::path_spellings_cannot_bypass_a_repository_denial
       - kind: server-test
         ref: tests/access.rs::digests_are_matched_in_canonical_form_only
+      - kind: server-test
+        ref: tests/access.rs::single_element_repository_is_denied_as_library_path
+      - kind: server-test
+        ref: tests/access.rs::dot_segments_are_rejected_when_registering
 
   - id: REQ-0061
     title: 拒否の即時反映
@@ -191,6 +195,8 @@ requirements:
     verification:
       - kind: server-test
         ref: tests/access.rs::admin_ui_offers_denylist_controls
+      - kind: server-test
+        ref: tests/access.rs::admin_ui_explains_tag_denial_limits
 
   - id: REQ-0069
     title: タグを指定した拒否
@@ -221,6 +227,8 @@ requirements:
         ref: tests/access.rs::tag_denial_covers_sha512_and_skips_unsupported_digests
       - kind: server-test
         ref: tests/access.rs::tag_denied_while_a_fetch_is_in_flight_denies_what_it_resolved
+      - kind: server-test
+        ref: tests/access.rs::single_element_tag_is_denied_as_library_path
 
   - id: REQ-0070
     title: タグの拒否に伴うマニフェストの拒否

@@ -18,6 +18,10 @@ requirements:
     verification:
       - kind: server-test
         ref: tests/ui.rs::catalog_lists_stored_repositories
+      - kind: server-test
+        ref: tests/access.rs::catalog_marks_denied_entries_without_hiding_them
+      - kind: server-test
+        ref: tests/access.rs::user_ui_shows_denied_mark
 
   - id: REQ-0041
     title: 取得元の表示

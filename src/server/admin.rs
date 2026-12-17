@@ -181,6 +181,9 @@ async fn add_tag(
         .value
         .rsplit_once(':')
         .expect("validate_value が : を含むことを確かめた");
+    // 保存名は `library/nginx`。運用者が書いた `nginx` も同じ対象として調べる（L2）。
+    let repository = crate::storage::canonical_repository(repository);
+    let repository = repository.as_str();
     // 「タグが指す内容を読む → 拒否を確定する」の間、タグ索引の更新を止める。
     // 読んだ後で別の要求がタグを新しい内容へ更新すると、新しい内容が導出から漏れる。
     let _tags = app.layout().lock_tags().await;
