@@ -92,7 +92,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<PathBuf, String>
 }
 
 async fn run(config: Config) -> std::io::Result<()> {
-    let state = AppState::from_config(&config);
+    let state = AppState::from_config(&config).map_err(std::io::Error::other)?;
     let state = std::sync::Arc::new(state);
     // REQ-0074 / REQ-0075: 退避・回収・索引の最適化を、要求の処理とは別に定期実行する。
     let _maintenance = state.spawn_maintenance(oci_cache::storage::MaintenanceSchedule::default());

@@ -375,11 +375,11 @@ pub(crate) async fn post_refresh(
     }
 }
 
-/// `AppState::new` が `crate::storage::Layout` を組み立てる際に使う既定の
+/// `AppState::try_new` が `crate::storage::Layout` を組み立てる際に使う既定の
 /// 容量（`None` = ファイルシステム全容量の50%、REQ-0026）。
 pub(crate) fn new_layout(
     root: PathBuf,
     source: std::sync::Arc<crate::cache::OciBlobSource>,
-) -> Layout {
-    Layout::with_source(root, None, source).expect("保存領域（storage::Layout）の初期化に失敗した")
+) -> std::io::Result<Layout> {
+    Layout::with_source(root, None, source)
 }
