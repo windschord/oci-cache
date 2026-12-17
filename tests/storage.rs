@@ -1364,3 +1364,65 @@ fn assembling_state_on_a_locked_storage_root_returns_an_error() {
         Ok(_) => panic!("同じ保存先を二重に開けてはならない"),
     }
 }
+
+/// REQ-0074: 維持管理の既定の周期（要求の measures と同じ値）。
+#[test]
+fn maintenance_default_schedule_matches_the_requirement() {
+    let schedule = MaintenanceSchedule::default();
+    assert_eq!(schedule.flush_interval, Duration::from_secs(30));
+    assert_eq!(schedule.evict_interval, Duration::from_secs(60));
+    assert_eq!(
+        schedule.housekeeping_interval,
+        Duration::from_secs(6 * 60 * 60)
+    );
+    assert_eq!(schedule.min_gap, Duration::from_secs(10));
+}
+
+/// REQ-0074: 退避は上限の 90 パーセントまで下げる。1 件 10 バイトの blob で
+/// 刻みを細かくし、89 や 91 パーセントでは件数が変わるようにして境界を確かめる。
+#[tokio::test]
+async fn eviction_stops_exactly_at_ninety_percent_of_capacity() {
+    let root = tempdir().unwrap();
+    let layout = Layout::new(root.path(), Some(1000)).unwrap();
+    for i in 0..101u8 {
+        let mut content = vec![0u8; 10];
+        content[0] = i;
+        layout
+            .store_blob(&digest_of(&content), &content)
+            .await
+            .unwrap();
+    }
+    assert_eq!(layout.stored_bytes(), 1010);
+
+    let report = layout.run_maintenance_once().await.unwrap();
+
+    assert_eq!(report.evicted.len(), 11);
+    assert_eq!(layout.stored_bytes(), 900);
+}
+
+/// REQ-0074: 取得途中かもしれない一時ファイルは、1 時間を境に残骸として消す。
+#[tokio::test]
+async fn temp_files_become_stale_after_one_hour() {
+    let root = tempdir().unwrap();
+    let layout = Layout::new(root.path(), Some(u64::MAX)).unwrap();
+    let blobs = root.path().join("blobs/sha256");
+    let hex = |seed: &[u8]| hex::encode(Sha256::digest(seed));
+    let age = |name: &str, seed: &[u8], minutes: u64| {
+        let path = blobs.join(format!("{}.tmp.{name}", hex(seed)));
+        std::fs::write(&path, b"partial").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(minutes * 60))
+            .unwrap();
+        path
+    };
+    let younger = age("1.0", b"younger", 59);
+    let older = age("1.1", b"older", 61);
+
+    layout.run_housekeeping_once().await.unwrap();
+
+    assert!(younger.exists(), "59 分前の一時ファイルを消した");
+    assert!(!older.exists(), "61 分前の一時ファイルが残っている");
+}
