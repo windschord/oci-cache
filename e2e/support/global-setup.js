@@ -43,8 +43,9 @@ function makeCertificates(dir) {
     "-days", "2", "-extfile", "leaf.ext");
 }
 
-async function waitFor(url, label) {
+async function waitFor(url, label, hasExited = () => false) {
   for (let i = 0; i < 100; i++) {
+    if (hasExited()) break;
     try {
       const response = await fetch(url);
       if (response.status < 500) return;
@@ -56,17 +57,52 @@ async function waitFor(url, label) {
   throw new Error(`${label} が起動しませんでした: ${url}`);
 }
 
+async function stopChild(child) {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  child.kill("SIGTERM");
+  await new Promise((resolve) => {
+    child.once("exit", resolve);
+    setTimeout(resolve, 3000);
+  });
+  child.kill("SIGKILL");
+}
+
+// 実行ファイルは `:0` で待ち受けて実際のポートを知らせる仕組みを持たないため、
+// 空きポートを先に調べて渡す。調べてから待ち受けるまでの間に他のプロセスに
+// 取られることがあるので、起動に失敗したら別のポートで数回までやり直す。
+const START_ATTEMPTS = 3;
+
 module.exports = async function globalSetup() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "oci-cache-e2e-"));
+  let child;
+  let tlsServer;
+  let proxy;
+  // 起動に失敗した時も、正常終了時の片付けと同じ処理で後始末する
+  const cleanup = async () => {
+    await stopChild(child);
+    tlsServer?.close();
+    proxy?.close();
+    proxy?.closeAllConnections?.();
+    fs.rmSync(root, { recursive: true, force: true });
+  };
+  try {
+    await startAll();
+  } catch (err) {
+    await cleanup();
+    throw err;
+  }
+  return cleanup;
+
+  async function startAll() {
   makeCertificates(root);
 
   // 偽の上流（TLS）と、そこへ CONNECT を終端するプロキシ
   const registry = createFakeRegistryHandler();
-  const tlsServer = https.createServer(
+  tlsServer = https.createServer(
     { key: fs.readFileSync(path.join(root, "leaf.key")), cert: fs.readFileSync(path.join(root, "leaf.pem")) },
     registry.handler,
   );
-  const proxy = http.createServer((_, res) => res.writeHead(405).end());
+  proxy = http.createServer((_, res) => res.writeHead(405).end());
   proxy.on("connect", (req, socket, head) => {
     if (req.url !== `${REGISTRY_HOST}:443`) {
       socket.end("HTTP/1.1 502 Bad Gateway\r\n\r\n");
@@ -78,68 +114,65 @@ module.exports = async function globalSetup() {
   });
   const proxyPort = await listen(proxy);
 
-  const clientPort = await freePort();
-  const adminPort = await freePort();
-  const dataDir = path.join(root, "data");
-  const configPath = path.join(root, "config.toml");
-  fs.writeFileSync(
-    configPath,
-    [
-      "[server]",
-      `listen = "127.0.0.1:${clientPort}"`,
-      "[routing]",
-      'upstreams = ["docker.io"]',
-      "[storage]",
-      `path = "${dataDir}"`,
-      "[admin]",
-      `listen = "127.0.0.1:${adminPort}"`,
-      `token = "${ADMIN_TOKEN}"`,
-      "",
-    ].join("\n"),
-  );
-
   const binary = process.env.OCI_CACHE_BIN || path.resolve(__dirname, "../../target/debug/oci-cache");
   if (!fs.existsSync(binary)) {
     throw new Error(`実行ファイルがありません: ${binary}（先に cargo build を実行するか OCI_CACHE_BIN を指定）`);
   }
   const proxyUrl = `http://127.0.0.1:${proxyPort}`;
-  const child = spawn(binary, ["--config", configPath], {
-    env: {
-      PATH: process.env.PATH,
-      HOME: root,
-      HTTPS_PROXY: proxyUrl,
-      https_proxy: proxyUrl,
-      SSL_CERT_FILE: path.join(root, "ca.pem"),
-      RUST_LOG: "warn",
-    },
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  const log = [];
-  child.stdout.on("data", (d) => log.push(String(d)));
-  child.stderr.on("data", (d) => log.push(String(d)));
+  const dataDir = path.join(root, "data");
+  const configPath = path.join(root, "config.toml");
 
-  process.env.E2E_CLIENT_URL = `http://127.0.0.1:${clientPort}`;
-  process.env.E2E_ADMIN_URL = `http://127.0.0.1:${adminPort}`;
-  process.env.E2E_ADMIN_TOKEN = ADMIN_TOKEN;
-
-  try {
-    await waitFor(`${process.env.E2E_CLIENT_URL}/v2/`, "oci-cache（クライアント向け）");
-    await waitFor(`${process.env.E2E_ADMIN_URL}/`, "oci-cache（管理用）");
-  } catch (err) {
-    child.kill();
-    throw new Error(`${err.message}\n${log.join("")}`);
-  }
-
-  return async () => {
-    child.kill("SIGTERM");
-    await new Promise((resolve) => {
-      child.once("exit", resolve);
-      setTimeout(resolve, 3000);
+  let lastError;
+  for (let attempt = 1; attempt <= START_ATTEMPTS; attempt++) {
+    const clientPort = await freePort();
+    const adminPort = await freePort();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.writeFileSync(
+      configPath,
+      [
+        "[server]",
+        `listen = "127.0.0.1:${clientPort}"`,
+        "[routing]",
+        'upstreams = ["docker.io"]',
+        "[storage]",
+        `path = "${dataDir}"`,
+        "[admin]",
+        `listen = "127.0.0.1:${adminPort}"`,
+        `token = "${ADMIN_TOKEN}"`,
+        "",
+      ].join("\n"),
+    );
+    const log = [];
+    child = spawn(binary, ["--config", configPath], {
+      env: {
+        PATH: process.env.PATH,
+        HOME: root,
+        HTTPS_PROXY: proxyUrl,
+        https_proxy: proxyUrl,
+        SSL_CERT_FILE: path.join(root, "ca.pem"),
+        RUST_LOG: "warn",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
     });
-    child.kill("SIGKILL");
-    tlsServer.close();
-    proxy.close();
-    proxy.closeAllConnections?.();
-    fs.rmSync(root, { recursive: true, force: true });
-  };
+    const started = child;
+    started.stdout.on("data", (d) => log.push(String(d)));
+    started.stderr.on("data", (d) => log.push(String(d)));
+    const hasExited = () => started.exitCode !== null || started.signalCode !== null;
+
+    const clientUrl = `http://127.0.0.1:${clientPort}`;
+    const adminUrl = `http://127.0.0.1:${adminPort}`;
+    try {
+      await waitFor(`${clientUrl}/v2/`, "oci-cache（クライアント向け）", hasExited);
+      await waitFor(`${adminUrl}/`, "oci-cache（管理用）", hasExited);
+      process.env.E2E_CLIENT_URL = clientUrl;
+      process.env.E2E_ADMIN_URL = adminUrl;
+      process.env.E2E_ADMIN_TOKEN = ADMIN_TOKEN;
+      return;
+    } catch (err) {
+      lastError = new Error(`${err.message}（${attempt}/${START_ATTEMPTS} 回目）\n${log.join("")}`);
+      await stopChild(started);
+    }
+  }
+  throw lastError;
+  }
 };

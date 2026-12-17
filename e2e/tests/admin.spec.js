@@ -2,13 +2,19 @@
 // （REQ-0068 / 0069 〜 0073。Issue 26）。
 //
 // どのテストも、止めた後にクライアント向けの待ち受けで取得が 403 になることを
-// 確かめる。リポジトリ名はテストごとに別にし、同じサーバを共有しても衝突させない。
+// 確かめる。リポジトリ名はテストごと・繰り返しごとに別にし、同じサーバを共有しても衝突させない。
 const { test, expect } = require("@playwright/test");
 const { buildImage } = require("../support/image");
 
 const CLIENT = () => process.env.E2E_CLIENT_URL;
 const ADMIN = () => process.env.E2E_ADMIN_URL;
 const TOKEN = () => process.env.E2E_ADMIN_TOKEN;
+
+/** 同じサーバへ同じテストを繰り返し流しても拒否状態が残って衝突しないよう、リポジトリ名を一意にする。 */
+function uniqueRepo(base) {
+  const { repeatEachIndex, retry } = test.info();
+  return `${base}-r${repeatEachIndex}-t${retry}`;
+}
 
 const status = async (url) => (await fetch(url)).status;
 const manifestUrl = (repo, ref) => `${CLIENT()}/v2/${repo}/manifests/${ref}?ns=docker.io`;
@@ -58,7 +64,7 @@ test("誤ったトークンでは一覧を読めず、理由が画面に出る",
 });
 
 test("タグを選んで止める（既定では config と層は止めない）", async ({ page }) => {
-  const repo = "e2e-default/app";
+  const repo = uniqueRepo("e2e-default/app");
   const kept = await warm(repo, "v1");
   const other = await warm(repo, "v2");
   acceptDialogs(page);
@@ -84,7 +90,7 @@ test("タグを選んで止める（既定では config と層は止めない）
 });
 
 test("「config と層も止める」を選ぶと層の取得も 403 になる", async ({ page }) => {
-  const repo = "e2e-layers/app";
+  const repo = uniqueRepo("e2e-layers/app");
   const image = await warm(repo, "v1");
   const messages = acceptDialogs(page);
   await openAdmin(page, repo);
@@ -102,7 +108,7 @@ test("「config と層も止める」を選ぶと層の取得も 403 になる",
 });
 
 test("タグに由来するだけのダイジェストは一覧に出ない", async ({ page }) => {
-  const repo = "e2e-derived/app";
+  const repo = uniqueRepo("e2e-derived/app");
   const image = await warm(repo, "v1");
   acceptDialogs(page);
   await openAdmin(page, repo);
@@ -121,7 +127,7 @@ test("タグに由来するだけのダイジェストは一覧に出ない", as
 });
 
 test("タグを解除すると、導出したダイジェストもまとめて取得できるようになる", async ({ page }) => {
-  const repo = "e2e-lift/app";
+  const repo = uniqueRepo("e2e-lift/app");
   const image = await warm(repo, "v1");
   const messages = acceptDialogs(page);
   await openAdmin(page, repo);
@@ -140,7 +146,7 @@ test("タグを解除すると、導出したダイジェストもまとめて�
 });
 
 test("直接登録したダイジェストの解除では、タグ由来の拒否が続くことを確認文で知らせる", async ({ page }) => {
-  const repo = "e2e-direct/app";
+  const repo = uniqueRepo("e2e-direct/app");
   const image = await warm(repo, "v1");
   const messages = acceptDialogs(page);
   await openAdmin(page, repo);
@@ -167,7 +173,7 @@ test("直接登録したダイジェストの解除では、タグ由来の拒�
 });
 
 test("直接登録だけのダイジェストの解除には、タグ由来の注記が付かない", async ({ page }) => {
-  const repo = "e2e-plain/app";
+  const repo = uniqueRepo("e2e-plain/app");
   const image = await warm(repo, "v1");
   const messages = acceptDialogs(page);
   await openAdmin(page, repo);
@@ -188,7 +194,7 @@ test("直接登録だけのダイジェストの解除には、タグ由来の�
 });
 
 test("登録中に理由欄が空になっても、2 タグ目に理由が引き継がれる", async ({ page }) => {
-  const repo = "e2e-reason/app";
+  const repo = uniqueRepo("e2e-reason/app");
   const first = await warm(repo, "v1");
   const second = await warm(repo, "v2");
   acceptDialogs(page);
