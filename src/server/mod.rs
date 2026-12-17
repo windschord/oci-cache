@@ -414,12 +414,32 @@ async fn handle_v2_request(
             } else {
                 ManifestReference::Tag(reference.to_string())
             };
-            let fetch = state.manifest_cache.get_filtered(
-                upstream,
-                repository,
-                &manifest_reference,
-                accept_refs.as_deref(),
-            );
+            // 到達不能と判定された後は `HEAD` を省いて `GET` だけにする。外側の
+            // 期限（`probe_timeout`）に `HEAD`（期限 5 秒）が含まれると、遅い `HEAD`
+            // が `GET` の時間を使い切って stale を返してしまうため。
+            let fetch = async {
+                if after_unreachable {
+                    state
+                        .manifest_cache
+                        .get_filtered_without_head(
+                            upstream,
+                            repository,
+                            &manifest_reference,
+                            accept_refs.as_deref(),
+                        )
+                        .await
+                } else {
+                    state
+                        .manifest_cache
+                        .get_filtered(
+                            upstream,
+                            repository,
+                            &manifest_reference,
+                            accept_refs.as_deref(),
+                        )
+                        .await
+                }
+            };
             let fetched = if after_unreachable {
                 // 存在確認が打ち切られた上流は、再取得の途中（トークンの要求など）でも
                 // 応答しないことがある。存在確認と同じ待ち時間で打ち切り、保存済みの
