@@ -182,21 +182,19 @@ async fn add_tag(
         .rsplit_once(':')
         .expect("validate_value が : を含むことを確かめた");
     // 保存名は `library/nginx` だが、docker.io 以外の上流は `nginx` のまま保存する
-    // ことがある。元の名前と正規形の両方で内容を引いて合わせる（REQ-0070）。
+    // ことがある。入力の表記（`nginx` / `library/nginx`）によらず、正規形が
+    // `library/<1要素>` なら短縮名 `<1要素>` も引き、どちらで保存された内容も
+    // 拒否に加える（REQ-0070）。それ以外の名前は正規形だけを引く。
     let canonical = crate::storage::canonical_repository(repository);
     let repository = canonical.as_str();
-    let original = request
-        .value
-        .rsplit_once(':')
-        .map(|(r, _)| r)
-        .unwrap_or_default();
+    let short = repository
+        .strip_prefix("library/")
+        .filter(|rest| !rest.contains('/'));
     // 「タグが指す内容を読む → 拒否を確定する」の間、タグ索引の更新を止める。
     // 読んだ後で別の要求がタグを新しい内容へ更新すると、新しい内容が導出から漏れる。
     let _tags = app.layout().lock_tags().await;
     let mut names = vec![repository];
-    if original != repository {
-        names.push(original);
-    }
+    names.extend(short);
     let mut found = false;
     let mut digests: Vec<String> = Vec::new();
     for name in names {

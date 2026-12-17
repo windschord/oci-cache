@@ -252,6 +252,8 @@ requirements:
         ref: tests/access.rs::denying_an_image_index_tag_denies_its_child_manifests
       - kind: server-test
         ref: tests/access.rs::tag_denial_and_derived_digests_survive_restart
+      - kind: server-test
+        ref: tests/access.rs::denying_library_tag_also_denies_content_stored_under_short_name
       - kind: test
         ref: tests/storage.rs::tag_contents_does_not_read_manifests_larger_than_the_limit
       - kind: server-test

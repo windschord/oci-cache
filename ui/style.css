@@ -60,5 +60,7 @@ dl[data-role="stats"] dd {
 }
 
 /* 運用者が配信を止めている対象 */
-tr.denied { color: #888; }
-.denied-mark { color: #b00020; font-weight: bold; }
+/* WCAG AA（4.5:1）以上。比は背景 #fff（light）/ #121212（dark）に対する値:
+   淡色 #595959 = 7.0:1 / #b0b0b0 = 8.6:1、赤 #b00020 = 7.3:1 / #ff8a80 = 8.2:1 */
+tr.denied { color: light-dark(#595959, #b0b0b0); }
+.denied-mark { color: light-dark(#b00020, #ff8a80); font-weight: bold; }

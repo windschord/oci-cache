@@ -262,8 +262,10 @@ impl DenyIndex {
     /// 保つ）。`Tag` はタグ名だけを登録する（導出したダイジェストを伴う
     /// 登録は [`DenyIndex::add_tag`]）。
     pub fn add(&self, kind: DenyKind, value: &str, reason: &str) -> Result<DenyEntry, DenyError> {
-        let value = &canonical_value(kind, value);
+        // 検証は入力のまま行う。正規形は `library/` を足して 255 文字を超えうるが、
+        // 内部のキーなので長さは制限しない（取得経路で有効な名前を拒まないため）。
         validate_value(kind, value)?;
+        let value = &canonical_value(kind, value);
         validate_reason(reason)?;
         let _writer = self.lock_writer();
         let entry = self.manual_entry(kind, value, reason);
@@ -281,8 +283,8 @@ impl DenyIndex {
         digests: &[String],
         reason: &str,
     ) -> Result<DenyEntry, DenyError> {
+        validate_value(DenyKind::Tag, &tag_ref(repository, tag))?;
         let reference = tag_ref(&canonical_repository(repository), tag);
-        validate_value(DenyKind::Tag, &reference)?;
         validate_reason(reason)?;
         for digest in digests {
             validate_value(DenyKind::Digest, digest)?;
@@ -664,6 +666,32 @@ mod tests {
         assert_eq!(second.registered_at, first.registered_at);
         assert_eq!(second.reason, "two");
         assert_eq!(index.list().len(), 1);
+    }
+
+    /// 248〜255 文字の 1 要素名は取得経路では有効なので、`library/` を補っても
+    /// 登録・照合・解除できる（正規形には長さ制限をかけない）。
+    #[test]
+    fn long_single_component_name_can_be_added_matched_and_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = DenyIndex::open(dir.path().join("denylist.redb")).unwrap();
+        let name = "a".repeat(250);
+        index.add(DenyKind::Repository, &name, "長い名前").unwrap();
+        assert!(index.is_repository_denied(&name));
+        assert!(index.is_repository_denied(&format!("library/{name}")));
+        assert!(index.remove(DenyKind::Repository, &name).unwrap());
+        assert!(!index.is_repository_denied(&name));
+
+        index.add_tag(&name, "1.0", &[digest('a')], "").unwrap();
+        assert!(index.is_tag_denied(&name, "1.0"));
+        assert!(index.remove(DenyKind::Tag, &format!("{name}:1.0")).unwrap());
+        assert!(!index.is_tag_denied(&name, "1.0"));
+        assert!(!index.is_digest_denied(&digest('a')));
+
+        // 256 文字以上の元の名前は、従来どおり退ける
+        assert!(matches!(
+            index.add(DenyKind::Repository, &"a".repeat(256), ""),
+            Err(DenyError::InvalidValue(_))
+        ));
     }
 
     #[test]

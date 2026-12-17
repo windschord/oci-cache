@@ -837,6 +837,39 @@ async fn denying_a_tag_also_denies_its_manifest_digests() {
     );
 }
 
+/// REQ-0070: `library/nginx:1.27` と書いて登録しても、別の上流に短縮名 `nginx`
+/// として保存された同じ内容のダイジェストが拒否に加わる（入力の表記で結果が
+/// 変わらない）。
+#[tokio::test]
+async fn denying_library_tag_also_denies_content_stored_under_short_name() {
+    let server = MockServer::start().await;
+    register_anonymous_v2(&server).await;
+    let nginx = image("c", "l");
+    // 上流には短縮名 `nginx` で置く。クライアントは `nginx` で取得して保存させる
+    publish(&server, "nginx", "1.27", &nginx).await;
+    publish(&server, "library/alias", "x", &nginx).await;
+    let apps = build_apps(&server.uri());
+    cache_image(&apps.client, "nginx", "1.27", &nginx).await;
+
+    let by_digest = format!(
+        "/v2/library/alias/manifests/{}?ns=docker.io",
+        nginx.manifest_digest
+    );
+    assert_eq!(
+        get_status(&apps.client, &by_digest).await,
+        StatusCode::OK,
+        "拒否前は取得できる（比較対象）"
+    );
+
+    let (status, _) = deny_tag(&apps.admin, "library/nginx:1.27", false).await;
+    assert_eq!(status, StatusCode::OK);
+
+    assert_eq!(
+        get_status(&apps.client, &by_digest).await,
+        StatusCode::FORBIDDEN
+    );
+}
+
 /// REQ-0070: タグが Image Index を指す場合は、その子のマニフェストも拒否する。
 #[tokio::test]
 async fn denying_an_image_index_tag_denies_its_child_manifests() {
@@ -1994,6 +2027,7 @@ async fn admin_ui_explains_tag_denial_limits() {
     assert!(html.contains("accept-note"));
     assert!(html.contains("Accept"));
     assert!(html.contains("すべてのダイジェスト"));
+    assert!(html.contains("別名での配信も止まります"));
 }
 
 /// REQ-0040: 利用者向けの画面は、カタログの `denied` を「拒否中」と表示する。
