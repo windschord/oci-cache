@@ -94,7 +94,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<PathBuf, String>
 async fn run(config: Config) -> std::io::Result<()> {
     let state = AppState::from_config(&config).map_err(std::io::Error::other)?;
     let state = std::sync::Arc::new(state);
-    // REQ-0074 / REQ-0075: 退避・回収・索引の最適化を、要求の処理とは別に定期実行する。
+    // REQ-0074 / REQ-0081: 退避・回収・索引の最適化を、要求の処理とは別に定期実行する。
     let _maintenance = state.spawn_maintenance(oci_cache::storage::MaintenanceSchedule::default());
     let app = build_router_shared(state.clone());
 
@@ -124,7 +124,7 @@ async fn run(config: Config) -> std::io::Result<()> {
                 listen = %admin_config.listen,
                 "oci-cache: 管理用待ち受けを開始します"
             );
-            let admin_app = build_admin_router(state, &admin_config.token);
+            let admin_app = build_admin_router(state.clone(), &admin_config.token);
             Some((admin_listener, admin_app))
         }
         None => {
@@ -133,15 +133,58 @@ async fn run(config: Config) -> std::io::Result<()> {
         }
     };
 
-    match admin {
-        Some((admin_listener, admin_app)) => {
-            tokio::try_join!(
-                serve(listener, config.tls.clone(), app),
-                serve(admin_listener, config.tls, admin_app),
-            )?;
+    let serving = async {
+        match admin {
+            Some((admin_listener, admin_app)) => {
+                tokio::try_join!(
+                    serve(listener, config.tls.clone(), app),
+                    serve(admin_listener, config.tls, admin_app),
+                )?;
+                Ok(())
+            }
+            None => serve(listener, config.tls, app).await,
+        }
+    };
+
+    // 停止の合図を受けたら待ち受け（クライアント向け・管理用のどちらも）を
+    // 手放し、その後に保留中の変更を書き出す。書き出しは定期（30 秒ごと）なので、
+    // 通常の停止でも直近の更新を失い、再起動後に取り直しになるため（REQ-0079 /
+    // REQ-0080）。処理中の要求の完了は待たない（長い blob 転送で停止が
+    // 止まらないようにする。クライアントは取得を再試行できる）。
+    let result = tokio::select! {
+        result = serving => result,
+        () = shutdown_signal() => {
+            tracing::info!("oci-cache: 停止の合図を受けました。保留中の変更を書き出します");
             Ok(())
         }
-        None => serve(listener, config.tls, app).await,
+    };
+    if let Err(err) = state.flush_pending().await {
+        tracing::warn!(%err, "停止前の書き出しに失敗しました。直近の更新は再起動後に取り直します");
+    }
+    result
+}
+
+/// 通常の停止の合図（Ctrl-C、Unix では SIGTERM も）を待つ。
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut stream) => {
+                stream.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        () = ctrl_c => {}
+        () = terminate => {}
     }
 }
 

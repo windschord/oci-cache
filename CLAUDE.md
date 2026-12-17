@@ -129,7 +129,7 @@ tests/access.rs       REQ-0060 〜 0073
 data/
   blobs/sha256/<digest>            全上流で共有（重複排除, REQ-0021）
   upstreams/<registry>/index.json  タグ空間は上流ごと（provenance, REQ-0022）
-  index.redb                       アクセス記録（退避順序の元）。ルーティングメモと統計は主記憶
+  index.redb                       アクセス記録（退避順序の元）・ルーティングメモ・タグの再検証状態。負のキャッシュと統計は主記憶
 ```
 
 ### 越えてはいけない制約

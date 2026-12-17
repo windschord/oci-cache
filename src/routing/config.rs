@@ -90,6 +90,34 @@ pub struct RoutingConfig {
 }
 
 impl RoutingConfig {
+    /// 設定の指紋（REQ-0058 / REQ-0079 / REQ-0080）。
+    ///
+    /// 上流の並び順に加えて、各上流の接続先を決める属性（`base_url`、
+    /// 信頼するトークン発行元 `token_host`）を含める。id を変えずに接続先だけ
+    /// 差し替えても、旧い接続先で確かめたメモやタグ→ダイジェストの対応が
+    /// 有効期間の間使われ続けないようにするため。資格情報は接続先ではなく、
+    /// 平文を永続側へ残したくないので含めない（認証が要る内容は保存もしない:
+    /// REQ-0013）。先頭の版数は形式の識別で、旧形式（id の並びだけ）の値とは
+    /// 必ず異なるため、旧形式を読んだ時は「変わった」扱いになり破棄される。
+    pub fn fingerprint(&self) -> String {
+        let mut out = String::from("v2");
+        for upstream in &self.upstreams {
+            out.push('\u{1e}');
+            out.push_str(&upstream.id);
+            out.push('\u{0}');
+            out.push_str(&upstream.base_url);
+            out.push('\u{0}');
+            match &upstream.token_host {
+                None => out.push('n'),
+                Some(host) => {
+                    out.push('s');
+                    out.push_str(host);
+                }
+            }
+        }
+        out
+    }
+
     /// `id` に一致する上流を探す。
     pub fn find(&self, id: &str) -> Option<&Upstream> {
         self.upstreams.iter().find(|upstream| upstream.id == id)

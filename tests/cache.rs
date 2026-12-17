@@ -2874,3 +2874,221 @@ async fn tag_manifest_with_matching_digest_header_is_stored_and_served() {
     let hex = digest.strip_prefix("sha256:").unwrap();
     assert!(dir.path().join("blobs/sha256").join(hex).exists());
 }
+
+// タグの再検証状態の再起動後の保持（REQ-0080）。
+//
+// 「再起動」は、同じデータディレクトリに対して `AppState` を作り直すことで
+// 表す。`index.redb` は同時に 1 か所しか開けないので、先に作った状態は
+// 破棄してから作り直す。
+
+/// 最初の起動でタグ `latest` を取得して保存し、索引を書き出して終了する。
+async fn first_run_fetching_latest(dir: &std::path::Path, upstream: &MockServer, manifest: &[u8]) {
+    let state = server_state(dir, &upstream.uri(), None);
+    let app = build_router_shared(state.clone());
+    let (status, _, body) = server_get(&app, &format!("/v2/{SERVER_REPO}/manifests/latest")).await;
+    assert_eq!(
+        (status, body.as_slice()),
+        (axum::http::StatusCode::OK, manifest)
+    );
+    state.layout().flush_access().await.unwrap();
+}
+
+/// REQ-0080: 再起動の直後でも、有効期間内のタグは上流へ問い合わせない（`HEAD` も
+/// `GET` も 0 回）。
+#[tokio::test]
+async fn fresh_tag_state_survives_restart_through_the_server() {
+    let manifest = server_manifest();
+    let upstream = serving_upstream(&manifest, b"x").await;
+    let dir = tempdir().unwrap();
+    first_run_fetching_latest(dir.path(), &upstream, &manifest).await;
+    upstream.reset().await;
+
+    let app = build_router_shared(server_state(dir.path(), &upstream.uri(), None));
+    let (status, _, body) = server_get(&app, &format!("/v2/{SERVER_REPO}/manifests/latest")).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(body, manifest);
+    assert!(
+        upstream.received_requests().await.unwrap().is_empty(),
+        "再起動後に有効期間内のタグを上流へ問い合わせている"
+    );
+}
+
+/// REQ-0080 / REQ-0011: 有効期間を過ぎていれば、再起動後でも上流へ再検証する。
+#[tokio::test]
+async fn expired_tag_state_is_revalidated_after_restart_through_the_server() {
+    let manifest = server_manifest();
+    let upstream = serving_upstream(&manifest, b"x").await;
+    let dir = tempdir().unwrap();
+    first_run_fetching_latest(dir.path(), &upstream, &manifest).await;
+    upstream.reset().await;
+    switch_upstream_for_head_revalidation(
+        &upstream,
+        ResponseTemplate::new(200).insert_header("Docker-Content-Digest", digest_of(&manifest)),
+        Some(&manifest),
+    )
+    .await;
+
+    // 有効期間 0（常に期限切れ）で再起動する。
+    let app = build_router_shared(server_state(
+        dir.path(),
+        &upstream.uri(),
+        Some(Duration::ZERO),
+    ));
+    let (status, _, body) = server_get(&app, &format!("/v2/{SERVER_REPO}/manifests/latest")).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(body, manifest);
+    let heads = upstream
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|request| {
+            request.method.as_str() == "HEAD"
+                && request.url.path() == format!("/v2/{SERVER_REPO}/manifests/latest")
+        })
+        .count();
+    assert_eq!(heads, 1, "期限切れのタグを再検証していない");
+}
+
+/// REQ-0080: 保存時刻が現在より未来（時計が戻った）の状態は信用せず、上流へ
+/// 問い合わせる。
+#[tokio::test]
+async fn tag_state_saved_in_the_future_is_not_trusted_after_restart() {
+    let manifest = server_manifest();
+    let upstream = serving_upstream(&manifest, b"x").await;
+    let dir = tempdir().unwrap();
+    first_run_fetching_latest(dir.path(), &upstream, &manifest).await;
+    {
+        let index = oci_cache::storage::AccessIndex::open(dir.path().join("index.redb")).unwrap();
+        let mut states = index.load_tag_states().unwrap();
+        assert_eq!(states.len(), 1, "再検証状態が永続化されていない");
+        let mut state = states.remove(0);
+        state.fetched_at_unix_ms += 24 * 60 * 60 * 1000;
+        index.record_tag_state(&state);
+        index.flush().unwrap();
+    }
+    upstream.reset().await;
+    switch_upstream_for_head_revalidation(
+        &upstream,
+        ResponseTemplate::new(200).insert_header("Docker-Content-Digest", digest_of(&manifest)),
+        Some(&manifest),
+    )
+    .await;
+
+    let app = build_router_shared(server_state(dir.path(), &upstream.uri(), None));
+    let (status, _, _) = server_get(&app, &format!("/v2/{SERVER_REPO}/manifests/latest")).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert!(
+        !upstream.received_requests().await.unwrap().is_empty(),
+        "未来の時刻の状態を有効期間内として扱っている"
+    );
+}
+
+/// REQ-0080 / REQ-0014: 保存時刻が未来の状態は読み捨てず期限切れとして読み込むので、
+/// 再起動後に上流へ届かなくても、保存済みの内容を stale（Warning 110）で返せる。
+#[tokio::test]
+async fn tag_state_saved_in_the_future_is_served_stale_when_upstream_is_down() {
+    let manifest = server_manifest();
+    let upstream = serving_upstream(&manifest, b"x").await;
+    let dir = tempdir().unwrap();
+    first_run_fetching_latest(dir.path(), &upstream, &manifest).await;
+    {
+        let index = oci_cache::storage::AccessIndex::open(dir.path().join("index.redb")).unwrap();
+        let mut state = index.load_tag_states().unwrap().remove(0);
+        state.fetched_at_unix_ms += 24 * 60 * 60 * 1000;
+        index.record_tag_state(&state);
+        index.flush().unwrap();
+    }
+    take_down(&upstream).await;
+
+    let app = build_router_shared(server_state(dir.path(), &upstream.uri(), None));
+    let (status, headers, body) =
+        server_get(&app, &format!("/v2/{SERVER_REPO}/manifests/latest")).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(body, manifest);
+    assert!(
+        headers
+            .get("warning")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.starts_with("110")),
+        "未来の時刻の状態が stale として返されていない: {headers:?}"
+    );
+}
+
+/// REQ-0080: 上流の id と順序が同じでも接続先（`base_url`）が変わっていれば、
+/// 旧い接続先で確かめたタグの再検証状態は使わず、新しい接続先へ問い合わせる。
+#[tokio::test]
+async fn tag_state_is_discarded_on_restart_when_upstream_base_url_changed() {
+    let manifest = server_manifest();
+    let old_upstream = serving_upstream(&manifest, b"x").await;
+    let dir = tempdir().unwrap();
+    first_run_fetching_latest(dir.path(), &old_upstream, &manifest).await;
+
+    // 同じ id・同じ順序で、接続先だけ別のサーバへ差し替えて再起動する。
+    let new_upstream = serving_upstream(&manifest, b"x").await;
+    let app = build_router_shared(server_state(dir.path(), &new_upstream.uri(), None));
+    let (status, _, body) = server_get(&app, &format!("/v2/{SERVER_REPO}/manifests/latest")).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(body, manifest);
+    let asked = new_upstream
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .any(|request| request.url.path() == format!("/v2/{SERVER_REPO}/manifests/latest"));
+    assert!(
+        asked,
+        "旧い接続先で検証した状態を新しい接続先でも使っている"
+    );
+}
+
+/// REQ-0080: 秒で保存していた旧形式の値は誤って解釈せず読み捨てる。
+#[tokio::test]
+async fn legacy_second_based_tag_state_is_ignored() {
+    let manifest = server_manifest();
+    let upstream = serving_upstream(&manifest, b"x").await;
+    let dir = tempdir().unwrap();
+    first_run_fetching_latest(dir.path(), &upstream, &manifest).await;
+    {
+        let db = redb::Database::create(dir.path().join("index.redb")).unwrap();
+        let txn = db.begin_write().unwrap();
+        {
+            let legacy: redb::TableDefinition<&str, (&str, u64)> =
+                redb::TableDefinition::new("tag_state");
+            let mut table = txn.open_table(legacy).unwrap();
+            table
+                .insert("a\0b\0c", ("sha256:x", 1_700_000_000u64))
+                .unwrap();
+        }
+        txn.commit().unwrap();
+    }
+    let index = oci_cache::storage::AccessIndex::open(dir.path().join("index.redb")).unwrap();
+    assert!(
+        index
+            .load_tag_states()
+            .unwrap()
+            .iter()
+            .all(|state| state.digest != "sha256:x"),
+        "旧形式の値を読み込んでいる"
+    );
+}
+
+/// REQ-0080: 通常の停止前に呼ぶ `flush_pending` が、定期の書き出しを待たずに
+/// 保留中のタグの再検証状態を `index.redb` へ書き出す。
+#[tokio::test]
+async fn flush_pending_writes_tag_state_before_shutdown() {
+    let manifest = server_manifest();
+    let upstream = serving_upstream(&manifest, b"x").await;
+    let dir = tempdir().unwrap();
+    let state = server_state(dir.path(), &upstream.uri(), None);
+    let app = build_router_shared(state.clone());
+    let (status, _, _) = server_get(&app, &format!("/v2/{SERVER_REPO}/manifests/latest")).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+
+    state.flush_pending().await.unwrap();
+    drop(app);
+    drop(state);
+
+    let index = oci_cache::storage::AccessIndex::open(dir.path().join("index.redb")).unwrap();
+    assert_eq!(index.load_tag_states().unwrap().len(), 1);
+}

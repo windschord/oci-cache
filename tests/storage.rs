@@ -969,7 +969,7 @@ async fn removed_tag_releases_its_blobs() {
 }
 
 // ---------------------------------------------------------------------------
-// 定期メンテナンス（バックグラウンドのタスク）。REQ-0074 / REQ-0075
+// 定期メンテナンス（バックグラウンドのタスク）。REQ-0074 / REQ-0081
 // ---------------------------------------------------------------------------
 
 use oci_cache::storage::{spawn_maintenance, MaintenanceSchedule};
@@ -1082,7 +1082,7 @@ async fn background_maintenance_flushes_access_records_periodically() {
     task.abort();
 }
 
-/// REQ-0074 / REQ-0075: 長い周期の維持管理が、取得途中の古い残骸を削除する。
+/// REQ-0074 / REQ-0081: 長い周期の維持管理が、取得途中の古い残骸を削除する。
 /// 通知による起動は無いので、周期の処理だけが削除できる。
 #[tokio::test]
 async fn background_maintenance_runs_housekeeping_periodically() {
@@ -1223,7 +1223,7 @@ async fn housekeeping_removes_only_old_temp_files() {
     );
 }
 
-/// REQ-0075: 索引ファイルの最適化で、削除で空いた領域が詰まる。
+/// REQ-0081: 索引ファイルの最適化で、削除で空いた領域が詰まる。
 #[test]
 fn maintenance_compacts_the_access_index() {
     use oci_cache::storage::AccessIndex;
@@ -1244,6 +1244,48 @@ fn maintenance_compacts_the_access_index() {
 
     let after = std::fs::metadata(&path).unwrap().len();
     assert!(after < before, "最適化で縮んでいない: {before} → {after}");
+}
+
+/// REQ-0081: 最適化の後も、ルーティングメモ（REQ-0079）とタグの再検証状態
+/// （REQ-0080）の記録が保たれる。
+#[test]
+fn index_compaction_keeps_routing_memo_and_tag_state() {
+    use oci_cache::storage::{AccessIndex, StoredTagState};
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("index.redb");
+    let index = AccessIndex::open(&path).unwrap();
+    index.reset_routes("docker.io");
+    index.record_route("acme/tool", "docker.io");
+    index.record_tag_state(&StoredTagState {
+        upstream: "docker.io".to_string(),
+        repository: "acme/tool".to_string(),
+        tag: "latest".to_string(),
+        digest: digest_of(b"manifest"),
+        fetched_at_unix_ms: 1_700_000_000_123,
+    });
+    for i in 0..5_000 {
+        index.touch(&format!("sha256:{i:064x}"), 1);
+    }
+    index.flush().unwrap();
+    for i in 0..5_000 {
+        index.remove(&format!("sha256:{i:064x}"));
+    }
+
+    // 未永続化の削除を含めて最適化し、開き直す。
+    assert!(index.compact().unwrap());
+    drop(index);
+    let index = AccessIndex::open(&path).unwrap();
+
+    let routing = index.load_routing().unwrap();
+    assert_eq!(routing.fingerprint.as_deref(), Some("docker.io"));
+    assert_eq!(
+        routing.entries,
+        vec![("acme/tool".to_string(), "docker.io".to_string())]
+    );
+    let tags = index.load_tag_states().unwrap();
+    assert_eq!(tags.len(), 1);
+    assert_eq!(tags[0].tag, "latest");
+    assert_eq!(tags[0].fetched_at_unix_ms, 1_700_000_000_123);
 }
 
 /// REQ-0027: 設定ファイルの `[storage] capacity` が、保存領域の上限として
@@ -1305,7 +1347,7 @@ async fn recording_a_hit_does_not_create_a_record_for_a_vanished_blob() {
     assert_eq!(layout.stored_bytes(), 100);
 }
 
-/// REQ-0075: 長い周期の維持管理（`run_housekeeping_once`）が、索引ファイルの
+/// REQ-0081: 長い周期の維持管理（`run_housekeeping_once`）が、索引ファイルの
 /// 最適化まで行う。削除で空いた領域が詰まり、ファイルが縮む。
 #[tokio::test]
 async fn housekeeping_runs_the_index_compaction() {
@@ -1451,7 +1493,7 @@ async fn eviction_continues_past_a_candidate_that_cannot_be_removed() {
     assert!(stuck.exists(), "消せなかった候補は残る");
 }
 
-/// REQ-0074 / REQ-0075（CodeRabbit 指摘）: 回収が失敗し続けても、同じ周期の残骸の削除と
+/// REQ-0074 / REQ-0081（CodeRabbit 指摘）: 回収が失敗し続けても、同じ周期の残骸の削除と
 /// 索引の最適化は行われる。
 #[tokio::test]
 async fn housekeeping_runs_the_other_steps_when_collection_fails() {
