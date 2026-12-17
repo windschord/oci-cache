@@ -9,11 +9,10 @@
 //! Web UI と観測（`oci_cache::ui`）はいずれも実装済みで、ここではそれらを
 //! 設定ファイルから組み立てて実際に起動するだけを担う。
 //!
-//! `oci_cache::server` は `oci_cache::cache`（`BlobCache` / `ManifestCache`）を
-//! 直接使っており、blob・マニフェストの取得・保存自体は容量による退避・GC
-//! を持つ `oci_cache::storage::Layout` へまだ結線していない（`[storage]
-//! capacity` が今は効かない理由。`oci_cache::server::AppState` のモジュール
-//! doc を参照）。この結線は別途行う。
+//! blob の取得・保存と参照の記録は `oci_cache::storage::Layout` を通る
+//! （容量による退避の根拠）。ただし退避を実行する定期の維持管理と
+//! `[storage] capacity` の設定は、まだ結線していない（`[storage] capacity`
+//! が今は効かない理由）。この結線は別途行う。
 
 use std::net::TcpListener;
 use std::path::PathBuf;

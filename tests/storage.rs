@@ -968,3 +968,23 @@ async fn removed_tag_releases_its_blobs() {
         assert!(!blob_exists(root.path(), &digest_of(bytes)));
     }
 }
+
+/// REQ-0023: 開いてから記録するまでの間に退避・回収で実体が消えていた場合、
+/// 実体の無い記録を作らない（使用量の合計が実際より大きくなり、実在の blob を
+/// 余分に退避してしまう）。
+#[tokio::test]
+async fn recording_a_hit_does_not_create_a_record_for_a_vanished_blob() {
+    let root = tempdir().unwrap();
+    let layout = Layout::new(root.path(), Some(u64::MAX)).unwrap();
+    let content = vec![9u8; 100];
+    let digest = digest_of(&content);
+
+    // 実体が無い（退避されたばかり）digest の命中を記録する
+    layout.record_hit(&digest, 100).await;
+    assert_eq!(layout.stored_bytes(), 0, "実体の無い記録を作った");
+
+    // 実体があれば記録する
+    layout.store_blob(&digest, &content).await.unwrap();
+    layout.record_hit(&digest, 100).await;
+    assert_eq!(layout.stored_bytes(), 100);
+}
