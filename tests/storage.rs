@@ -1805,7 +1805,7 @@ async fn integrity_sampling_does_not_block_other_maintenance() {
         }
         IntegrityStage::Reading => {}
         IntegrityStage::Hashed => finished_in_hook.store(true, Ordering::SeqCst),
-        IntegrityStage::Removing => {}
+        IntegrityStage::Removing | IntegrityStage::Quarantined => {}
     }));
     let layout = Arc::new(layout);
     let schedule = MaintenanceSchedule {
@@ -1921,9 +1921,91 @@ async fn integrity_sampling_keeps_an_entry_replaced_just_before_removal() {
     let leftovers: Vec<_> = std::fs::read_dir(path.parent().unwrap())
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
-        .filter(|name| name.to_string_lossy().contains(".tmp."))
+        .filter(|name| name.to_string_lossy().contains(".quarantine."))
         .collect();
     assert!(leftovers.is_empty(), "隔離名が残った: {leftovers:?}");
+}
+
+/// REQ-0077: 隔離中のファイルを、一時ファイルの掃除（古い更新時刻のものを消す）が
+/// 消してはならない。rename は更新時刻を変えないため、置き換わった古い正常な実体
+/// （更新時刻が 2 時間前）が隔離名のまま掃除に消されると、正常な実体を失う。
+#[tokio::test]
+async fn integrity_sampling_quarantine_survives_temp_file_cleanup() {
+    use oci_cache::storage::IntegrityStage;
+
+    let root = tempdir().unwrap();
+    let mut layout = Layout::new(root.path(), Some(u64::MAX)).unwrap();
+    let content = b"healthy content that is old".to_vec();
+    let digest = digest_of(&content);
+    layout.store_blob(&digest, &content).await.unwrap();
+    let path = layout.blob_path(&digest).unwrap();
+    std::fs::write(&path, b"bit rot").unwrap();
+    let (replace_path, healthy) = (path.clone(), content.clone());
+    let shared: Arc<std::sync::OnceLock<Arc<Layout>>> = Arc::default();
+    let shared_in_hook = Arc::clone(&shared);
+    layout.set_integrity_hook(Arc::new(move |stage, _| match stage {
+        // 破損の判定の後、隔離の直前に、2 時間前に作られた正常な実体へ置き換える。
+        IntegrityStage::Removing => {
+            let tmp = replace_path.with_extension("swap");
+            std::fs::write(&tmp, &healthy).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&tmp)
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() - Duration::from_secs(2 * 60 * 60))
+                .unwrap();
+            std::fs::rename(&tmp, &replace_path).unwrap();
+        }
+        // 隔離した後、確認の前に、別の維持管理が一時ファイルの掃除を行う。
+        IntegrityStage::Quarantined => {
+            let layout = Arc::clone(shared_in_hook.get().unwrap());
+            std::thread::spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(async {
+                        layout.run_housekeeping_once().await.unwrap();
+                    });
+            })
+            .join()
+            .unwrap();
+        }
+        _ => {}
+    }));
+    let layout = Arc::new(layout);
+    shared.set(Arc::clone(&layout)).ok().unwrap();
+
+    let report = layout.verify_integrity_once(u64::MAX).await.unwrap();
+
+    assert!(report.corrupted.is_empty(), "置き換えられた実体を数えた");
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        content,
+        "掃除が隔離中の正常な実体を消した"
+    );
+}
+
+/// REQ-0077: 異常終了で取り残された隔離ファイルは、次の検査の開始時に消える。
+#[tokio::test]
+async fn integrity_sampling_removes_leftover_quarantine_files() {
+    let root = tempdir().unwrap();
+    let layout = Layout::new(root.path(), Some(u64::MAX)).unwrap();
+    let content = b"healthy".to_vec();
+    let digest = digest_of(&content);
+    layout.store_blob(&digest, &content).await.unwrap();
+    let path = layout.blob_path(&digest).unwrap();
+    let leftover = path.with_file_name(format!(
+        "{}.quarantine.1234.0",
+        path.file_name().unwrap().to_string_lossy()
+    ));
+    std::fs::write(&leftover, b"orphan").unwrap();
+
+    let report = layout.verify_integrity_once(u64::MAX).await.unwrap();
+
+    assert!(!leftover.exists(), "取り残しの隔離ファイルが残った");
+    assert!(path.exists(), "通常の実体を消した");
+    assert_eq!(report.checked, 1, "隔離ファイルを blob として検査した");
 }
 
 /// REQ-0077: sha512 で保存された内容も検査する（破損は削除し、正常なものは残す）。

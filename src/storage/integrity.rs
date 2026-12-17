@@ -55,6 +55,8 @@ pub enum IntegrityStage {
     Hashed,
     /// 破損と判定した後、実体を隔離して削除する直前。
     Removing,
+    /// 実体を隔離名へ移した後、同一性の確認と削除（または復元）へ進む前。
+    Quarantined,
 }
 
 /// 節目で呼ばれる関数。検査の読み込みを行う専用スレッドの上で呼ばれるため、
@@ -138,6 +140,7 @@ impl Layout {
         &self,
         budget_bytes: u64,
     ) -> Result<IntegrityReport, BlobFetchError> {
+        self.remove_leftover_quarantine().await;
         let plan = self.plan_integrity_check(budget_bytes).await?;
         let mut report = IntegrityReport::default();
         for (digest, size) in plan {
@@ -174,6 +177,26 @@ impl Layout {
             }
         }
         Ok(report)
+    }
+
+    /// 異常終了で取り残された隔離ファイル（`<hex>.quarantine.<pid>.<n>`）を消す。
+    ///
+    /// 検査は 1 本のタスクで逐次に動き（`maintenance::integrity_loop`）、隔離は
+    /// 1 件の処理の中で完結する。そのため検査の開始時に残っている隔離ファイルは、
+    /// すべて取り残しである。同じ保存領域に対して検査を並行して走らせる経路は
+    /// 無い前提（並行させるなら、処理中の名前を主記憶の集合で保護すること）。
+    async fn remove_leftover_quarantine(&self) {
+        for algorithm in ["sha256", "sha512"] {
+            let dir = self.root.join("blobs").join(algorithm);
+            let Ok(mut entries) = tokio::fs::read_dir(&dir).await else {
+                continue;
+            };
+            while let Ok(Some(entry)) = entries.next_entry().await {
+                if entry.file_name().to_string_lossy().contains(".quarantine.") {
+                    let _ = tokio::fs::remove_file(entry.path()).await;
+                }
+            }
+        }
     }
 
     /// 今回検査する対象を、検査が古い順に選ぶ。
@@ -293,9 +316,12 @@ impl Layout {
             }
         };
         static QUARANTINE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        // 隔離名に `.tmp.` を含めない。含めると一時ファイルの掃除（更新時刻が古い
+        // ものを消す）の対象になり、rename では更新時刻が変わらないため、置き換わって
+        // いた古い正常な実体が、確認と復元の前に消える。
         let mut quarantine_name = path.file_name().unwrap_or_default().to_os_string();
         quarantine_name.push(format!(
-            ".tmp.quarantine.{}.{}",
+            ".quarantine.{}.{}",
             std::process::id(),
             QUARANTINE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
@@ -310,6 +336,9 @@ impl Layout {
                 tracing::warn!(%digest, %err, "破損した内容を隔離できませんでした");
                 return;
             }
+        }
+        if let Some(hook) = &self.integrity_hook {
+            hook(IntegrityStage::Quarantined, digest);
         }
         let moved = tokio::fs::symlink_metadata(&quarantine)
             .await
