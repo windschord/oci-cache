@@ -837,6 +837,65 @@ async fn denying_a_tag_also_denies_its_manifest_digests() {
     );
 }
 
+/// REQ-0070: `library/nginx:1.27` と書いて登録しても、別の上流に短縮名 `nginx`
+/// として保存された同じ内容のダイジェストが拒否に加わる（入力の表記で結果が
+/// 変わらない）。
+#[tokio::test]
+async fn denying_library_tag_also_denies_content_stored_under_short_name() {
+    let server = MockServer::start().await;
+    register_anonymous_v2(&server).await;
+    let nginx = image("c", "l");
+    // 上流には短縮名 `nginx` で置く。クライアントは `nginx` で取得して保存させる
+    publish(&server, "nginx", "1.27", &nginx).await;
+    publish(&server, "library/alias", "x", &nginx).await;
+    let apps = build_apps(&server.uri());
+    cache_image(&apps.client, "nginx", "1.27", &nginx).await;
+
+    let by_digest = format!(
+        "/v2/library/alias/manifests/{}?ns=docker.io",
+        nginx.manifest_digest
+    );
+    assert_eq!(
+        get_status(&apps.client, &by_digest).await,
+        StatusCode::OK,
+        "拒否前は取得できる（比較対象）"
+    );
+
+    let (status, _) = deny_tag(&apps.admin, "library/nginx:1.27", false).await;
+    assert_eq!(status, StatusCode::OK);
+
+    assert_eq!(
+        get_status(&apps.client, &by_digest).await,
+        StatusCode::FORBIDDEN
+    );
+}
+
+/// REQ-0069 / REQ-0070: 取得経路で有効な 250 文字の 1 要素名のタグも、管理 API から
+/// 拒否できる（正規形 `library/<名前>` は 255 文字を超えるが、検証は入力に対して行う）。
+#[tokio::test]
+async fn long_single_element_tag_can_be_denied_through_the_admin_api() {
+    let server = MockServer::start().await;
+    register_anonymous_v2(&server).await;
+    let name = "a".repeat(250);
+    let content = image("c-long", "l-long");
+    // 取得経路の上限は 255 文字なので、この名前は `library/` を付けずに届く
+    // （docker.io 以外の上流で 1 要素名を使う場合など）。
+    publish(&server, &name, "1.0", &content).await;
+    let apps = build_apps(&server.uri());
+    cache_image(&apps.client, &name, "1.0", &content).await;
+
+    let (status, _) = deny_tag(&apps.admin, &format!("{name}:1.0"), false).await;
+    assert_eq!(status, StatusCode::OK, "250 文字の 1 要素名を登録できない");
+    assert_eq!(
+        get_status(
+            &apps.client,
+            &format!("/v2/{name}/manifests/1.0?ns=docker.io")
+        )
+        .await,
+        StatusCode::FORBIDDEN
+    );
+}
+
 /// REQ-0070: タグが Image Index を指す場合は、その子のマニフェストも拒否する。
 #[tokio::test]
 async fn denying_an_image_index_tag_denies_its_child_manifests() {
@@ -1759,4 +1818,278 @@ async fn digests_are_matched_in_canonical_form_only() {
             "{bad}"
         );
     }
+}
+
+/// REQ-0060 / REQ-0062: docker.io の 1 要素の名前（`nginx`）で登録した拒否は、
+/// 実際に流れてくる `library/nginx` の要求を止める。登録の応答と一覧は正規形で
+/// 返り、解除も `nginx` の書き方で行える。
+#[tokio::test]
+async fn single_element_repository_is_denied_as_library_path() {
+    let server = MockServer::start().await;
+    register_anonymous_v2(&server).await;
+    let content = manifest_bytes();
+    register_manifest(&server, REPO, "latest", &content).await;
+    let apps = build_apps(&server.uri());
+    let uri = format!("/v2/{REPO}/manifests/latest?ns=docker.io");
+    assert_eq!(get_status(&apps.client, &uri).await, StatusCode::OK);
+
+    assert_eq!(
+        deny(&apps.admin, "repository", "nginx").await,
+        StatusCode::OK
+    );
+    assert_eq!(get_status(&apps.client, &uri).await, StatusCode::FORBIDDEN);
+    let (_, _, list) = send(&apps.admin, "GET", "/admin/api/denylist", Some(TOKEN), None).await;
+    let list: serde_json::Value = serde_json::from_slice(&list).unwrap();
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["value"], REPO);
+
+    // 正規形で登録し直しても 1 件のまま
+    assert_eq!(deny(&apps.admin, "repository", REPO).await, StatusCode::OK);
+    let (_, _, list) = send(&apps.admin, "GET", "/admin/api/denylist", Some(TOKEN), None).await;
+    let list: serde_json::Value = serde_json::from_slice(&list).unwrap();
+    assert_eq!(list.as_array().unwrap().len(), 1);
+
+    // 1 要素の書き方で解除できる
+    assert_eq!(
+        lift(&apps.admin, "repository", "nginx").await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(get_status(&apps.client, &uri).await, StatusCode::OK);
+    // 取得要求の経路は変えない: 2 要素以上の名前は補わない
+    assert_eq!(
+        deny(&apps.admin, "repository", "myorg/nginx").await,
+        StatusCode::OK
+    );
+    assert_eq!(get_status(&apps.client, &uri).await, StatusCode::OK);
+}
+
+/// REQ-0069 / REQ-0070: タグを `nginx:1.27` と書いて選んでも、`library/nginx:1.27`
+/// として登録し、そのタグとマニフェストを止める。
+#[tokio::test]
+async fn single_element_tag_is_denied_as_library_path() {
+    let server = MockServer::start().await;
+    register_anonymous_v2(&server).await;
+    let nginx = image("c", "l");
+    publish(&server, REPO, "1.27", &nginx).await;
+    let apps = build_apps(&server.uri());
+    cache_image(&apps.client, REPO, "1.27", &nginx).await;
+
+    let (status, entry) = deny_tag(&apps.admin, "nginx:1.27", false).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(entry["value"], format!("{REPO}:1.27"));
+    assert_eq!(
+        get_status(
+            &apps.client,
+            &format!("/v2/{REPO}/manifests/1.27?ns=docker.io")
+        )
+        .await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        get_status(
+            &apps.client,
+            &format!(
+                "/v2/{REPO}/manifests/{}?ns=docker.io",
+                nginx.manifest_digest
+            )
+        )
+        .await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        lift(&apps.admin, "tag", "nginx:1.27").await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        get_status(
+            &apps.client,
+            &format!("/v2/{REPO}/manifests/1.27?ns=docker.io")
+        )
+        .await,
+        StatusCode::OK
+    );
+}
+
+/// REQ-0070: docker.io 以外の上流は `nginx` を 1 要素の名前のまま保存する。
+/// `library/nginx` と `nginx` の両方に同じタグがある時、どちらの内容の
+/// ダイジェストも拒否する（正規形でしか引かないと `nginx` 側が漏れる）。
+#[tokio::test]
+async fn tag_denial_covers_single_element_name_stored_on_other_upstream() {
+    let (docker, ghcr) = (MockServer::start().await, MockServer::start().await);
+    let (from_docker, from_ghcr) = (image("c-d", "l-d"), image("c-g", "l-g"));
+    register_anonymous_v2(&docker).await;
+    register_anonymous_v2(&ghcr).await;
+    publish(&docker, REPO, "1.27", &from_docker).await;
+    publish(&ghcr, "nginx", "1.27", &from_ghcr).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = RoutingConfig {
+        upstreams: vec![
+            Upstream::new("docker.io", docker.uri()),
+            Upstream::new("ghcr.io", ghcr.uri()),
+        ],
+        probe_timeout: Duration::from_secs(5),
+        ..Default::default()
+    };
+    let state = Arc::new(AppState::new(config, dir.path()));
+    let client = build_router_shared(state.clone());
+    let admin = build_admin_router(state, TOKEN);
+    assert_eq!(
+        get_status(&client, &format!("/v2/{REPO}/manifests/1.27?ns=docker.io")).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        get_status(&client, "/v2/nginx/manifests/1.27?ns=ghcr.io").await,
+        StatusCode::OK
+    );
+
+    assert_eq!(
+        deny_tag(&admin, "nginx:1.27", false).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        get_status(
+            &client,
+            &format!(
+                "/v2/{REPO}/manifests/{}?ns=docker.io",
+                from_docker.manifest_digest
+            )
+        )
+        .await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        get_status(
+            &client,
+            &format!(
+                "/v2/nginx/manifests/{}?ns=ghcr.io",
+                from_ghcr.manifest_digest
+            )
+        )
+        .await,
+        StatusCode::FORBIDDEN
+    );
+}
+
+/// REQ-0040: 拒否中の対象もカタログから消さず、`denied: true` を付けて返す
+/// （リポジトリ・タグ・ダイジェストのいずれの拒否でも）。拒否していないものは
+/// `denied: false`。
+#[tokio::test]
+async fn catalog_marks_denied_entries_without_hiding_them() {
+    let server = MockServer::start().await;
+    register_anonymous_v2(&server).await;
+    let (a, b, c) = (
+        image("c-a", "l-a"),
+        image("c-b", "l-b"),
+        image("c-c", "l-c"),
+    );
+    publish(&server, REPO, "1.27", &a).await;
+    publish(&server, "library/redis", "7", &b).await;
+    publish(&server, "library/alpine", "3", &c).await;
+    let apps = build_apps(&server.uri());
+    for (repo, tag, img) in [
+        (REPO, "1.27", &a),
+        ("library/redis", "7", &b),
+        ("library/alpine", "3", &c),
+    ] {
+        cache_image(&apps.client, repo, tag, img).await;
+    }
+
+    let denied_of = |catalog: &serde_json::Value, repo: &str| {
+        catalog
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["repository"] == repo)
+            .unwrap_or_else(|| panic!("{repo} が一覧に無い: {catalog:?}"))["denied"]
+            .clone()
+    };
+    let catalog = |apps: &Apps| {
+        let client = apps.client.clone();
+        async move {
+            let (_, _, body) = send(&client, "GET", "/api/catalog", None, None).await;
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()
+        }
+    };
+    let before = catalog(&apps).await;
+    for repo in [REPO, "library/redis", "library/alpine"] {
+        assert_eq!(denied_of(&before, repo), false, "{repo}");
+    }
+
+    assert_eq!(
+        deny(&apps.admin, "repository", "nginx").await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        deny_tag(&apps.admin, "library/redis:7", false).await.0,
+        StatusCode::OK
+    );
+    let after = catalog(&apps).await;
+    assert_eq!(
+        after.as_array().unwrap().len(),
+        3,
+        "一覧から消してはならない"
+    );
+    assert_eq!(denied_of(&after, REPO), true);
+    assert_eq!(denied_of(&after, "library/redis"), true);
+    assert_eq!(denied_of(&after, "library/alpine"), false);
+
+    assert_eq!(
+        deny(&apps.admin, "digest", &c.manifest_digest).await,
+        StatusCode::OK
+    );
+    assert_eq!(denied_of(&catalog(&apps).await, "library/alpine"), true);
+}
+
+/// REQ-0068: 管理画面は、Accept によってタグが指すマニフェストが変わりうること
+/// と、イメージ全体を止める方法を運用者に説明する。
+#[tokio::test]
+async fn admin_ui_explains_tag_denial_limits() {
+    let server = MockServer::start().await;
+    register_anonymous_v2(&server).await;
+    let apps = build_apps(&server.uri());
+    let (_, _, html) = send(&apps.admin, "GET", "/admin.html", None, None).await;
+    let html = String::from_utf8(html).unwrap();
+    assert!(html.contains("accept-note"));
+    assert!(html.contains("Accept"));
+    assert!(html.contains("すべてのダイジェスト"));
+    assert!(html.contains("別名での配信も止まります"));
+}
+
+/// REQ-0040: 利用者向けの画面は、カタログの `denied` を「拒否中」と表示する。
+#[tokio::test]
+async fn user_ui_shows_denied_mark() {
+    let server = MockServer::start().await;
+    let apps = build_apps(&server.uri());
+    let (status, _, js) = send(&apps.client, "GET", "/app.js", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let js = String::from_utf8(js).unwrap();
+    assert!(js.contains("entry.denied"));
+    assert!(js.contains("拒否中"));
+}
+
+/// REQ-0060: `.` や `..` を含む対象は、リポジトリ・タグのどちらでも登録を
+/// 受け付けない（取得の経路で退けられる書き方を「止めたつもり」で登録させない）。
+#[tokio::test]
+async fn dot_segments_are_rejected_when_registering() {
+    let server = MockServer::start().await;
+    register_anonymous_v2(&server).await;
+    let apps = build_apps(&server.uri());
+    for bad in ["a/../b", "a/./b", "..", ".", "../a", "./a", "a/..", "a/."] {
+        assert_eq!(
+            deny(&apps.admin, "repository", bad).await,
+            StatusCode::BAD_REQUEST,
+            "repository {bad:?}"
+        );
+        assert_eq!(
+            deny_tag(&apps.admin, &format!("{bad}:1.0"), false).await.0,
+            StatusCode::BAD_REQUEST,
+            "tag {bad:?}"
+        );
+    }
+    let (_, _, list) = send(&apps.admin, "GET", "/admin/api/denylist", Some(TOKEN), None).await;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&list).unwrap(),
+        serde_json::json!([])
+    );
 }

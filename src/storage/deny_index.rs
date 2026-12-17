@@ -138,6 +138,8 @@ impl DenyIndex {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, DenyError> {
         let db = Database::create(path).map_err(redb::Error::from)?;
         let mut entries = BTreeMap::new();
+        let mut stale_keys: Vec<String> = Vec::new();
+        let mut dirty = false;
         {
             // 初回起動で表が無い場合に備えて、書き込みで表を作ってから読む。
             let write_txn = db.begin_write().map_err(redb::Error::from)?;
@@ -155,17 +157,55 @@ impl DenyIndex {
                 let kind = DenyKind::parse(kind).ok_or_else(corrupt)?;
                 let stored =
                     serde_json::from_str::<StoredValue>(value.value()).map_err(|_| corrupt())?;
-                entries.insert(
-                    (kind, target.to_string()),
-                    DenyEntry {
-                        kind,
-                        value: target.to_string(),
-                        reason: stored.reason,
-                        registered_at: stored.registered_at,
-                        manual: stored.manual,
-                        sources: stored.sources,
-                    },
-                );
+                // 以前の版が保存した `nginx` のような 1 要素の行は、登録・照合と
+                // 同じ正規形（`library/nginx`）へ読み替える（L2）。
+                let canonical = canonical_value(kind, target);
+                if canonical != target {
+                    stale_keys.push(key.to_string());
+                    dirty = true;
+                }
+                let sources = canonical_sources(&stored.sources);
+                dirty |= sources != stored.sources;
+                let incoming = DenyEntry {
+                    kind,
+                    value: canonical.clone(),
+                    reason: stored.reason,
+                    registered_at: stored.registered_at,
+                    manual: stored.manual,
+                    sources,
+                };
+                match entries.entry((kind, canonical)) {
+                    std::collections::btree_map::Entry::Vacant(slot) => {
+                        slot.insert(incoming);
+                    }
+                    std::collections::btree_map::Entry::Occupied(mut slot) => {
+                        // 正規化で重複した行は 1 つにまとめる。
+                        dirty = true;
+                        merge_entry(slot.get_mut(), incoming);
+                    }
+                }
+            }
+            if dirty {
+                // 読み替えた結果を保存し、古い書き方の行が再起動で復活したり、
+                // 解除しても残ったりしないようにする。
+                drop(table);
+                drop(read_txn);
+                let write_txn = db.begin_write().map_err(redb::Error::from)?;
+                {
+                    let mut table = write_txn
+                        .open_table(DENY_TABLE)
+                        .map_err(redb::Error::from)?;
+                    for key in &stale_keys {
+                        table.remove(key.as_str()).map_err(redb::Error::from)?;
+                    }
+                    for entry in entries.values() {
+                        let key = format!("{}:{}", entry.kind.as_str(), entry.value);
+                        table
+                            .insert(key.as_str(), stored_json(entry).as_str())
+                            .map_err(redb::Error::from)?;
+                    }
+                }
+                write_txn.commit().map_err(redb::Error::from)?;
             }
         }
         Ok(Self {
@@ -177,7 +217,7 @@ impl DenyIndex {
 
     /// `repository` が拒否されているか（主記憶のみで判定する）。
     pub fn is_repository_denied(&self, repository: &str) -> bool {
-        self.contains(DenyKind::Repository, repository)
+        self.contains(DenyKind::Repository, &canonical_repository(repository))
     }
 
     /// `digest` が拒否されているか（主記憶のみで判定する）。
@@ -187,7 +227,10 @@ impl DenyIndex {
 
     /// `repository` の `tag` が拒否されているか（主記憶のみで判定する）。
     pub fn is_tag_denied(&self, repository: &str, tag: &str) -> bool {
-        self.contains(DenyKind::Tag, &tag_ref(repository, tag))
+        self.contains(
+            DenyKind::Tag,
+            &tag_ref(&canonical_repository(repository), tag),
+        )
     }
 
     fn contains(&self, kind: DenyKind, value: &str) -> bool {
@@ -219,7 +262,10 @@ impl DenyIndex {
     /// 保つ）。`Tag` はタグ名だけを登録する（導出したダイジェストを伴う
     /// 登録は [`DenyIndex::add_tag`]）。
     pub fn add(&self, kind: DenyKind, value: &str, reason: &str) -> Result<DenyEntry, DenyError> {
+        // 検証は入力のまま行う。正規形は `library/` を足して 255 文字を超えうるが、
+        // 内部のキーなので長さは制限しない（取得経路で有効な名前を拒まないため）。
         validate_value(kind, value)?;
+        let value = &canonical_value(kind, value);
         validate_reason(reason)?;
         let _writer = self.lock_writer();
         let entry = self.manual_entry(kind, value, reason);
@@ -237,8 +283,8 @@ impl DenyIndex {
         digests: &[String],
         reason: &str,
     ) -> Result<DenyEntry, DenyError> {
-        let reference = tag_ref(repository, tag);
-        validate_value(DenyKind::Tag, &reference)?;
+        validate_value(DenyKind::Tag, &tag_ref(repository, tag))?;
+        let reference = tag_ref(&canonical_repository(repository), tag);
         validate_reason(reason)?;
         for digest in digests {
             validate_value(DenyKind::Digest, digest)?;
@@ -260,7 +306,7 @@ impl DenyIndex {
         tag: &str,
         digests: &[String],
     ) -> Result<bool, DenyError> {
-        let reference = tag_ref(repository, tag);
+        let reference = tag_ref(&canonical_repository(repository), tag);
         for digest in digests {
             validate_value(DenyKind::Digest, digest)?;
         }
@@ -309,6 +355,7 @@ impl DenyIndex {
     ///   （[`DenyError::DerivedFromTag`]）。運用者の直接登録でもあり、かつ
     ///   タグにも由来するものは、直接登録の分だけを外して拒否は続ける。
     pub fn remove(&self, kind: DenyKind, value: &str) -> Result<bool, DenyError> {
+        let value = &canonical_value(kind, value);
         let _writer = self.lock_writer();
         let Some(existing) = self.get(kind, value) else {
             return Ok(false);
@@ -399,13 +446,7 @@ impl DenyIndex {
             for change in &changes {
                 match change {
                     Change::Put(entry) => {
-                        let stored = serde_json::to_string(&StoredValue {
-                            reason: entry.reason.clone(),
-                            registered_at: entry.registered_at,
-                            manual: entry.manual,
-                            sources: entry.sources.clone(),
-                        })
-                        .expect("StoredValue は直列化できる");
+                        let stored = stored_json(entry);
                         let key = format!("{}:{}", entry.kind.as_str(), entry.value);
                         table
                             .insert(key.as_str(), stored.as_str())
@@ -436,6 +477,76 @@ impl DenyIndex {
             }
         }
         Ok(())
+    }
+}
+
+fn stored_json(entry: &DenyEntry) -> String {
+    serde_json::to_string(&StoredValue {
+        reason: entry.reason.clone(),
+        registered_at: entry.registered_at,
+        manual: entry.manual,
+        sources: entry.sources.clone(),
+    })
+    .expect("StoredValue は直列化できる")
+}
+
+/// リポジトリ参照の正規形。`/` を含まない 1 要素の名前（例: `nginx`）は
+/// docker.io の公式イメージを指すので `library/nginx` に補う（L2）。
+///
+/// 拒否リストは上流を指定せずにリポジトリ参照だけで登録するため、登録時に
+/// 上流を見て補うかを決められない。実際に 1 要素の名前を使うのは docker.io
+/// だけ（ghcr.io や quay.io は所有者との 2 要素以上が要る）なので、拒否リストの
+/// 扱いに限って常に補う。取得要求の経路・保存名は変えない（クライアントは自分で
+/// `library/` を付けて送る）。
+pub fn canonical_repository(name: &str) -> String {
+    if !name.is_empty() && !name.contains('/') {
+        format!("library/{name}")
+    } else {
+        name.to_string()
+    }
+}
+
+/// 種類ごとの対象の正規形。タグは `リポジトリ参照:タグ` のリポジトリ部分だけを補う。
+pub fn canonical_value(kind: DenyKind, value: &str) -> String {
+    match kind {
+        DenyKind::Repository => canonical_repository(value),
+        DenyKind::Tag => match value.rsplit_once(':') {
+            Some((repository, tag)) => tag_ref(&canonical_repository(repository), tag),
+            None => value.to_string(),
+        },
+        DenyKind::Digest => value.to_string(),
+    }
+}
+
+fn canonical_sources(sources: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for source in sources {
+        let canonical = canonical_value(DenyKind::Tag, source);
+        if !out.contains(&canonical) {
+            out.push(canonical);
+        }
+    }
+    out
+}
+
+/// 正規化で重複した 2 行を `base` に 1 つにまとめる。
+fn merge_entry(base: &mut DenyEntry, other: DenyEntry) {
+    // 理由は `registered_at` を採った行（古い方＝最初に登録した方）に揃える。
+    // redb のキー順で決まると、登録時刻と理由の基準が食い違うため。ただし手動登録の
+    // 理由は、由来から組み立てただけの理由より優先する。
+    let other_is_older = other.registered_at < base.registered_at;
+    if (other.manual && !base.manual) || (other.manual == base.manual && other_is_older) {
+        base.reason = other.reason;
+    }
+    base.registered_at = base.registered_at.min(other.registered_at);
+    base.manual |= other.manual;
+    for source in other.sources {
+        if !base.sources.contains(&source) {
+            base.sources.push(source);
+        }
+    }
+    if !base.manual {
+        base.reason = derived_reason(&base.sources);
     }
 }
 
@@ -555,6 +666,32 @@ mod tests {
         assert_eq!(second.registered_at, first.registered_at);
         assert_eq!(second.reason, "two");
         assert_eq!(index.list().len(), 1);
+    }
+
+    /// 248〜255 文字の 1 要素名は取得経路では有効なので、`library/` を補っても
+    /// 登録・照合・解除できる（正規形には長さ制限をかけない）。
+    #[test]
+    fn long_single_component_name_can_be_added_matched_and_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = DenyIndex::open(dir.path().join("denylist.redb")).unwrap();
+        let name = "a".repeat(250);
+        index.add(DenyKind::Repository, &name, "長い名前").unwrap();
+        assert!(index.is_repository_denied(&name));
+        assert!(index.is_repository_denied(&format!("library/{name}")));
+        assert!(index.remove(DenyKind::Repository, &name).unwrap());
+        assert!(!index.is_repository_denied(&name));
+
+        index.add_tag(&name, "1.0", &[digest('a')], "").unwrap();
+        assert!(index.is_tag_denied(&name, "1.0"));
+        assert!(index.remove(DenyKind::Tag, &format!("{name}:1.0")).unwrap());
+        assert!(!index.is_tag_denied(&name, "1.0"));
+        assert!(!index.is_digest_denied(&digest('a')));
+
+        // 256 文字以上の元の名前は、従来どおり退ける
+        assert!(matches!(
+            index.add(DenyKind::Repository, &"a".repeat(256), ""),
+            Err(DenyError::InvalidValue(_))
+        ));
     }
 
     #[test]
@@ -850,5 +987,102 @@ mod tests {
         ));
         let reason = "あ".repeat(MAX_REASON_CHARS);
         assert!(index.add(DenyKind::Repository, "a/b", &reason).is_ok());
+    }
+
+    #[test]
+    fn single_element_names_are_canonicalized_on_add_match_and_remove() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = DenyIndex::open(dir.path().join("denylist.redb")).unwrap();
+        let entry = index.add(DenyKind::Repository, "nginx", "").unwrap();
+        assert_eq!(entry.value, "library/nginx");
+        assert!(index.is_repository_denied("nginx"));
+        assert!(index.is_repository_denied("library/nginx"));
+        assert!(!index.is_repository_denied("myorg/nginx"));
+        index
+            .add(DenyKind::Repository, "library/nginx", "")
+            .unwrap();
+        assert_eq!(index.list().len(), 1);
+        index.add(DenyKind::Tag, "redis:7", "").unwrap();
+        assert!(index.is_tag_denied("library/redis", "7"));
+        assert!(index.is_tag_denied("redis", "7"));
+        assert!(index.remove(DenyKind::Repository, "nginx").unwrap());
+        assert!(!index.is_repository_denied("library/nginx"));
+    }
+
+    #[test]
+    fn rows_saved_as_single_element_are_merged_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("denylist.redb");
+        {
+            let db = Database::create(&path).unwrap();
+            let txn = db.begin_write().unwrap();
+            {
+                let mut table = txn.open_table(DENY_TABLE).unwrap();
+                let row = |reason: &str, at: u64| {
+                    format!(r#"{{"reason":"{reason}","registered_at":{at}}}"#)
+                };
+                table
+                    .insert("repository:nginx", row("古い", 10).as_str())
+                    .unwrap();
+                table
+                    .insert("repository:library/nginx", row("新しい", 20).as_str())
+                    .unwrap();
+                table.insert("tag:redis:7", row("t", 5).as_str()).unwrap();
+            }
+            txn.commit().unwrap();
+        }
+        {
+            let index = DenyIndex::open(&path).unwrap();
+            let list = index.list();
+            assert_eq!(list.len(), 2, "{list:?}");
+            let repo = list
+                .iter()
+                .find(|e| e.kind == DenyKind::Repository)
+                .unwrap();
+            assert_eq!(repo.value, "library/nginx");
+            assert_eq!(repo.registered_at, 10);
+            // 理由も、古い方（最初に登録した行）に揃える
+            assert_eq!(repo.reason, "古い");
+            assert!(index.is_tag_denied("library/redis", "7"));
+            // 解除が再起動で巻き戻らない
+            assert!(index.remove(DenyKind::Repository, "nginx").unwrap());
+        }
+        let index = DenyIndex::open(&path).unwrap();
+        assert!(!index.is_repository_denied("nginx"));
+        assert!(index.is_tag_denied("redis", "7"));
+    }
+
+    #[test]
+    fn rejects_dot_segments_in_repository_and_tag_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = DenyIndex::open(dir.path().join("denylist.redb")).unwrap();
+        for bad in [
+            "a/../b",
+            "a/./b",
+            "..",
+            ".",
+            "../a",
+            "./a",
+            "a/..",
+            "a/.",
+            "a/b/../..",
+            "a/%2e%2e/b",
+        ] {
+            assert!(
+                matches!(
+                    index.add(DenyKind::Repository, bad, ""),
+                    Err(DenyError::InvalidValue(_))
+                ),
+                "repository {bad:?}"
+            );
+            assert!(
+                matches!(
+                    index.add(DenyKind::Tag, &format!("{bad}:1.0"), ""),
+                    Err(DenyError::InvalidValue(_))
+                ),
+                "tag {bad:?}"
+            );
+        }
+        assert!(index.list().is_empty());
     }
 }

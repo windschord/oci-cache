@@ -86,6 +86,15 @@ function renderRow(entry) {
     cell.textContent = text;
     row.appendChild(cell);
   }
+  // 運用者が配信を止めている対象は、一覧に残したまま「拒否中」と示す。
+  if (entry.denied) {
+    row.classList.add("denied");
+    const mark = document.createElement("span");
+    mark.className = "denied-mark";
+    mark.textContent = "拒否中";
+    row.firstChild.appendChild(document.createTextNode(" "));
+    row.firstChild.appendChild(mark);
+  }
 
   const actionCell = document.createElement("td");
   const button = document.createElement("button");

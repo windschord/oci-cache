@@ -23,7 +23,9 @@ mod maintenance;
 mod tag_index;
 
 pub use access_index::{AccessIndex, AccessRecord};
-pub use deny_index::{tag_ref, validate_value, DenyEntry, DenyError, DenyIndex, DenyKind};
+pub use deny_index::{
+    canonical_repository, tag_ref, validate_value, DenyEntry, DenyError, DenyIndex, DenyKind,
+};
 pub use maintenance::{spawn_maintenance, MaintenanceSchedule};
 pub use tag_index::TagIndex;
 
