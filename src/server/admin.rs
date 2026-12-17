@@ -185,6 +185,9 @@ async fn add_tag(
     // ことがある。入力の表記（`nginx` / `library/nginx`）によらず、正規形が
     // `library/<1要素>` なら短縮名 `<1要素>` も引き、どちらで保存された内容も
     // 拒否に加える（REQ-0070）。それ以外の名前は正規形だけを引く。
+    // 登録には入力どおりの名前を渡す（長さなどの検証は正規化前の入力に対して行い、
+    // 正規形は `DenyIndex` の中で作る）。正規形はキャッシュの検索にだけ使う。
+    let original = repository;
     let canonical = crate::storage::canonical_repository(repository);
     let repository = canonical.as_str();
     let short = repository
@@ -235,7 +238,7 @@ async fn add_tag(
         supported
     });
     let (repository, tag, reason) = (
-        repository.to_string(),
+        original.to_string(),
         tag.to_string(),
         request.reason.clone(),
     );

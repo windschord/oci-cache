@@ -870,6 +870,32 @@ async fn denying_library_tag_also_denies_content_stored_under_short_name() {
     );
 }
 
+/// REQ-0069 / REQ-0070: 取得経路で有効な 250 文字の 1 要素名のタグも、管理 API から
+/// 拒否できる（正規形 `library/<名前>` は 255 文字を超えるが、検証は入力に対して行う）。
+#[tokio::test]
+async fn long_single_element_tag_can_be_denied_through_the_admin_api() {
+    let server = MockServer::start().await;
+    register_anonymous_v2(&server).await;
+    let name = "a".repeat(250);
+    let content = image("c-long", "l-long");
+    // 取得経路の上限は 255 文字なので、この名前は `library/` を付けずに届く
+    // （docker.io 以外の上流で 1 要素名を使う場合など）。
+    publish(&server, &name, "1.0", &content).await;
+    let apps = build_apps(&server.uri());
+    cache_image(&apps.client, &name, "1.0", &content).await;
+
+    let (status, _) = deny_tag(&apps.admin, &format!("{name}:1.0"), false).await;
+    assert_eq!(status, StatusCode::OK, "250 文字の 1 要素名を登録できない");
+    assert_eq!(
+        get_status(
+            &apps.client,
+            &format!("/v2/{name}/manifests/1.0?ns=docker.io")
+        )
+        .await,
+        StatusCode::FORBIDDEN
+    );
+}
+
 /// REQ-0070: タグが Image Index を指す場合は、その子のマニフェストも拒否する。
 #[tokio::test]
 async fn denying_an_image_index_tag_denies_its_child_manifests() {
