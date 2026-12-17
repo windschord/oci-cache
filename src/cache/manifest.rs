@@ -193,17 +193,23 @@ impl OciManifestSource {
     /// タグ参照の現在のダイジェストを `HEAD` で問い合わせる（REQ-0011 の
     /// 再検証。Docker Hub は manifests への `HEAD` を pull の回数制限に数えない
     /// ため、US-004 のために `GET` より先に使う）。ダイジェストが確認できた時
-    /// だけ `Some`。認可の拒否・不存在・`HEAD` 非対応・ヘッダ欠落・通信失敗は
-    /// すべて `None` で、呼び出し側が `fetch_by_tag`（`GET`）で取り直し、既存の
-    /// 失敗の扱い（認可拒否は stale にしない、到達不能は stale）に任せる。
+    /// だけ `Ok(Some)`。`HEAD` 自体の拒否・不存在・非対応・ヘッダ欠落・通信失敗は
+    /// `Ok(None)` で、呼び出し側が `fetch_by_tag`（`GET`）で取り直す（`HEAD` を
+    /// 拒否する上流との互換）。
+    ///
+    /// ただし `resolve_auth` が返す認可の拒否（`AuthenticationRequired` /
+    /// `UntrustedRealm`）は `Err` で返す（REQ-0013）。捨てて `GET` へ進むと、
+    /// そこでの 2 回目の匿名確認が 429 等の一時障害になった時に stale 応答へ
+    /// 回り、非公開化された保存済みの内容を返してしまうため。拒否以外の失敗
+    /// （一時障害など）は従来どおり `Ok(None)` にして `GET` の判定に任せる。
     async fn head_digest_by_tag(
         &self,
         upstream: &Upstream,
         repository: &str,
         tag: &str,
         accepted_media_types: &[&str],
-    ) -> Option<String> {
-        let auth = self
+    ) -> Result<Option<String>, BlobFetchError> {
+        let auth = match self
             .inner
             .resolve_auth(
                 upstream,
@@ -212,10 +218,15 @@ impl OciManifestSource {
                 Some(accepted_media_types),
             )
             .await
-            .ok()?;
-        self.inner
+        {
+            Ok(auth) => auth,
+            Err(err) if is_authorization_denial(&err) => return Err(err),
+            Err(_) => return Ok(None),
+        };
+        Ok(self
+            .inner
             .head_manifest_digest(upstream, repository, tag, &auth, accepted_media_types)
-            .await
+            .await)
     }
 
     /// ダイジェスト参照で取得する（REQ-0012、`BlobSource` 経由で
@@ -387,7 +398,31 @@ impl ManifestCache {
                 })
             }
             ManifestReference::Tag(tag) => {
-                self.get_by_tag(upstream, repository, tag, accept, false)
+                self.get_by_tag(upstream, repository, tag, accept, false, true)
+                    .await
+            }
+        }
+    }
+
+    /// [`Self::get_filtered`] と同じだが、再検証で `HEAD` を省いて `GET` だけで
+    /// 取り直す。上流が到達不能と判定された後の再取得用: 呼び出し側は
+    /// `probe_timeout` 全体で取得を打ち切るため、遅い `HEAD`（期限 5 秒）が
+    /// `GET` の時間を使い切って、取れたはずの内容の代わりに stale を返す
+    /// のを避ける。ダイジェスト参照は `HEAD` を使わないので `get_filtered` と同じ。
+    pub async fn get_filtered_without_head(
+        &self,
+        upstream: &Upstream,
+        repository: &str,
+        reference: &ManifestReference,
+        accept: Option<&[&str]>,
+    ) -> Result<ManifestResponse, ManifestFetchError> {
+        match reference {
+            ManifestReference::Digest(_) => {
+                self.get_filtered(upstream, repository, reference, accept)
+                    .await
+            }
+            ManifestReference::Tag(tag) => {
+                self.get_by_tag(upstream, repository, tag, accept, false, false)
                     .await
             }
         }
@@ -402,7 +437,10 @@ impl ManifestCache {
         repository: &str,
         tag: &str,
     ) -> Result<ManifestResponse, BlobFetchError> {
-        match self.get_by_tag(upstream, repository, tag, None, true).await {
+        match self
+            .get_by_tag(upstream, repository, tag, None, true, true)
+            .await
+        {
             Ok(response) => Ok(response),
             Err(ManifestFetchError::Blob(err)) => Err(err),
             Err(ManifestFetchError::NotAcceptable) => {
@@ -418,6 +456,7 @@ impl ManifestCache {
         tag: &str,
         accept: Option<&[&str]>,
         force: bool,
+        use_head: bool,
     ) -> Result<ManifestResponse, ManifestFetchError> {
         let key = (upstream.id.clone(), repository.to_string(), tag.to_string());
         let now = tokio::time::Instant::now();
@@ -467,32 +506,51 @@ impl ManifestCache {
         // 数えられない）。不一致・確認できない場合は下の `GET` で取り直す。
         // REQ-0017 の強制再取得は、利用者が内容そのものの取り直しを求める
         // 操作のため `HEAD` で済ませず、常に `GET` する。
-        if !force {
+        if !force && use_head {
             let stored = self.tag_state.lock().unwrap().get(&key).cloned();
             if let Some(state) = stored {
                 if let Ok(content) = self.read_stored(&state.digest).await {
                     let media_type = parse_media_type(&content);
                     if is_acceptable(media_type.as_deref(), accept) {
+                        // REQ-0013: 認可の拒否は stale にも `GET` にも回さず返す。
                         let head = self
                             .source
                             .head_digest_by_tag(upstream, repository, tag, &fetch_types)
-                            .await;
+                            .await
+                            .map_err(ManifestFetchError::Blob)?;
                         if head.as_deref() == Some(state.digest.as_str()) {
-                            self.tag_state.lock().unwrap().insert(
-                                key,
-                                TagState {
-                                    digest: state.digest.clone(),
-                                    fetched_at: now,
-                                },
-                            );
-                            return Ok(ManifestResponse {
-                                content,
-                                digest: state.digest,
-                                stale: false,
-                                media_type,
-                                // 上流へ問い合わせている（`HEAD`）ため命中扱いにしない
-                                hit: false,
-                            });
+                            // `HEAD` の待ち中に強制再取得（REQ-0017）が新しい
+                            // ダイジェストを保存していることがある。その時に
+                            // `HEAD` 前に読んだ古いダイジェストで有効期間付きに
+                            // 書き戻すと、新しい状態を巻き戻してしまう。現在の
+                            // 状態が `HEAD` 前と同じ時だけ書き戻し、違えば書き戻さず
+                            // 下の `GET` で現在のタグの内容を取り直す。
+                            let unchanged = {
+                                let mut tag_state = self.tag_state.lock().unwrap();
+                                let unchanged = tag_state
+                                    .get(&key)
+                                    .is_some_and(|current| current.digest == state.digest);
+                                if unchanged {
+                                    tag_state.insert(
+                                        key.clone(),
+                                        TagState {
+                                            digest: state.digest.clone(),
+                                            fetched_at: now,
+                                        },
+                                    );
+                                }
+                                unchanged
+                            };
+                            if unchanged {
+                                return Ok(ManifestResponse {
+                                    content,
+                                    digest: state.digest,
+                                    stale: false,
+                                    media_type,
+                                    // 上流へ問い合わせている（`HEAD`）ため命中扱いにしない
+                                    hit: false,
+                                });
+                            }
                         }
                     }
                 }

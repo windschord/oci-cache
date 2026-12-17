@@ -12,7 +12,7 @@ requirements:
     depends_on: [REQ-0010, REQ-0012]
     terms: [拒否リスト, ダイジェスト]
     tags: [security, cache]
-    design_refs: [https://github.com/windschord/oci-cache/pull/24]
+    design_refs: [https://github.com/windschord/oci-cache/pull/24, https://github.com/windschord/oci-cache/pull/34]
     rationale:
       why: REQ-0010 / 0012 は保存済みの内容を上流レジストリへ問い合わせずに返すため、保存後に非公開化された内容や、セキュリティ上の理由で配信が不適切になった内容が保持期限まで配信され続ける。運用者が保持期限を待たずに配信を止める手段がなければ、US-007 が避けようとする、上流レジストリのアクセス制御を迂回する経路が残る。状態番号を要求文に書かなければ 404 や 410 も適合してしまい、止めた理由が利用者へ伝わらない
       source: 2026-12-14 運用者の指示（Issue 15）。保持期限までは返してよいが、不適切な場合は即時に返さない手段が欲しいという方針
@@ -34,6 +34,10 @@ requirements:
         ref: tests/access.rs::path_spellings_cannot_bypass_a_repository_denial
       - kind: server-test
         ref: tests/access.rs::digests_are_matched_in_canonical_form_only
+      - kind: server-test
+        ref: tests/access.rs::single_element_repository_is_denied_as_library_path
+      - kind: server-test
+        ref: tests/access.rs::dot_segments_are_rejected_when_registering
 
   - id: REQ-0061
     title: 拒否の即時反映
@@ -202,7 +206,7 @@ requirements:
     depends_on: [REQ-0060]
     terms: [拒否リスト]
     tags: [security, ui]
-    design_refs: [https://github.com/windschord/oci-cache/pull/25]
+    design_refs: [https://github.com/windschord/oci-cache/pull/25, https://github.com/windschord/oci-cache/pull/34]
     rationale:
       why: 運用者が配信を止めたいのは「このイメージのこのタグ」であり、ダイジェストは運用者が普段意識する単位ではない。ダイジェストを調べて登録させる方式では、緊急時に操作を誤り、止めたつもりのタグが配信され続ける。タグ名そのものを拒否し、指す先が後から変わっても拒否を続けることで、運用者の認識と動作が一致する。キャッシュ済みのタグに限るのは、導出に上流への問い合わせが要らないようにするため
       source: 2026-12-15 運用者の指示（Issue 22。選択したイメージと、ブロックしたいタグを指定する形にしてほしい。既定案で進めるという確認あり）
@@ -221,6 +225,8 @@ requirements:
         ref: tests/access.rs::tag_denial_covers_sha512_and_skips_unsupported_digests
       - kind: server-test
         ref: tests/access.rs::tag_denied_while_a_fetch_is_in_flight_denies_what_it_resolved
+      - kind: server-test
+        ref: tests/access.rs::single_element_tag_is_denied_as_library_path
 
   - id: REQ-0070
     title: タグの拒否に伴うマニフェストの拒否
@@ -232,7 +238,7 @@ requirements:
     depends_on: [REQ-0069, REQ-0062]
     terms: [拒否リスト, ダイジェスト]
     tags: [security]
-    design_refs: [https://github.com/windschord/oci-cache/pull/25]
+    design_refs: [https://github.com/windschord/oci-cache/pull/25, https://github.com/windschord/oci-cache/pull/34]
     rationale:
       why: キャッシュはダイジェスト単位で共有されており、リポジトリ参照やタグ名の照合だけでは、別のリポジトリ参照とダイジェストを指定した取得で、止めたはずの内容が返る（Issue 22）。クライアントは層の名前を知るためにマニフェストを必ず取得するので、マニフェストを止めれば通常の取得は成立しない。マニフェストは他のイメージと共有されることがほとんど無いので、巻き添えも出にくい
       source: 2026-12-15 運用者の指示（Issue 22 の対策として、タグを指定する形で進める）
@@ -246,10 +252,16 @@ requirements:
         ref: tests/access.rs::denying_an_image_index_tag_denies_its_child_manifests
       - kind: server-test
         ref: tests/access.rs::tag_denial_and_derived_digests_survive_restart
+      - kind: server-test
+        ref: tests/access.rs::denying_library_tag_also_denies_content_stored_under_short_name
+      - kind: server-test
+        ref: tests/access.rs::long_single_element_tag_can_be_denied_through_the_admin_api
       - kind: test
         ref: tests/storage.rs::tag_contents_does_not_read_manifests_larger_than_the_limit
       - kind: server-test
         ref: tests/access.rs::tag_denial_covers_every_upstream_that_holds_the_tag
+      - kind: server-test
+        ref: tests/access.rs::tag_denial_covers_single_element_name_stored_on_other_upstream
 
   - id: REQ-0071
     title: config と層の拒否は運用者が選んだ時だけ

@@ -221,6 +221,9 @@ struct CatalogEntryJson {
     digest: String,
     /// REQ-0047: 0 なら強制再取得を受け付けられる状態。
     refresh_cooldown_remaining_seconds: u64,
+    /// 拒否リストにより配信を止めている対象か（リポジトリ・タグ・ダイジェスト
+    /// のいずれかに該当）。一覧からは消さず、利用者に止まっていることを示す。
+    denied: bool,
 }
 
 /// REQ-0040 / REQ-0041: 保存済みのリポジトリ参照・タグと、その取得元の
@@ -239,7 +242,12 @@ pub(crate) async fn get_catalog(State(state): State<std::sync::Arc<AppState>>) -
                 entry.tag.clone(),
             );
             let remaining = state.refresh_gate().remaining(&key).as_secs();
+            let deny = state.deny();
+            let denied = deny.is_repository_denied(&entry.repository)
+                || deny.is_tag_denied(&entry.repository, &entry.tag)
+                || deny.is_digest_denied(&entry.digest);
             CatalogEntryJson {
+                denied,
                 upstream: entry.upstream_id,
                 repository: entry.repository,
                 tag: entry.tag,
