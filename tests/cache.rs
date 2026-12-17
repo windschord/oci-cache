@@ -77,6 +77,8 @@ async fn register_manifest(server: &MockServer, repository: &str, reference: &st
         .await;
 }
 
+/// マニフェストへの `GET` の回数。再検証の `HEAD`（REQ-0011）は数えない
+/// （`HEAD` は `GET` と違い Docker Hub の回数制限に数えられないため）。
 fn manifest_requests_count(
     requests: &[wiremock::Request],
     repository: &str,
@@ -85,7 +87,7 @@ fn manifest_requests_count(
     let manifest_path = format!("/v2/{repository}/manifests/{reference}");
     requests
         .iter()
-        .filter(|request| request.url.path() == manifest_path)
+        .filter(|request| request.url.path() == manifest_path && request.method.as_str() == "GET")
         .count()
 }
 
@@ -1755,6 +1757,201 @@ async fn expired_tag_manifest_is_revalidated_through_the_server() {
     let (status, _, body) = server_get(&app, &uri).await;
     assert_eq!(status, axum::http::StatusCode::OK);
     assert_eq!(body, new_manifest, "期限切れの後に古い内容を返している");
+}
+
+/// 有効期間切れの再検証用に、`HEAD`（`head_response`）と `GET`（`get_manifest`）を
+/// 返す上流へ切り替える。`GET /v2/` と存在確認は常に通す。
+async fn switch_upstream_for_head_revalidation(
+    upstream: &MockServer,
+    head_response: ResponseTemplate,
+    get_manifest: Option<&[u8]>,
+) {
+    upstream.reset().await;
+    for (route, response) in [
+        ("/v2/".to_string(), ResponseTemplate::new(200)),
+        (
+            format!("/v2/{SERVER_REPO}/tags/list"),
+            ResponseTemplate::new(200).set_body_string("{}"),
+        ),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(route))
+            .respond_with(response)
+            .mount(upstream)
+            .await;
+    }
+    Mock::given(method("HEAD"))
+        .and(path(format!("/v2/{SERVER_REPO}/manifests/latest")))
+        .respond_with(head_response)
+        .mount(upstream)
+        .await;
+    if let Some(content) = get_manifest {
+        Mock::given(method("GET"))
+            .and(path(format!("/v2/{SERVER_REPO}/manifests/latest")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(content.to_vec()))
+            .mount(upstream)
+            .await;
+    }
+}
+
+/// 上流の manifests への `(HEAD の回数, GET の回数)`。
+async fn manifest_head_and_get_counts(upstream: &MockServer) -> (usize, usize) {
+    let manifest_path = format!("/v2/{SERVER_REPO}/manifests/latest");
+    let requests = upstream.received_requests().await.unwrap();
+    let count = |m: &str| {
+        requests
+            .iter()
+            .filter(|r| r.url.path() == manifest_path && r.method.as_str() == m)
+            .count()
+    };
+    (count("HEAD"), count("GET"))
+}
+
+/// 期限切れのタグを持つルータを用意する（1回取得して保存済みにしてある）。
+async fn expired_tag_server(
+    upstream: &MockServer,
+    dir: &std::path::Path,
+) -> (axum::Router, String) {
+    let app = build_router_shared(server_state(dir, &upstream.uri(), Some(Duration::ZERO)));
+    let uri = format!("/v2/{SERVER_REPO}/manifests/latest");
+    assert_eq!(server_get(&app, &uri).await.0, axum::http::StatusCode::OK);
+    (app, uri)
+}
+
+/// REQ-0011 / US-004: 有効期間を過ぎたタグ参照は、上流へ `HEAD` で問い合わせ、
+/// ダイジェストが保存済みと一致すれば `GET` せず保存済みの内容を返す
+/// （Docker Hub の `HEAD` は pull の回数制限に数えられない）。
+#[tokio::test]
+async fn expired_tag_manifest_matching_head_digest_skips_get() {
+    let manifest = server_manifest();
+    let upstream = serving_upstream(&manifest, b"x").await;
+    let dir = tempdir().unwrap();
+    let (app, uri) = expired_tag_server(&upstream, dir.path()).await;
+
+    switch_upstream_for_head_revalidation(
+        &upstream,
+        ResponseTemplate::new(200)
+            .insert_header("Docker-Content-Digest", digest_of(&manifest).as_str()),
+        Some(&manifest),
+    )
+    .await;
+    let (status, headers, body) = server_get(&app, &uri).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(body, manifest);
+    assert_eq!(
+        headers
+            .get("docker-content-digest")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        digest_of(&manifest)
+    );
+    let (heads, gets) = manifest_head_and_get_counts(&upstream).await;
+    assert!(heads >= 1, "HEAD で再検証していない");
+    assert_eq!(gets, 0, "ダイジェスト一致なのに GET している");
+}
+
+/// REQ-0011: `HEAD` のダイジェストが保存済みと異なれば `GET` で取り直し、
+/// 新しい内容を返す。
+#[tokio::test]
+async fn expired_tag_manifest_with_changed_head_digest_fetches_new_content() {
+    let old_manifest = server_manifest();
+    let upstream = serving_upstream(&old_manifest, b"x").await;
+    let dir = tempdir().unwrap();
+    let (app, uri) = expired_tag_server(&upstream, dir.path()).await;
+
+    let new_manifest = String::from_utf8(old_manifest.clone())
+        .unwrap()
+        .replace(
+            "\"layers\":[]",
+            "\"layers\":[],\"annotations\":{\"v\":\"2\"}",
+        )
+        .into_bytes();
+    assert_ne!(new_manifest, old_manifest);
+    switch_upstream_for_head_revalidation(
+        &upstream,
+        ResponseTemplate::new(200)
+            .insert_header("Docker-Content-Digest", digest_of(&new_manifest).as_str()),
+        Some(&new_manifest),
+    )
+    .await;
+    let (status, _, body) = server_get(&app, &uri).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(
+        body, new_manifest,
+        "ダイジェスト不一致なのに古い内容を返している"
+    );
+    assert_eq!(manifest_head_and_get_counts(&upstream).await.1, 1);
+}
+
+/// REQ-0011: `HEAD` がダイジェストを返さない・`HEAD` に対応しない上流では、
+/// `GET` で取り直す（保存済みの内容を確認なしに返さない）。
+#[tokio::test]
+async fn expired_tag_manifest_falls_back_to_get_when_head_has_no_digest() {
+    for head in [ResponseTemplate::new(200), ResponseTemplate::new(405)] {
+        let old_manifest = server_manifest();
+        let upstream = serving_upstream(&old_manifest, b"x").await;
+        let dir = tempdir().unwrap();
+        let (app, uri) = expired_tag_server(&upstream, dir.path()).await;
+
+        let new_manifest = String::from_utf8(old_manifest.clone())
+            .unwrap()
+            .replace(
+                "\"layers\":[]",
+                "\"layers\":[],\"annotations\":{\"v\":\"3\"}",
+            )
+            .into_bytes();
+        switch_upstream_for_head_revalidation(&upstream, head, Some(&new_manifest)).await;
+        let (status, _, body) = server_get(&app, &uri).await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert_eq!(
+            body, new_manifest,
+            "HEAD で確認できないのに保存済みを返している"
+        );
+        assert_eq!(manifest_head_and_get_counts(&upstream).await.1, 1);
+    }
+}
+
+/// REQ-0011 / REQ-0013 / REQ-0014: `HEAD` が認可の拒否（401/403）を返す時は、
+/// 既存の `GET` 失敗時と同じ扱いにする。保存済みの内容を stale として返さず、
+/// `HEAD` の拒否を理由に `GET` を省いて保存済みを返すこともしない。
+#[tokio::test]
+async fn expired_tag_manifest_is_not_served_when_head_is_denied() {
+    for status_code in [401u16, 403] {
+        let manifest = server_manifest();
+        let upstream = serving_upstream(&manifest, b"x").await;
+        let dir = tempdir().unwrap();
+        let (app, uri) = expired_tag_server(&upstream, dir.path()).await;
+
+        // 非公開化された上流: HEAD も GET も拒否する
+        upstream.reset().await;
+        Mock::given(method("GET"))
+            .and(path("/v2/"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&upstream)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/v2/{SERVER_REPO}/tags/list")))
+            .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+            .mount(&upstream)
+            .await;
+        Mock::given(method("HEAD"))
+            .respond_with(ResponseTemplate::new(status_code))
+            .mount(&upstream)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/v2/{SERVER_REPO}/manifests/latest")))
+            .respond_with(ResponseTemplate::new(status_code))
+            .mount(&upstream)
+            .await;
+        let (status, _, body) = server_get(&app, &uri).await;
+        assert_ne!(
+            status,
+            axum::http::StatusCode::OK,
+            "HEAD が {status_code} なのに配信している"
+        );
+        assert_ne!(body, manifest);
+    }
 }
 
 /// REQ-0014 / REQ-0013 の趣旨: 有効期間を過ぎたタグ参照が、上流の認可の拒否

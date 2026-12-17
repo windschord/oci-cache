@@ -190,6 +190,34 @@ impl OciManifestSource {
             .await
     }
 
+    /// タグ参照の現在のダイジェストを `HEAD` で問い合わせる（REQ-0011 の
+    /// 再検証。Docker Hub は manifests への `HEAD` を pull の回数制限に数えない
+    /// ため、US-004 のために `GET` より先に使う）。ダイジェストが確認できた時
+    /// だけ `Some`。認可の拒否・不存在・`HEAD` 非対応・ヘッダ欠落・通信失敗は
+    /// すべて `None` で、呼び出し側が `fetch_by_tag`（`GET`）で取り直し、既存の
+    /// 失敗の扱い（認可拒否は stale にしない、到達不能は stale）に任せる。
+    async fn head_digest_by_tag(
+        &self,
+        upstream: &Upstream,
+        repository: &str,
+        tag: &str,
+        accepted_media_types: &[&str],
+    ) -> Option<String> {
+        let auth = self
+            .inner
+            .resolve_auth(
+                upstream,
+                repository,
+                &format!("manifests/{tag}"),
+                Some(accepted_media_types),
+            )
+            .await
+            .ok()?;
+        self.inner
+            .head_manifest_digest(upstream, repository, tag, &auth, accepted_media_types)
+            .await
+    }
+
     /// ダイジェスト参照で取得する（REQ-0012、`BlobSource` 経由で
     /// `BlobCache` から呼ばれる）。内容はダイジェストで不変に決まるため、
     /// クライアントの Accept では上流への問い合わせを絞らず、常に既定の
@@ -428,6 +456,44 @@ impl ManifestCache {
                             media_type,
                             hit: true,
                         });
+                    }
+                }
+            }
+        }
+
+        // REQ-0011 / US-004: 有効期間を過ぎた保存済みの内容があれば、まず `HEAD`
+        // でダイジェストだけ確認する。保存済みと一致すれば `GET` せずに保存済みの
+        // 内容を返し、有効期間を更新する（`HEAD` は Docker Hub の回数制限に
+        // 数えられない）。不一致・確認できない場合は下の `GET` で取り直す。
+        // REQ-0017 の強制再取得は、利用者が内容そのものの取り直しを求める
+        // 操作のため `HEAD` で済ませず、常に `GET` する。
+        if !force {
+            let stored = self.tag_state.lock().unwrap().get(&key).cloned();
+            if let Some(state) = stored {
+                if let Ok(content) = self.read_stored(&state.digest).await {
+                    let media_type = parse_media_type(&content);
+                    if is_acceptable(media_type.as_deref(), accept) {
+                        let head = self
+                            .source
+                            .head_digest_by_tag(upstream, repository, tag, &fetch_types)
+                            .await;
+                        if head.as_deref() == Some(state.digest.as_str()) {
+                            self.tag_state.lock().unwrap().insert(
+                                key,
+                                TagState {
+                                    digest: state.digest.clone(),
+                                    fetched_at: now,
+                                },
+                            );
+                            return Ok(ManifestResponse {
+                                content,
+                                digest: state.digest,
+                                stale: false,
+                                media_type,
+                                // 上流へ問い合わせている（`HEAD`）ため命中扱いにしない
+                                hit: false,
+                            });
+                        }
                     }
                 }
             }

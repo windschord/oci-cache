@@ -41,6 +41,14 @@ requirements:
         ref: tests/cache.rs::expired_tag_manifest_triggers_revalidation
       - kind: server-test
         ref: tests/cache.rs::expired_tag_manifest_is_revalidated_through_the_server
+      - kind: server-test
+        ref: tests/cache.rs::expired_tag_manifest_matching_head_digest_skips_get
+      - kind: server-test
+        ref: tests/cache.rs::expired_tag_manifest_with_changed_head_digest_fetches_new_content
+      - kind: server-test
+        ref: tests/cache.rs::expired_tag_manifest_falls_back_to_get_when_head_has_no_digest
+      - kind: server-test
+        ref: tests/cache.rs::expired_tag_manifest_is_not_served_when_head_is_denied
 
   - id: REQ-0012
     title: ダイジェスト参照マニフェストの無期限保持
