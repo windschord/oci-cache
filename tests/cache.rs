@@ -77,18 +77,31 @@ async fn register_manifest(server: &MockServer, repository: &str, reference: &st
         .await;
 }
 
+/// マニフェストへの、指定した方式（`GET` / `HEAD`）の要求回数。
+fn manifest_requests_count_by_method(
+    requests: &[wiremock::Request],
+    repository: &str,
+    reference: &str,
+    http_method: &str,
+) -> usize {
+    let manifest_path = format!("/v2/{repository}/manifests/{reference}");
+    requests
+        .iter()
+        .filter(|request| {
+            request.url.path() == manifest_path && request.method.as_str() == http_method
+        })
+        .count()
+}
+
 /// マニフェストへの `GET` の回数。再検証の `HEAD`（REQ-0011）は数えない
 /// （`HEAD` は `GET` と違い Docker Hub の回数制限に数えられないため）。
+/// `HEAD` の混入を見たい検証は `manifest_requests_count_by_method` を使う。
 fn manifest_requests_count(
     requests: &[wiremock::Request],
     repository: &str,
     reference: &str,
 ) -> usize {
-    let manifest_path = format!("/v2/{repository}/manifests/{reference}");
-    requests
-        .iter()
-        .filter(|request| request.url.path() == manifest_path && request.method.as_str() == "GET")
-        .count()
+    manifest_requests_count_by_method(requests, repository, reference, "GET")
 }
 
 /// 認証方式の確認（`GET /v2/`）に対して、challenge の無い成功応答を返す
@@ -448,8 +461,16 @@ async fn digest_manifest_never_revalidated() {
 
     let requests = server.received_requests().await.unwrap();
     // ダイジェスト参照は保存済みなら再問い合わせしないため、2回目で
-    // manifests エンドポイントへの要求は増えない
-    assert_eq!(manifest_requests_count(&requests, repository, &digest), 1);
+    // manifests エンドポイントへの要求は増えない。`HEAD` による再検証が
+    // 混入しても検出できるよう、方式別に数える（`GET` は最初の1回だけ、
+    // `HEAD` は一度も送らない）
+    for (http_method, expected) in [("GET", 1), ("HEAD", 0)] {
+        assert_eq!(
+            manifest_requests_count_by_method(&requests, repository, &digest, http_method),
+            expected,
+            "ダイジェスト参照で {http_method} の回数が想定と違う"
+        );
+    }
 }
 
 /// 同じ上流（同じ `Client`）で複数のリポジトリのマニフェストを取得しても、
@@ -1951,6 +1972,131 @@ async fn expired_tag_manifest_is_not_served_when_head_is_denied() {
             "HEAD が {status_code} なのに配信している"
         );
         assert_ne!(body, manifest);
+    }
+}
+
+/// REQ-0011: `HEAD` だけが拒否され（401）、`GET` は成功する上流では、`GET` の
+/// 結果（新しい内容）を返す。`HEAD` の拒否を、再検証の失敗として扱わない。
+#[tokio::test]
+async fn expired_tag_manifest_is_fetched_by_get_when_only_head_is_rejected() {
+    let old_manifest = server_manifest();
+    let upstream = serving_upstream(&old_manifest, b"x").await;
+    let dir = tempdir().unwrap();
+    let (app, uri) = expired_tag_server(&upstream, dir.path()).await;
+
+    let new_manifest = String::from_utf8(old_manifest.clone())
+        .unwrap()
+        .replace(
+            "\"layers\":[]",
+            "\"layers\":[],\"annotations\":{\"v\":\"4\"}",
+        )
+        .into_bytes();
+    assert_ne!(new_manifest, old_manifest);
+    switch_upstream_for_head_revalidation(
+        &upstream,
+        ResponseTemplate::new(401),
+        Some(&new_manifest),
+    )
+    .await;
+    let (status, _, body) = server_get(&app, &uri).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(
+        body, new_manifest,
+        "HEAD だけ拒否されたのに GET の結果を返していない"
+    );
+    let (heads, gets) = manifest_head_and_get_counts(&upstream).await;
+    assert!(heads >= 1, "HEAD を試みていない");
+    assert_eq!(gets, 1);
+}
+
+/// REQ-0013: 取得時は公開（匿名トークンの `access` に `pull` を含む）だった
+/// リポジトリが非公開化され、匿名トークンの `access` が空になった時は、
+/// 運用者の認証情報なら `HEAD` がダイジェスト一致の 200 を返す状況でも、
+/// 期限切れのタグに対して保存済みの内容を返さない。`HEAD` の一致だけを
+/// 根拠に保存済みを配信すると、匿名では取れない内容を認証を持たない利用者へ
+/// 配信し続けてしまう。
+///
+/// `ManifestCache` を直接呼ぶ（`kind: test`）。認証情報を使う経路は HTTPS の
+/// 上流に限られ（CWE-319、`configured_credentials_used_for_upstream_request`
+/// 参照）、wiremock は TLS を提供できないため、認証情報を設定した上流では
+/// サーバ経由で最初の公開状態の取得を成立させられない。そこで同じ上流 ID の
+/// 認証情報なしの `Upstream` で保存し、期限切れ後は認証情報ありの `Upstream`
+/// で要求する（保存は上流 ID を鍵とするため同じ保存内容を指す）。
+#[tokio::test(start_paused = true)]
+async fn expired_tag_manifest_is_not_served_when_made_private_even_if_credentialed_head_matches() {
+    let server = MockServer::start().await;
+    let repository = "library/nginx";
+    let tag = "latest";
+    let content = br#"{"schemaVersion":2,"visibility":"public"}"#.to_vec();
+    let realm = format!("{}/token", server.uri());
+    let manifest_path = format!("/v2/{repository}/manifests/{tag}");
+    let mount_bearer_upstream = |token: String| {
+        let realm = realm.clone();
+        let server = &server;
+        async move {
+            Mock::given(method("GET"))
+                .and(path("/v2/"))
+                .respond_with(ResponseTemplate::new(401).insert_header(
+                    "WWW-Authenticate",
+                    format!(r#"Bearer realm="{realm}",service="registry.docker.io""#),
+                ))
+                .mount(server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/token"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({"token": token})),
+                )
+                .mount(server)
+                .await;
+        }
+    };
+
+    // 公開状態: 匿名トークンで取得できる
+    mount_bearer_upstream(fake_jwt_with_access(serde_json::json!([
+        {"type": "repository", "name": repository, "actions": ["pull"]}
+    ])))
+    .await;
+    register_manifest(&server, repository, tag, &content).await;
+    let anonymous = Upstream::new("docker.io", server.uri());
+    let store_dir = tempdir().unwrap();
+    let cache = ManifestCache::new(store_dir.path(), OciBlobSource::new());
+    let reference = ManifestReference::Tag(tag.to_string());
+    let first = cache.get(&anonymous, repository, &reference).await.unwrap();
+    assert_eq!(first.content, content);
+
+    // 非公開化: 匿名トークンの access は空。認証情報付きの HEAD ならダイジェスト一致の
+    // 200 を返し、GET も成功する（認証情報を使えば取れてしまう状況）
+    server.reset().await;
+    mount_bearer_upstream(fake_jwt_with_access(serde_json::json!([]))).await;
+    Mock::given(method("HEAD"))
+        .and(path(manifest_path.clone()))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Docker-Content-Digest", digest_of(&content).as_str()),
+        )
+        .mount(&server)
+        .await;
+    register_manifest(&server, repository, tag, &content).await;
+    tokio::time::advance(ManifestCache::DEFAULT_TAG_TTL + Duration::from_secs(1)).await;
+
+    let credentialed = Upstream::new("docker.io", server.uri())
+        .with_credentials(UpstreamCredentials::new("produser", "s3cr3t"));
+    let result = cache.get(&credentialed, repository, &reference).await;
+
+    assert!(
+        result.is_err(),
+        "非公開化後も保存済みを配信している: {:?}",
+        result.map(|response| response.stale)
+    );
+    // 匿名では取れないと判定した時点で止まり、認証情報を使った HEAD / GET を送らない
+    let requests = server.received_requests().await.unwrap();
+    for http_method in ["HEAD", "GET"] {
+        assert_eq!(
+            manifest_requests_count_by_method(&requests, repository, tag, http_method),
+            0,
+            "{http_method} を送っている"
+        );
     }
 }
 
