@@ -268,3 +268,23 @@ requirements:
     verification:
       - kind: test
         ref: tests/routing.rs::upstream_probe_timeout_default_is_5_seconds
+
+  - id: REQ-0078
+    title: docker.io 以外の上流へのミラー経由の到達
+    statement: システムは docker.io 以外の上流（ghcr.io、quay.io）も、クライアントのレジストリごとのミラー設定（containerd の hosts.toml）を通じて、イメージ参照を書き換えずに経由できなければならない
+    type: functional
+    status: active
+    priority: must
+    stories: [US-001, US-002]
+    depends_on: [REQ-0001, REQ-0006]
+    terms: [名前空間ヒント, 上流レジストリ]
+    tags: [routing]
+    rationale:
+      why: Docker の registry-mirrors は docker.io にしか効かないため、ghcr.io や quay.io のイメージを参照のまま経由させるには、レジストリごとにミラーを指定できる containerd の hosts.toml が必要になる。その構成で REQ-0001 の名前空間ヒントが届くことと、クライアント側の設定方法が README に示されていることを要求として固定する
+      source: 2026-12-17 ユーザー承認（Issue #16 / #17 / #19 の判断）
+      decided_at: 2026-12-17
+    verification:
+      - kind: server-test
+        ref: tests/routing.rs::ns_hint_for_ghcr_and_quay_reaches_each_upstream_without_rewriting_the_reference
+      - kind: review
+        ref: README.md のクライアント設定の説明が hosts.toml の構成と一致することの確認手順

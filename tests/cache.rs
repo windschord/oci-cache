@@ -2694,3 +2694,183 @@ async fn a_cache_hit_through_the_server_keeps_the_blob_from_eviction() {
     assert!(!on_disk(&b), "最も古い blob が残っている");
     assert!(on_disk(&c));
 }
+
+/// タグ参照のマニフェストを、指定した `Docker-Content-Digest`（`None` なら
+/// ヘッダ無し）付きで返す上流を用意する。
+async fn tag_upstream_with_digest_header(
+    manifest: &[u8],
+    digest_header: Option<&str>,
+) -> MockServer {
+    let server = serving_upstream(manifest, b"x").await;
+    server.reset().await;
+    for (route, body) in [
+        ("/v2/".to_string(), String::new()),
+        (format!("/v2/{SERVER_REPO}/tags/list"), "{}".to_string()),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(route))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .mount(&server)
+            .await;
+    }
+    let mut response = ResponseTemplate::new(200).set_body_bytes(manifest.to_vec());
+    if let Some(digest) = digest_header {
+        response = response.insert_header("Docker-Content-Digest", digest);
+    }
+    Mock::given(method("GET"))
+        .and(path(format!("/v2/{SERVER_REPO}/manifests/latest")))
+        .respond_with(response)
+        .mount(&server)
+        .await;
+    server
+}
+
+/// REQ-0076: タグ指定で取得したマニフェストの `Docker-Content-Digest` が受信内容の
+/// ダイジェストと食い違う時、内容を保存せず誤りを返す。食い違う内容は次の要求でも
+/// 返さない（有効期間内の保存済みとして残らない）。
+#[tokio::test]
+async fn tag_manifest_with_mismatched_digest_header_is_rejected_and_not_stored() {
+    let manifest = server_manifest();
+    let wrong = digest_of(b"some other manifest");
+    let upstream = tag_upstream_with_digest_header(&manifest, Some(&wrong)).await;
+    let dir = tempdir().unwrap();
+    let app = build_router_shared(server_state(dir.path(), &upstream.uri(), None));
+    let uri = format!("/v2/{SERVER_REPO}/manifests/latest");
+
+    let (status, _, body) = server_get(&app, &uri).await;
+    assert_eq!(status, axum::http::StatusCode::BAD_GATEWAY);
+    assert_ne!(body, manifest);
+    // 内容は保存されない（どちらのダイジェストでも）
+    for d in [&wrong, &digest_of(&manifest)] {
+        let hex = d.strip_prefix("sha256:").unwrap();
+        assert!(!dir.path().join("blobs/sha256").join(hex).exists());
+    }
+
+    // 次の要求でも保存内容として返さず、上流へ取り直して同じく拒否する
+    let (status, _, _) = server_get(&app, &uri).await;
+    assert_eq!(status, axum::http::StatusCode::BAD_GATEWAY);
+}
+
+/// REQ-0076: 食い違いを検出した時は、保存済みの古い内容による stale 応答にも
+/// 切り替えない（上流は到達不能ではなく、応答が信用できないため）。
+#[tokio::test]
+async fn tag_manifest_digest_mismatch_is_not_masked_by_stale_content() {
+    let manifest = server_manifest();
+    let upstream = serving_upstream(&manifest, b"x").await;
+    let dir = tempdir().unwrap();
+    let app = build_router_shared(server_state(
+        dir.path(),
+        &upstream.uri(),
+        Some(Duration::ZERO),
+    ));
+    let uri = format!("/v2/{SERVER_REPO}/manifests/latest");
+    let (status, _, _) = server_get(&app, &uri).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+
+    // 期限切れの後、上流が食い違うダイジェストを付けて返すようになる
+    upstream.reset().await;
+    for (route, body) in [
+        ("/v2/".to_string(), String::new()),
+        (format!("/v2/{SERVER_REPO}/tags/list"), "{}".to_string()),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(route))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .mount(&upstream)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path(format!("/v2/{SERVER_REPO}/manifests/latest")))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(manifest.clone())
+                .insert_header("Docker-Content-Digest", digest_of(b"tampered").as_str()),
+        )
+        .mount(&upstream)
+        .await;
+    let (status, _, _) = server_get(&app, &uri).await;
+    assert_eq!(status, axum::http::StatusCode::BAD_GATEWAY);
+}
+
+/// REQ-0076: 形式が不正な `Docker-Content-Digest`（アルゴリズムを欠く等）は
+/// 「ダイジェストの不一致」ではなく不一致でない誤りであり、REQ-0076 の対象外。
+/// 不一致の拒否（検証失敗の誤りは stale にしない）の対象に含めず、従来どおり
+/// 通常の誤りとして扱う。期限切れの後に上流が形式不正のヘッダを返しても、
+/// 保存済みの内容を stale（REQ-0014）で返せることを固定する。
+#[tokio::test]
+async fn tag_manifest_with_malformed_digest_header_is_not_treated_as_mismatch() {
+    // アルゴリズム名すら無いもの、アルゴリズム名は正しいが値が不正なもの、値が空のもの。
+    // oci-client は後の 2 つでも `VerificationError` を返すため、形式で区別する必要がある。
+    for malformed in ["garbage", "sha256:garbage", "sha256:"] {
+        let manifest = server_manifest();
+        let upstream = serving_upstream(&manifest, b"x").await;
+        let dir = tempdir().unwrap();
+        let app = build_router_shared(server_state(
+            dir.path(),
+            &upstream.uri(),
+            Some(Duration::ZERO),
+        ));
+        let uri = format!("/v2/{SERVER_REPO}/manifests/latest");
+        let (status, _, _) = server_get(&app, &uri).await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+
+        // 期限切れの後、上流が形式不正のダイジェストを付けて返すようになる
+        upstream.reset().await;
+        for (route, body) in [
+            ("/v2/".to_string(), String::new()),
+            (format!("/v2/{SERVER_REPO}/tags/list"), "{}".to_string()),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(route))
+                .respond_with(ResponseTemplate::new(200).set_body_string(body))
+                .mount(&upstream)
+                .await;
+        }
+        Mock::given(method("GET"))
+            .and(path(format!("/v2/{SERVER_REPO}/manifests/latest")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(manifest.clone())
+                    .insert_header("Docker-Content-Digest", malformed),
+            )
+            .mount(&upstream)
+            .await;
+        let (status, headers, body) = server_get(&app, &uri).await;
+        assert_eq!(
+            status,
+            axum::http::StatusCode::OK,
+            "{malformed}: 502 になってはならない"
+        );
+        assert_eq!(body, manifest, "{malformed}");
+        assert!(
+            headers
+                .get("Warning")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|w| w.contains("110")),
+            "{malformed}: stale として返される: {headers:?}"
+        );
+    }
+}
+
+/// REQ-0076: 一致する `Docker-Content-Digest` なら通常どおり保存・配信する。
+#[tokio::test]
+async fn tag_manifest_with_matching_digest_header_is_stored_and_served() {
+    let manifest = server_manifest();
+    let digest = digest_of(&manifest);
+    let upstream = tag_upstream_with_digest_header(&manifest, Some(&digest)).await;
+    let dir = tempdir().unwrap();
+    let app = build_router_shared(server_state(dir.path(), &upstream.uri(), None));
+    let uri = format!("/v2/{SERVER_REPO}/manifests/latest");
+
+    let (status, headers, body) = server_get(&app, &uri).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(body, manifest);
+    assert_eq!(
+        headers
+            .get("Docker-Content-Digest")
+            .and_then(|v| v.to_str().ok()),
+        Some(digest.as_str())
+    );
+    let hex = digest.strip_prefix("sha256:").unwrap();
+    assert!(dir.path().join("blobs/sha256").join(hex).exists());
+}

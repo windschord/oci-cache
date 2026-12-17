@@ -170,6 +170,15 @@ impl AccessIndex {
         self.lock().remove(digest)
     }
 
+    /// `digest` の記録を外し、外した記録（サイズと連番）を返す。実体の削除に
+    /// 失敗した時に [`AccessIndex::restore`] で戻せるようにするために使う。
+    pub fn take(&self, digest: &str) -> Option<(u64, u64)> {
+        let mut state = self.lock();
+        let entry = state.entries.get(digest).copied()?;
+        state.remove(digest);
+        Some((entry.size, entry.seq))
+    }
+
     /// 連番が `seq` のままなら削除する。退避の候補を選んでから消すまでの間に
     /// 参照された blob を、消さないために使う。
     pub fn remove_if_unchanged(&self, digest: &str, seq: u64) -> bool {

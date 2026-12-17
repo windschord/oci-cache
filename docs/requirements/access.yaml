@@ -258,6 +258,10 @@ requirements:
         ref: tests/access.rs::long_single_element_tag_can_be_denied_through_the_admin_api
       - kind: test
         ref: tests/storage.rs::tag_contents_does_not_read_manifests_larger_than_the_limit
+      - kind: test
+        ref: tests/storage.rs::tag_contents_fails_when_the_derivation_cannot_follow_a_reference
+      - kind: server-test
+        ref: tests/access.rs::denying_a_tag_whose_manifest_cannot_be_read_fails_and_can_be_retried
       - kind: server-test
         ref: tests/access.rs::tag_denial_covers_every_upstream_that_holds_the_tag
       - kind: server-test

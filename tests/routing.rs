@@ -772,3 +772,64 @@ async fn fallback_reports_denied_over_unreachable() {
 
     assert!(matches!(error, RoutingError::Denied(_)), "{error:?}");
 }
+
+/// REQ-0078: containerd の hosts.toml が付ける `?ns=`（ghcr.io / quay.io）で、
+/// イメージ参照（パス）を書き換えずに、それぞれの上流だけへ要求が届く。
+#[tokio::test]
+async fn ns_hint_for_ghcr_and_quay_reaches_each_upstream_without_rewriting_the_reference() {
+    let (docker, docker_server) = spawn_upstream("docker.io").await;
+    let (ghcr, ghcr_server) = spawn_upstream("ghcr.io").await;
+    let (quay, quay_server) = spawn_upstream("quay.io").await;
+    let repo = "myorg/app";
+    let contents = [
+        ("ghcr.io", &ghcr_server, b"manifest served by ghcr".to_vec()),
+        ("quay.io", &quay_server, b"manifest served by quay".to_vec()),
+    ];
+    for server in [&docker_server, &ghcr_server, &quay_server] {
+        register_found(server, repo).await;
+        Mock::given(method("GET"))
+            .and(path("/v2/"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(server)
+            .await;
+    }
+    for (_, server, content) in &contents {
+        Mock::given(method("GET"))
+            .and(path(format!("/v2/{repo}/manifests/latest")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(content.clone()))
+            .mount(server)
+            .await;
+    }
+
+    let config = RoutingConfig {
+        upstreams: vec![docker, ghcr, quay],
+        probe_timeout: Duration::from_secs(5),
+        ..Default::default()
+    };
+    let store_dir = tempfile::tempdir().unwrap();
+    let app =
+        oci_cache::server::build_router(oci_cache::server::AppState::new(config, store_dir.path()));
+
+    for (ns, server, content) in &contents {
+        let request = HttpRequest::builder()
+            .uri(format!("/v2/{repo}/manifests/latest?ns={ns}"))
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "ns={ns}");
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), content.as_slice(), "ns={ns}");
+        let manifest_requests = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path() == format!("/v2/{repo}/manifests/latest"))
+            .count();
+        assert_eq!(manifest_requests, 1, "ns={ns}");
+    }
+    // docker.io へは一切届かない
+    assert!(docker_server.received_requests().await.unwrap().is_empty());
+}

@@ -1,11 +1,12 @@
 # レビューによる検証の手順
 
-要求の検証手段が `test` ではなく `review` の3件について、何をどう確かめるかを
+要求の検証手段が `test` ではなく `review` の4件について、何をどう確かめるかを
 書き留めたもの。手順が人の頭の中にしか無いと、確かめたつもりで確かめていない
 状態が残るため。
 
-対象は REQ-0050 / REQ-0053 / REQ-0055 の3件。要求そのものは
-`docs/requirements/platform.yaml` にあり、こちらが正である。
+対象は REQ-0050 / REQ-0053 / REQ-0055 / REQ-0078 の4件。要求そのものは
+`docs/requirements/` の YAML（REQ-0050 / 0053 / 0055 は `platform.yaml`、
+REQ-0078 は `routing.yaml`）にあり、こちらが正である。
 
 実施時期はいずれもリリース用のタグを打つ前。REQ-0055 だけは実装の変更が
 入るたびの PR レビューでも見る。
@@ -121,3 +122,28 @@ rg -n -i 'memory|mem_limit|rss|available_memory|sysinfo' src/ config.example.tom
 従う実装（たとえば OS から渡された制限を読むだけで、自前の値を持たない）で
 あることを確かめる。自前の上限値を持つならこの要求に反するので、実装を直すか、
 要求の置換として扱う。
+
+---
+
+## REQ-0078 docker.io 以外の上流へのミラー経由の到達
+
+> システムは docker.io 以外の上流（ghcr.io、quay.io）も、クライアントのレジストリごとの
+> ミラー設定（containerd の hosts.toml）を通じて、イメージ参照を書き換えずに経由できなければならない
+
+サーバ側の振る舞い（`?ns=ghcr.io` / `?ns=quay.io` が各上流へ届くこと）は
+`tests/routing.rs` が確かめる。ここで見るのは、クライアント側の設定の説明が
+実際の構成と食い違っていないこと。
+
+### 手順
+
+1. `README.md` の「クライアント側の想定構成」に、次の3点が書かれていること。
+   - Docker の classic image store の `registry-mirrors` が docker.io にしか効かないこと
+   - containerd の `hosts.toml` で docker.io / ghcr.io / quay.io それぞれに本システムを指定できること
+   - Docker の containerd image store の扱いが、実機確認の済んだ範囲だけを断定していること
+2. `hosts.toml` の例が、`server` と `[host."https://..."]`、`capabilities = ["pull", "resolve"]`
+   を備え、containerd の docs/hosts.md の書式と一致すること。
+3. 実機で確認できた構成が増えたら、README の「未了」の記述を更新すること。
+
+### 判定
+
+1〜2 を満たすこと。3 は該当があったときだけ。

@@ -174,9 +174,13 @@ static PROMETHEUS_HANDLE: OnceLock<PrometheusHandle> = OnceLock::new();
 pub(crate) fn prometheus_handle() -> PrometheusHandle {
     PROMETHEUS_HANDLE
         .get_or_init(|| {
-            PrometheusBuilder::new()
+            let handle = PrometheusBuilder::new()
                 .install_recorder()
-                .expect("Prometheus レコーダの初期化に失敗した")
+                .expect("Prometheus レコーダの初期化に失敗した");
+            // 破損を一度も検出していなくても、起動直後から系列を出す（REQ-0077）。
+            // 記録先の用意後に登録しないと、0 の登録が捨てられて系列が出ない。
+            metrics::counter!("oci_cache_integrity_corrupted_total").increment(0);
+            handle
         })
         .clone()
 }
