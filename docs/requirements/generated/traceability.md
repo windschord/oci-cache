@@ -81,6 +81,7 @@
 | US-007 | REQ-0073 | 運用者が管理用待ち受けで Web UI を開いた時、システムはキャッシュ済みのイメージとタグの一覧を提示し、選んだタグの拒否と、その解除の操作を提供しなければならない。タグ以外の対象は、運用者が選ぶ操作と分けて提供しなければならない | server-test:tests/access.rs::admin_images_lists_cached_tags, server-test:tests/access.rs::admin_ui_offers_tag_selection | ○ |
 | US-008 | REQ-0024 | 上流レジストリから blob を取得した時、システムは受信した内容から計算したダイジェストが要求したダイジェストと一致しない場合、その内容を保存せず誤りを返さなければならない | test:tests/storage.rs::digest_mismatch_rejects_and_does_not_store | - |
 | US-008 | REQ-0029 | ダイジェストを指定してマニフェストを上流レジストリから取得した時、システムは受信した内容から計算したダイジェストが要求したダイジェストと一致しない場合、その内容を保存せず誤りを返さなければならない | test:tests/storage.rs::manifest_digest_mismatch_rejects_and_does_not_store | - |
+| US-008 | REQ-0077 | システムは定期メンテナンスで保存済みの blob とマニフェストの一部を抜き取って検査し、内容から計算したダイジェストが保存名と一致しないものを削除しなければならない | server-test:tests/storage.rs::corrupted_blob_is_removed_and_refetched_through_the_server, test:tests/storage.rs::integrity_sampling_keeps_intact_content, test:tests/storage.rs::integrity_sampling_stops_at_the_limit_and_continues_next_time, test:tests/storage.rs::integrity_sampling_reads_an_oversized_first_item, test:tests/storage.rs::housekeeping_removes_corrupted_manifests_and_blobs, test:tests/storage.rs::integrity_sampling_defaults_match_the_requirement | ○ |
 
 ## ストーリー未紐付けの有効要求
 
@@ -90,8 +91,8 @@
 
 ## カバレッジ
 
-- 検証手段が定義された有効要求: 69/69（100%）
-- サーバ経路を通る検証（server-test）がある有効要求: 34/69
+- 検証手段が定義された有効要求: 70/70（100%）
+- サーバ経路を通る検証（server-test）がある有効要求: 35/70
 
 ## サーバ経由の検証がない有効な機能要求
 

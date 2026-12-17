@@ -1537,3 +1537,217 @@ async fn failed_eviction_keeps_the_reference_order() {
         .collect();
     assert_eq!(report.evicted, oldest_two);
 }
+
+// --- REQ-0077: 保存内容の抜き取り検査 ---
+
+/// REQ-0077: 保存済みの blob のファイルを書き換えて壊すと、検査が削除して
+/// 破損の累計カウンタが増える。次に要求された時は、サーバ経由で上流から
+/// 取り直して正しい内容を返す。
+#[tokio::test]
+async fn corrupted_blob_is_removed_and_refetched_through_the_server() {
+    use axum::body::Body;
+    use axum::http::{Request as HttpRequest, StatusCode};
+    use oci_cache::routing::RoutingConfig;
+    use oci_cache::server::{build_router_shared, AppState};
+    use tower::ServiceExt;
+
+    let server = MockServer::start().await;
+    let repo = "library/nginx";
+    let content = b"healthy blob content for integrity sampling".to_vec();
+    let digest = digest_of(&content);
+    register_anonymous_v2(&server).await;
+    register_blob(&server, repo, &digest, &content).await;
+
+    let root = tempdir().unwrap();
+    let config = RoutingConfig {
+        upstreams: vec![Upstream::new("docker.io", server.uri())],
+        ..Default::default()
+    };
+    let state = Arc::new(AppState::new(config, root.path()));
+    let app = build_router_shared(Arc::clone(&state));
+
+    let get = |uri: String| {
+        let app = app.clone();
+        async move {
+            let request = HttpRequest::builder().uri(uri).body(Body::empty()).unwrap();
+            let response = app.oneshot(request).await.unwrap();
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (status, body.to_vec())
+        }
+    };
+    let corrupted_total = || {
+        let app = app.clone();
+        async move {
+            let request = HttpRequest::builder()
+                .uri("/metrics")
+                .body(Body::empty())
+                .unwrap();
+            let response = app.oneshot(request).await.unwrap();
+            let text = String::from_utf8(
+                axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap();
+            text.lines()
+                .find_map(|line| {
+                    line.strip_prefix("oci_cache_integrity_corrupted_total ")?
+                        .trim()
+                        .parse::<f64>()
+                        .ok()
+                })
+                .expect("oci_cache_integrity_corrupted_total がメトリクスに無い")
+        }
+    };
+
+    let uri = format!("/v2/{repo}/blobs/{digest}?ns=docker.io");
+    let (status, body) = get(uri.clone()).await;
+    assert_eq!((status, body), (StatusCode::OK, content.clone()));
+
+    let stored = state.layout().blob_path(&digest).unwrap();
+    std::fs::write(&stored, b"bit rot: the stored bytes were altered").unwrap();
+    let before = corrupted_total().await;
+
+    let report = state
+        .layout()
+        .verify_integrity_once(u64::MAX)
+        .await
+        .unwrap();
+    assert_eq!(report.corrupted, vec![digest.clone()]);
+    assert!(!stored.exists(), "破損した blob が削除されていない");
+    assert_eq!(corrupted_total().await, before + 1.0);
+
+    let requests_before = server.received_requests().await.unwrap().len();
+    let (status, body) = get(uri).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, content, "取り直した内容が正しくない");
+    assert!(
+        server.received_requests().await.unwrap().len() > requests_before,
+        "破損した blob が上流から取り直されていない"
+    );
+}
+
+/// REQ-0077: 正常な内容は削除されない。
+#[tokio::test]
+async fn integrity_sampling_keeps_intact_content() {
+    let root = tempdir().unwrap();
+    let layout = Layout::new(root.path(), Some(u64::MAX)).unwrap();
+    let a = b"intact content a".to_vec();
+    let b = b"intact content b".to_vec();
+    layout.store_blob(&digest_of(&a), &a).await.unwrap();
+    layout.store_blob(&digest_of(&b), &b).await.unwrap();
+
+    let report = layout.verify_integrity_once(u64::MAX).await.unwrap();
+
+    assert_eq!(report.checked, 2);
+    assert!(report.corrupted.is_empty());
+    assert!(blob_exists(root.path(), &digest_of(&a)));
+    assert!(blob_exists(root.path(), &digest_of(&b)));
+}
+
+/// REQ-0077: 1 回の検査量は上限で止まり、次回は未検査のものから続ける。
+/// 壊した 3 件目は、1 回目では読まれず、2 回目で見つかる。
+#[tokio::test]
+async fn integrity_sampling_stops_at_the_limit_and_continues_next_time() {
+    let root = tempdir().unwrap();
+    let layout = Layout::new(root.path(), Some(u64::MAX)).unwrap();
+    // 1 件 10 バイト。上限 20 バイトなら 1 回に 2 件まで読む。
+    let contents: Vec<Vec<u8>> = (0..3u8).map(|n| vec![n; 10]).collect();
+    for content in &contents {
+        layout
+            .store_blob(&digest_of(content), content)
+            .await
+            .unwrap();
+    }
+    // 検査の順序は未検査どうしではダイジェスト順なので、最後の 1 件を壊す。
+    let mut digests: Vec<String> = contents.iter().map(|c| digest_of(c)).collect();
+    digests.sort();
+    let broken = digests[2].clone();
+    std::fs::write(layout.blob_path(&broken).unwrap(), b"altered").unwrap();
+
+    let first = layout.verify_integrity_once(20).await.unwrap();
+    assert_eq!(first.checked, 2, "上限を超えて読んでいる");
+    assert_eq!(first.checked_bytes, 20);
+    assert!(first.corrupted.is_empty());
+    assert!(blob_exists(root.path(), &broken));
+
+    let second = layout.verify_integrity_once(20).await.unwrap();
+    assert_eq!(
+        second.corrupted,
+        vec![broken.clone()],
+        "続きから検査していない"
+    );
+    assert!(!blob_exists(root.path(), &broken));
+    assert!(blob_exists(root.path(), &digests[0]));
+    assert!(blob_exists(root.path(), &digests[1]));
+}
+
+/// REQ-0077: 上限より大きい 1 件でも、先頭なら読む（読まないと永久に検査されない）。
+#[tokio::test]
+async fn integrity_sampling_reads_an_oversized_first_item() {
+    let root = tempdir().unwrap();
+    let layout = Layout::new(root.path(), Some(u64::MAX)).unwrap();
+    let content = vec![7u8; 100];
+    let digest = digest_of(&content);
+    layout.store_blob(&digest, &content).await.unwrap();
+    std::fs::write(layout.blob_path(&digest).unwrap(), vec![8u8; 100]).unwrap();
+
+    let report = layout.verify_integrity_once(10).await.unwrap();
+
+    assert_eq!(report.corrupted, vec![digest]);
+}
+
+/// REQ-0077: 定期メンテナンス（housekeeping）が、マニフェストと blob の破損を
+/// 検査して削除し、アクセス記録からも外す。取得途中の一時ファイルは対象外。
+#[tokio::test]
+async fn housekeeping_removes_corrupted_manifests_and_blobs() {
+    let root = tempdir().unwrap();
+    let layout = Layout::new(root.path(), Some(u64::MAX)).unwrap();
+    let layer = b"layer".to_vec();
+    let manifest = manifest_with(b"config", &[&layer]);
+    let layer_digest = digest_of(&layer);
+    let manifest_digest = digest_of(&manifest);
+    layout.store_blob(&layer_digest, &layer).await.unwrap();
+    layout
+        .store_blob(&manifest_digest, &manifest)
+        .await
+        .unwrap();
+    let stored_before = layout.stored_bytes();
+    assert!(stored_before > 0);
+    std::fs::write(layout.blob_path(&manifest_digest).unwrap(), b"{}").unwrap();
+    std::fs::write(layout.blob_path(&layer_digest).unwrap(), b"altered").unwrap();
+    let temp = root.path().join("blobs/sha256").join(format!(
+        "{}.tmp.1.0",
+        hex::encode(Sha256::digest(b"in flight"))
+    ));
+    std::fs::write(&temp, b"partial download").unwrap();
+
+    let report = layout.run_housekeeping_once().await.unwrap();
+
+    let mut corrupted = report.integrity_corrupted.clone();
+    corrupted.sort();
+    let mut expected = vec![manifest_digest.clone(), layer_digest.clone()];
+    expected.sort();
+    assert_eq!(corrupted, expected);
+    assert!(!blob_exists(root.path(), &manifest_digest));
+    assert!(!blob_exists(root.path(), &layer_digest));
+    assert_eq!(layout.stored_bytes(), 0, "アクセス記録から外れていない");
+    assert!(temp.exists(), "取得途中の一時ファイルは対象外");
+}
+
+/// REQ-0077: 周期（6 時間。housekeeping に載せる）と 1 回の検査量（1 GiB）が
+/// 要求の measures と一致する。
+#[test]
+fn integrity_sampling_defaults_match_the_requirement() {
+    let root = tempdir().unwrap();
+    let layout = Layout::new(root.path(), Some(u64::MAX)).unwrap();
+    assert_eq!(layout.integrity_budget_bytes(), 1024 * 1024 * 1024);
+    assert_eq!(
+        MaintenanceSchedule::default().housekeeping_interval,
+        Duration::from_secs(6 * 60 * 60)
+    );
+}

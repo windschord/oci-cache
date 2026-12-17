@@ -174,6 +174,8 @@ async fn run_housekeeping(layout: &Layout) {
             collected = report.collected.len(),
             temp_files_removed = report.temp_files_removed,
             index_compacted = report.index_compacted,
+            integrity_checked = report.integrity_checked,
+            integrity_corrupted = report.integrity_corrupted.len(),
             "保存領域の定期メンテナンスを行いました"
         ),
         Err(err) => tracing::warn!(%err, "保存領域の定期メンテナンスに失敗しました"),

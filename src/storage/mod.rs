@@ -19,11 +19,13 @@
 
 mod access_index;
 mod deny_index;
+mod integrity;
 mod maintenance;
 mod tag_index;
 
 pub use access_index::{AccessIndex, AccessRecord};
 pub use deny_index::{tag_ref, validate_value, DenyEntry, DenyError, DenyIndex, DenyKind};
+pub use integrity::{IntegrityReport, INTEGRITY_SAMPLE_BYTES};
 pub use maintenance::{spawn_maintenance, MaintenanceSchedule};
 pub use tag_index::TagIndex;
 
@@ -69,6 +71,10 @@ pub struct Layout {
     /// タグ索引の読み書きを直列化する。読み・変更・書き込みの間に別の
     /// 書き込みが割り込むと、どちらかの更新が失われる（lost update）ため。
     tag_write_lock: AsyncMutex<()>,
+    /// 保存内容の抜き取り検査（REQ-0077）で、最後に検査した順序（主記憶のみ）。
+    verified: std::sync::Mutex<integrity::VerifiedLog>,
+    /// 1 回の抜き取り検査で読む量の上限（バイト）。
+    integrity_budget_bytes: u64,
 }
 
 impl Layout {
@@ -107,6 +113,8 @@ impl Layout {
             pending_released: std::sync::Mutex::new(Vec::new()),
             gc_requested: tokio::sync::Notify::new(),
             tag_write_lock: AsyncMutex::new(()),
+            verified: std::sync::Mutex::new(integrity::VerifiedLog::default()),
+            integrity_budget_bytes: INTEGRITY_SAMPLE_BYTES,
         })
     }
 
@@ -255,6 +263,7 @@ impl Layout {
     /// - タグから外れたマニフェストと、それが参照していたものの回収（REQ-0025）
     /// - 取得途中の残骸（古い一時ファイル）の削除
     /// - 索引ファイルの最適化
+    /// - 保存内容の抜き取り検査（REQ-0077）
     pub async fn run_housekeeping_once(&self) -> Result<MaintenanceReport, BlobFetchError> {
         // 3 つの作業は互いに従属しない。回収が失敗し続けても、残骸の削除と索引の
         // 最適化は行う（失敗は最後に返す）。
@@ -273,10 +282,23 @@ impl Layout {
                 false
             }
         };
+        // 抜き取り検査の失敗も、他の手順の結果を失わせない（ログに残して続ける）。
+        let integrity = match self
+            .verify_integrity_once(self.integrity_budget_bytes)
+            .await
+        {
+            Ok(report) => report,
+            Err(err) => {
+                tracing::warn!(%err, "保存内容の抜き取り検査に失敗しました");
+                IntegrityReport::default()
+            }
+        };
         Ok(MaintenanceReport {
             collected: collected?,
             temp_files_removed: temp_files_removed?,
             index_compacted: compacted,
+            integrity_checked: integrity.checked,
+            integrity_corrupted: integrity.corrupted,
             ..Default::default()
         })
     }
@@ -914,6 +936,10 @@ pub struct MaintenanceReport {
     pub temp_files_removed: usize,
     /// 索引ファイルの最適化で領域を詰めたか。
     pub index_compacted: bool,
+    /// 抜き取り検査で内容を確かめた件数（REQ-0077）。
+    pub integrity_checked: usize,
+    /// 抜き取り検査で破損と判定して削除したダイジェスト（REQ-0077）。
+    pub integrity_corrupted: Vec<String>,
 }
 
 /// [`Layout::referenced_digests`] の戻り値。`leaves`（config・layers）は

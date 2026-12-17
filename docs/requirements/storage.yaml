@@ -314,3 +314,43 @@ requirements:
         ref: tests/storage.rs::maintenance_compacts_the_access_index
       - kind: test
         ref: tests/storage.rs::housekeeping_runs_the_index_compaction
+
+  - id: REQ-0077
+    title: 保存内容の抜き取り検査
+    statement: システムは定期メンテナンスで保存済みの blob とマニフェストの一部を抜き取って検査し、内容から計算したダイジェストが保存名と一致しないものを削除しなければならない
+    type: functional
+    status: active
+    priority: must
+    stories: [US-008]
+    depends_on: [REQ-0029, REQ-0074]
+    terms: [blob, マニフェスト, ダイジェスト]
+    tags: [storage]
+    rationale:
+      why: 取得時の検証（REQ-0029）は保存の前にしか働かず、保存後の破損（ディスク障害・手作業による改変）は読み出すまで見つからない。破損した内容が配信され続けると、誤った内容が以降のすべての配備へ伝播するため。全件を毎回読むと保存領域が大きい時に I/O を占有するので、周期と 1 回の検査量に上限を設けて抜き取りにする
+      source: 2026-12-17 ユーザー承認（Issue #16 の判断）
+      decided_at: 2026-12-17
+      alternatives_rejected:
+        - 配信のたびに内容を検証する
+        - 保存領域の全件を毎回検査する
+    measures:
+      - subject: storage.integrity.sample_interval
+        op: "=="
+        value: 6
+        unit: h
+      - subject: storage.integrity.sample_limit
+        op: "=="
+        value: 1
+        unit: GiB
+    verification:
+      - kind: server-test
+        ref: tests/storage.rs::corrupted_blob_is_removed_and_refetched_through_the_server
+      - kind: test
+        ref: tests/storage.rs::integrity_sampling_keeps_intact_content
+      - kind: test
+        ref: tests/storage.rs::integrity_sampling_stops_at_the_limit_and_continues_next_time
+      - kind: test
+        ref: tests/storage.rs::integrity_sampling_reads_an_oversized_first_item
+      - kind: test
+        ref: tests/storage.rs::housekeeping_removes_corrupted_manifests_and_blobs
+      - kind: test
+        ref: tests/storage.rs::integrity_sampling_defaults_match_the_requirement
