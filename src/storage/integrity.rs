@@ -23,9 +23,11 @@
 
 use std::collections::HashMap;
 use std::io::Read;
-use std::path::PathBuf;
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+use std::sync::Arc;
 
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha512};
 
 use super::Layout;
 use crate::cache::BlobFetchError;
@@ -42,6 +44,42 @@ pub struct IntegrityReport {
     pub checked_bytes: u64,
     /// 保存名と内容が一致せず、削除したダイジェスト。
     pub corrupted: Vec<String>,
+}
+
+/// 検査の進み具合の節目（テスト用の差し込み口。[`Layout::set_integrity_hook`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntegrityStage {
+    /// 1 件を読み始める直前。
+    Reading,
+    /// 読み終えてダイジェストを計算した後、破損の判定と削除へ進む前。
+    Hashed,
+    /// 破損と判定し、同一性を確かめた後、実体を削除する直前。
+    Removing,
+}
+
+/// 節目で呼ばれる関数。検査の読み込みを行う専用スレッドの上で呼ばれるため、
+/// 中で待っても他の処理は止まらない。
+pub type IntegrityHook = Arc<dyn Fn(IntegrityStage, &str) + Send + Sync>;
+
+/// 読んだ時点のファイルの同一性。保存は一時ファイルから rename で置き換えるため、
+/// 置き換えられると inode が変わる。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileIdentity {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: (i64, i64),
+}
+
+impl FileIdentity {
+    fn of(meta: &std::fs::Metadata) -> Self {
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            mtime: (meta.mtime(), meta.mtime_nsec()),
+        }
+    }
 }
 
 /// 検査の順序を決める、主記憶上の記録。
@@ -81,6 +119,11 @@ impl Layout {
         self.integrity_budget_bytes = bytes;
     }
 
+    /// 検査の節目で呼ぶ関数を差し込む（テスト用）。
+    pub fn set_integrity_hook(&mut self, hook: IntegrityHook) {
+        self.integrity_hook = Some(hook);
+    }
+
     /// REQ-0077: 検査してから最も時間が経ったもの（未検査が最優先）から順に、読んだ
     /// 合計が `budget_bytes` を超えない範囲で blob とマニフェストを検査する。
     ///
@@ -99,16 +142,28 @@ impl Layout {
         let mut report = IntegrityReport::default();
         for (digest, size) in plan {
             let path = self.blobs.blob_path(&digest)?;
-            let outcome = tokio::task::spawn_blocking(move || hash_file(&path))
-                .await
-                .map_err(|err| BlobFetchError::Io(std::io::Error::other(err)))?;
+            let hook = self.integrity_hook.clone();
+            let name = digest.clone();
+            let outcome = tokio::task::spawn_blocking(move || {
+                if let Some(hook) = &hook {
+                    hook(IntegrityStage::Reading, &name);
+                }
+                let result = hash_file(&path, &name);
+                if let Some(hook) = &hook {
+                    hook(IntegrityStage::Hashed, &name);
+                }
+                result
+            })
+            .await
+            .map_err(|err| BlobFetchError::Io(std::io::Error::other(err)))?;
             self.mark_checked(&digest);
             match outcome {
-                Ok(Some(actual)) => {
+                Ok(Some((actual, identity))) => {
                     report.checked += 1;
                     report.checked_bytes += size;
                     if actual != digest {
-                        self.discard_corrupted(&digest, &actual, &mut report).await;
+                        self.discard_corrupted(&digest, &actual, &identity, &mut report)
+                            .await;
                     }
                 }
                 // 検査の間に退避・回収で消えた。
@@ -126,21 +181,24 @@ impl Layout {
         &self,
         budget_bytes: u64,
     ) -> Result<Vec<(String, u64)>, BlobFetchError> {
-        let blobs_dir = self.root.join("blobs").join("sha256");
         let mut on_disk = Vec::new();
-        let mut entries = match tokio::fs::read_dir(&blobs_dir).await {
-            Ok(entries) => entries,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(err) => return Err(BlobFetchError::Io(err)),
-        };
-        while let Some(entry) = entries.next_entry().await.map_err(BlobFetchError::Io)? {
-            let digest = format!("sha256:{}", entry.file_name().to_string_lossy());
-            if !crate::names::is_valid_digest(&digest) {
-                continue;
-            }
-            if let Ok(meta) = entry.metadata().await {
-                if meta.is_file() {
-                    on_disk.push((digest, meta.len()));
+        // 保存済みのアルゴリズムすべてを対象にする（受け付けるのは sha256 / sha512）。
+        for algorithm in ["sha256", "sha512"] {
+            let blobs_dir = self.root.join("blobs").join(algorithm);
+            let mut entries = match tokio::fs::read_dir(&blobs_dir).await {
+                Ok(entries) => entries,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(BlobFetchError::Io(err)),
+            };
+            while let Some(entry) = entries.next_entry().await.map_err(BlobFetchError::Io)? {
+                let digest = format!("{algorithm}:{}", entry.file_name().to_string_lossy());
+                if !crate::names::is_valid_digest(&digest) {
+                    continue;
+                }
+                if let Ok(meta) = entry.metadata().await {
+                    if meta.is_file() {
+                        on_disk.push((digest, meta.len()));
+                    }
                 }
             }
         }
@@ -198,12 +256,52 @@ impl Layout {
     /// 破損した内容を削除し、アクセス記録からも外す。タグ情報は退避（REQ-0023）と
     /// 同じく触らない。タグが指すマニフェストが無くなれば、次の要求で上流から
     /// 取り直される。
-    async fn discard_corrupted(&self, digest: &str, actual: &str, report: &mut IntegrityReport) {
+    ///
+    /// 読んでから削除するまでの間に、同じダイジェストの正常な実体が再取得されて
+    /// 置き換わっていることがある（保存は rename で置き換える）。削除の直前に
+    /// ファイルの同一性を取り直し、読んだ時と違えば古い検査結果で消さない
+    /// （破損にも数えない）。この確認と削除の間にはごく短い隙が残るが、
+    /// 置き換えが起きるのは破損した実体を取り直す時に限られ、取り直された内容も
+    /// 次の検査で確かめられる。
+    ///
+    /// 破損の件数は、実体を実際に削除できた時だけ数える。削除に失敗したら、
+    /// 外した記録（サイズと連番）を戻す。戻さないと実体が残ったまま使用量から
+    /// 漏れ、容量の退避が働かなくなる。
+    async fn discard_corrupted(
+        &self,
+        digest: &str,
+        actual: &str,
+        read: &FileIdentity,
+        report: &mut IntegrityReport,
+    ) {
+        let Ok(path) = self.blobs.blob_path(digest) else {
+            return;
+        };
+        match tokio::fs::metadata(&path).await {
+            Ok(meta) if FileIdentity::of(&meta) == *read => {}
+            Ok(_) => {
+                tracing::info!(
+                    %digest,
+                    "検査の間に実体が置き換わっていたため、削除しませんでした"
+                );
+                return;
+            }
+            // 既に退避・回収が消していた。
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+            Err(err) => {
+                tracing::warn!(%digest, %err, "破損した内容の状態を確かめられませんでした");
+                return;
+            }
+        }
         tracing::warn!(
             %digest, %actual,
             "保存内容が保存名のダイジェストと一致しません。破損として削除します"
         );
-        match self.remove_blob(digest).await {
+        let taken = self.access.take(digest);
+        if let Some(hook) = &self.integrity_hook {
+            hook(IntegrityStage::Removing, digest);
+        }
+        match self.unlink_blob(digest).await {
             Ok(true) => {
                 metrics::counter!("oci_cache_integrity_corrupted_total").increment(1);
                 report.corrupted.push(digest.to_string());
@@ -211,21 +309,29 @@ impl Layout {
             // 退避・回収が先に消していた。破損の削除としては数えない。
             Ok(false) => {}
             Err(err) => {
+                if let Some((size, seq)) = taken {
+                    self.access.restore(digest, size, seq);
+                }
                 tracing::warn!(%digest, %err, "破損した内容を削除できませんでした");
             }
         }
     }
 }
 
-/// ファイル全体を一定の大きさずつ読んでダイジェストを返す（全体を主記憶に載せない。
-/// REQ-0051）。ファイルが無ければ `None`。
-fn hash_file(path: &PathBuf) -> std::io::Result<Option<String>> {
+/// ファイル全体を一定の大きさずつ読んで、ダイジェストと読んだファイルの同一性を
+/// 返す（全体を主記憶に載せない。REQ-0051）。ダイジェストのアルゴリズムは
+/// `digest` の接頭辞に合わせる。ファイルが無ければ `None`。
+fn hash_file(path: &Path, digest: &str) -> std::io::Result<Option<(String, FileIdentity)>> {
     let mut file = match std::fs::File::open(path) {
         Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err),
     };
-    let mut hasher = Sha256::new();
+    // 開いたファイルから取る。パスで取り直すと、読むファイルと別物を指しうる。
+    let identity = FileIdentity::of(&file.metadata()?);
+    let sha512 = digest.starts_with("sha512:");
+    let mut sha256_hasher = Sha256::new();
+    let mut sha512_hasher = Sha512::new();
     let mut buffer = vec![0u8; 64 * 1024];
     loop {
         let read = match file.read(&mut buffer) {
@@ -234,7 +340,16 @@ fn hash_file(path: &PathBuf) -> std::io::Result<Option<String>> {
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(err) => return Err(err),
         };
-        hasher.update(&buffer[..read]);
+        if sha512 {
+            sha512_hasher.update(&buffer[..read]);
+        } else {
+            sha256_hasher.update(&buffer[..read]);
+        }
     }
-    Ok(Some(format!("sha256:{}", hex::encode(hasher.finalize()))))
+    let actual = if sha512 {
+        format!("sha512:{}", hex::encode(sha512_hasher.finalize()))
+    } else {
+        format!("sha256:{}", hex::encode(sha256_hasher.finalize()))
+    };
+    Ok(Some((actual, identity)))
 }

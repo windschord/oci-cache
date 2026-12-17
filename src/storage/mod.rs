@@ -27,7 +27,7 @@ pub use access_index::{AccessIndex, AccessRecord};
 pub use deny_index::{
     canonical_repository, tag_ref, validate_value, DenyEntry, DenyError, DenyIndex, DenyKind,
 };
-pub use integrity::{IntegrityReport, INTEGRITY_SAMPLE_BYTES};
+pub use integrity::{IntegrityHook, IntegrityReport, IntegrityStage, INTEGRITY_SAMPLE_BYTES};
 pub use maintenance::{spawn_maintenance, MaintenanceSchedule};
 pub use tag_index::TagIndex;
 
@@ -77,6 +77,8 @@ pub struct Layout {
     verified: std::sync::Mutex<integrity::VerifiedLog>,
     /// 1 回の抜き取り検査で読む量の上限（バイト）。
     integrity_budget_bytes: u64,
+    /// 検査の節目で呼ぶ関数（テスト用）。
+    integrity_hook: Option<IntegrityHook>,
 }
 
 impl Layout {
@@ -117,6 +119,7 @@ impl Layout {
             tag_write_lock: AsyncMutex::new(()),
             verified: std::sync::Mutex::new(integrity::VerifiedLog::new()),
             integrity_budget_bytes: INTEGRITY_SAMPLE_BYTES,
+            integrity_hook: None,
         })
     }
 
@@ -314,6 +317,17 @@ impl Layout {
                 return Err(err);
             }
         };
+        // 現役のタグが指すマニフェスト（またはその子）を辿れないと、その先の
+        // config・layers は live に入らず、別のタグと共有していても未参照に見える。
+        // 「辿れない」と「参照されていない」は別なので、この回は何も消さずに先送りする。
+        if !live.unreadable.is_empty() {
+            tracing::warn!(
+                unreadable = ?live.unreadable,
+                "タグが指すマニフェストを読めないため、今回の回収は見送ります"
+            );
+            self.lock_pending().extend(pending);
+            return Ok(Vec::new());
+        }
         let mut collected = Vec::new();
         let mut remaining = pending.into_iter();
         while let Some(released) = remaining.next() {
@@ -662,6 +676,13 @@ impl Layout {
     pub async fn collect_garbage(&self) -> Result<Vec<String>, BlobFetchError> {
         let live = self.compute_live_set().await?;
         let mut removed = Vec::new();
+        if !live.unreadable.is_empty() {
+            tracing::warn!(
+                unreadable = ?live.unreadable,
+                "タグが指すマニフェストを読めないため、今回の回収は見送ります"
+            );
+            return Ok(removed);
+        }
 
         let blobs_dir = self.root.join("blobs").join("sha256");
         let mut entries = match tokio::fs::read_dir(&blobs_dir).await {
@@ -740,8 +761,9 @@ impl Layout {
     /// マニフェスト（Image Index とその子を含む）と、config・layers を分けて
     /// 返す。後者は他のイメージと共有されやすく、止めると巻き添えが出る
     /// ため、呼び出し側が止めるかどうかを選べるようにする。保存済みの
-    /// マニフェストを読めなかった場合は、そこから先を辿れないだけで、
-    /// 辿れた分を返す。
+    /// タグが直接指すマニフェストが無い・読めない、または子が読めない・上限を超える・
+    /// 解釈できない場合は、
+    /// 部分的な結果を返さず誤りにする（拒否から漏れるものが出るため）。
     pub async fn tag_contents(
         &self,
         repository: &str,
@@ -764,7 +786,9 @@ impl Layout {
         let mut manifests = std::collections::BTreeSet::new();
         let mut blobs = std::collections::BTreeSet::new();
         let mut queue = Vec::new();
+        let mut direct = std::collections::HashSet::new();
         for root in roots {
+            direct.insert(root.clone());
             if manifests.insert(root.clone()) {
                 queue.push(root);
             }
@@ -774,6 +798,14 @@ impl Layout {
             let referenced = self
                 .referenced_digests(&digest, Some(MAX_MANIFEST_BYTES))
                 .await;
+            // 読めない参照先があると、その子や config・layers が拒否から漏れる。
+            // 部分的な結果を返さず、誤りにして運用者にやり直させる。
+            // 子の保存が無いのは普通（選ばれたプラットフォームの分だけ保存される）。
+            if referenced.unreadable || (referenced.missing && direct.contains(&digest)) {
+                return Err(BlobFetchError::Io(std::io::Error::other(format!(
+                    "タグ '{repository}:{tag}' が指すマニフェスト '{digest}' を読めません"
+                ))));
+            }
             blobs.extend(referenced.leaves);
             for child in referenced.children {
                 if manifests.insert(child.clone()) {
@@ -815,7 +847,9 @@ impl Layout {
     async fn walk(&self, roots: Vec<String>) -> LiveSet {
         let mut live = LiveSet::default();
         let mut queue = Vec::new();
+        let mut direct = HashSet::new();
         for root in roots {
+            direct.insert(root.clone());
             if live.manifests.insert(root.clone()) {
                 queue.push(root);
             }
@@ -824,6 +858,10 @@ impl Layout {
         while let Some(digest) = queue.pop() {
             // GC は上限を掛けない。読み飛ばすと、その子が未参照に見えて回収される。
             let referenced = self.referenced_digests(&digest, None).await;
+            // タグが直接指すマニフェストが無い場合も、辿れない（子が無いのは普通）。
+            if referenced.unreadable || (referenced.missing && direct.contains(&digest)) {
+                live.unreadable.push(digest.clone());
+            }
             // config・layers はマニフェストが指す葉であり、OCI の仕様上
             // それ自体がさらに他の blob を参照することは無いため、live へ
             // 加えるだけでキューには積まない。積んでしまうと、次の周回で
@@ -854,7 +892,7 @@ impl Layout {
         max_bytes: Option<u64>,
     ) -> ReferencedDigests {
         let Ok(path) = self.blobs.blob_path(manifest_digest) else {
-            return ReferencedDigests::default();
+            return ReferencedDigests::unreadable();
         };
         // マニフェストは小さい（レジストリは 4 MiB 程度で拒否する）。Image Index が
         // 子として巨大な blob を指していても、それを丸ごと主記憶に載せない
@@ -863,14 +901,27 @@ impl Layout {
         if let Some(max_bytes) = max_bytes {
             match tokio::fs::metadata(&path).await {
                 Ok(meta) if meta.len() <= max_bytes => {}
-                _ => return ReferencedDigests::default(),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return ReferencedDigests {
+                        missing: true,
+                        ..ReferencedDigests::default()
+                    };
+                }
+                _ => return ReferencedDigests::unreadable(),
             }
         }
-        let Ok(bytes) = tokio::fs::read(&path).await else {
-            return ReferencedDigests::default();
+        let bytes = match tokio::fs::read(&path).await {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return ReferencedDigests {
+                    missing: true,
+                    ..ReferencedDigests::default()
+                };
+            }
+            Err(_) => return ReferencedDigests::unreadable(),
         };
         let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-            return ReferencedDigests::default();
+            return ReferencedDigests::unreadable();
         };
 
         let mut leaves = Vec::new();
@@ -898,7 +949,12 @@ impl Layout {
             }
         }
 
-        ReferencedDigests { leaves, children }
+        ReferencedDigests {
+            leaves,
+            children,
+            unreadable: false,
+            missing: false,
+        }
     }
 }
 
@@ -908,6 +964,9 @@ impl Layout {
 struct LiveSet {
     manifests: HashSet<String>,
     blobs: HashSet<String>,
+    /// 辿れなかったマニフェストがある。その先の config・layers が live に
+    /// 入っていないので、この集合を根拠に blob を削除してはならない。
+    unreadable: Vec<String>,
 }
 
 impl LiveSet {
@@ -936,6 +995,23 @@ pub struct MaintenanceReport {
 struct ReferencedDigests {
     leaves: Vec<String>,
     children: Vec<String>,
+    /// マニフェストを読めない・上限を超える・解釈できないために、参照を辿れ
+    /// なかった。参照が無いことを意味しない。
+    unreadable: bool,
+    /// 実体が保存されていない。Image Index の子は、クライアントが選んだ
+    /// プラットフォームの分しか保存されないのが普通なので、子については
+    /// 異常ではない。タグが直接指すマニフェストなら、消えた（検査が削除した等）
+    /// ことを意味する。
+    missing: bool,
+}
+
+impl ReferencedDigests {
+    fn unreadable() -> Self {
+        Self {
+            unreadable: true,
+            ..Self::default()
+        }
+    }
 }
 
 /// [`Layout::tag_contents`] の戻り値。

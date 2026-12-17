@@ -456,22 +456,17 @@ async fn gc_still_follows_an_image_index_larger_than_the_derivation_limit() {
 }
 
 /// REQ-0051 / REQ-0070: タグの拒否のためにタグから内容を辿る時は、巨大なファイルを
-/// 主記憶に載せない。上限を超えるマニフェストは、辿れないものとして扱う
-/// （タグが指すダイジェスト自体は返す）。
+/// 主記憶に載せない。上限を超えるマニフェストは辿れないので、部分的な結果
+/// （子や config・layers が漏れた拒否）を返さず、誤りにする。
 #[tokio::test]
 async fn tag_contents_does_not_read_manifests_larger_than_the_limit() {
     let root = tempdir().unwrap();
     let layout = Layout::new(root.path(), Some(u64::MAX)).unwrap();
-    let (index_digest, child_digest) = store_oversized_index(&layout).await;
+    store_oversized_index(&layout).await;
 
-    let contents = layout
-        .tag_contents("library/big", "1")
-        .await
-        .unwrap()
-        .expect("タグは記録されている");
-    assert_eq!(contents.manifests, vec![index_digest]);
-    assert!(!contents.manifests.contains(&child_digest));
-    assert!(contents.blobs.is_empty());
+    let result = layout.tag_contents("library/big", "1").await;
+
+    assert!(result.is_err(), "辿れないのに、部分的な結果を返した");
 }
 
 /// REQ-0022（続き）: タグ索引（`index.json`）が壊れている（解析できない）
@@ -1780,21 +1775,39 @@ async fn integrity_sampling_rotates_unchecked_start_between_runs() {
     );
 }
 
-/// REQ-0077: 検査が長く読んでいる間も、アクセス記録の書き出しは進む（検査が
-/// 他の維持管理を止めない）。検査の対象は、読むのに時間が掛かる巨大な疎ファイル
-/// （破損として削除されるのは、読み終えた後）。書き出しが済んだ時点で
-/// 疎ファイルが残っていれば、検査はまだ読んでいる最中だった。
+/// REQ-0077: 検査が 1 件を読んでいる最中も、アクセス記録の書き出しは進む（検査が
+/// 他の維持管理を止めない）。検査の読み込みを差し込み口で止めて「読んでいる最中」
+/// の状態を作り、その間に書き出しが済むことを確かめる（時間では判定しない）。
 #[tokio::test]
 async fn integrity_sampling_does_not_block_other_maintenance() {
+    use oci_cache::storage::IntegrityStage;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+
     let root = tempdir().unwrap();
-    let layout = Arc::new(Layout::new(root.path(), Some(u64::MAX)).unwrap());
-    let huge = digest_of(b"huge blob that is slow to read");
-    let huge_path = layout.blob_path(&huge).unwrap();
-    std::fs::create_dir_all(huge_path.parent().unwrap()).unwrap();
-    std::fs::File::create(&huge_path)
-        .unwrap()
-        .set_len(256 * 1024 * 1024)
-        .unwrap();
+    let mut layout = Layout::new(root.path(), Some(u64::MAX)).unwrap();
+    let slow = b"blob that the sampler is reading".to_vec();
+    let slow_digest = digest_of(&slow);
+    layout.store_blob(&slow_digest, &slow).await.unwrap();
+    layout.flush_access().await.unwrap();
+
+    let (reading_tx, reading_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = std::sync::Mutex::new(release_rx);
+    let finished = Arc::new(AtomicBool::new(false));
+    let finished_in_hook = Arc::clone(&finished);
+    let armed = AtomicBool::new(false);
+    layout.set_integrity_hook(Arc::new(move |stage, _| match stage {
+        // 最初の 1 件だけ止める（以降の周期では素通しにする）。
+        IntegrityStage::Reading if !armed.swap(true, Ordering::SeqCst) => {
+            reading_tx.send(()).unwrap();
+            release_rx.lock().unwrap().recv().unwrap();
+        }
+        IntegrityStage::Reading => {}
+        IntegrityStage::Hashed => finished_in_hook.store(true, Ordering::SeqCst),
+        IntegrityStage::Removing => {}
+    }));
+    let layout = Arc::new(layout);
     let schedule = MaintenanceSchedule {
         flush_interval: Duration::from_millis(50),
         evict_interval: Duration::from_secs(3600),
@@ -1803,25 +1816,267 @@ async fn integrity_sampling_does_not_block_other_maintenance() {
         min_gap: Duration::from_secs(3600),
     };
     let task = spawn_maintenance(Arc::clone(&layout), schedule);
-    // 検査が読み始めるのを待ってから、書き出すべき記録を作る。
-    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // 検査が読み込みの途中で止まるまで待つ（待機の上限は失敗の検出のためだけ）。
+    tokio::task::spawn_blocking(move || {
+        reading_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("検査が読み込みを始めない");
+        reading_rx
+    })
+    .await
+    .unwrap();
+
     let content = vec![5u8; 10];
     layout
         .store_blob(&digest_of(&content), &content)
         .await
         .unwrap();
     assert!(layout.has_unflushed_access());
-
     eventually(
         "検査の最中に、アクセス記録が書き出されない",
         || !layout.has_unflushed_access(),
     )
     .await;
     assert!(
-        huge_path.exists(),
+        !finished.load(Ordering::SeqCst),
         "検査が先に終わっている（独立性を確かめられない）"
     );
+
+    release_tx.send(()).unwrap();
+    // 後始末のため、読み込みが終わるのを待ってから止める。
+    eventually("検査が終わらない", || {
+        finished.load(Ordering::SeqCst)
+    })
+    .await;
     task.abort();
+}
+
+/// 検査の差し込み口の使い方: `stage` に達した時に `action(digest)` を行う。
+fn hook_at(
+    stage: oci_cache::storage::IntegrityStage,
+    action: impl Fn(&str) + Send + Sync + 'static,
+) -> oci_cache::storage::IntegrityHook {
+    Arc::new(move |current, digest| {
+        if current == stage {
+            action(digest);
+        }
+    })
+}
+
+/// REQ-0077: 読んでから削除するまでの間に、同じダイジェストの正常な実体が再取得されて
+/// 置き換わっていたら、古い検査結果で消さない（破損にも数えない）。
+#[tokio::test]
+async fn integrity_sampling_keeps_an_entry_replaced_after_it_was_read() {
+    use oci_cache::storage::IntegrityStage;
+
+    let root = tempdir().unwrap();
+    let mut layout = Layout::new(root.path(), Some(u64::MAX)).unwrap();
+    let content = b"content that gets refetched while being checked".to_vec();
+    let digest = digest_of(&content);
+    layout.store_blob(&digest, &content).await.unwrap();
+    let path = layout.blob_path(&digest).unwrap();
+    std::fs::write(&path, b"bit rot").unwrap();
+    // 読み終えた直後に、保存と同じ手順（一時ファイル → rename）で正常な実体に置き換える。
+    let (replace_path, healthy) = (path.clone(), content.clone());
+    layout.set_integrity_hook(hook_at(IntegrityStage::Hashed, move |_| {
+        let tmp = replace_path.with_extension("tmp.refetch");
+        std::fs::write(&tmp, &healthy).unwrap();
+        std::fs::rename(&tmp, &replace_path).unwrap();
+    }));
+
+    let report = layout.verify_integrity_once(u64::MAX).await.unwrap();
+
+    assert!(report.corrupted.is_empty(), "置き換えられた実体を数えた");
+    assert_eq!(std::fs::read(&path).unwrap(), content, "正常な実体を消した");
+    assert!(layout.stored_bytes() > 0, "アクセス記録まで外した");
+}
+
+/// REQ-0077: sha512 で保存された内容も検査する（破損は削除し、正常なものは残す）。
+#[tokio::test]
+async fn integrity_sampling_covers_sha512_content() {
+    use sha2::Sha512;
+
+    let root = tempdir().unwrap();
+    let layout = Layout::new(root.path(), Some(u64::MAX)).unwrap();
+    let dir = root.path().join("blobs/sha512");
+    std::fs::create_dir_all(&dir).unwrap();
+    let healthy = b"healthy sha512 content".to_vec();
+    let broken = b"sha512 content that rots".to_vec();
+    let hex_of = |bytes: &[u8]| hex::encode(Sha512::digest(bytes));
+    std::fs::write(dir.join(hex_of(&healthy)), &healthy).unwrap();
+    std::fs::write(dir.join(hex_of(&broken)), b"altered").unwrap();
+
+    let report = layout.verify_integrity_once(u64::MAX).await.unwrap();
+
+    assert_eq!(report.checked, 2);
+    assert_eq!(
+        report.corrupted,
+        vec![format!("sha512:{}", hex_of(&broken))]
+    );
+    assert!(dir.join(hex_of(&healthy)).exists(), "正常な内容を消した");
+    assert!(!dir.join(hex_of(&broken)).exists(), "破損を削除していない");
+}
+
+/// REQ-0077 / REQ-0023: 実体の削除に失敗したら、外した記録（サイズ）を戻す。
+/// 戻さないと、実体が残ったまま使用量から漏れ、容量の退避が働かない。
+/// 失敗した削除は、破損として数えない。
+#[tokio::test]
+async fn integrity_sampling_restores_the_record_when_removal_fails() {
+    use oci_cache::storage::IntegrityStage;
+
+    let root = tempdir().unwrap();
+    let mut layout = Layout::new(root.path(), Some(u64::MAX)).unwrap();
+    let content = b"content whose removal fails".to_vec();
+    let digest = digest_of(&content);
+    layout.store_blob(&digest, &content).await.unwrap();
+    let path = layout.blob_path(&digest).unwrap();
+    std::fs::write(&path, b"bit rot").unwrap();
+    let before = layout.stored_bytes();
+    assert!(before > 0);
+    // 削除の直前に、ファイルを（中身のある）ディレクトリへ差し替えて、削除を失敗させる。
+    let blocked = path.clone();
+    layout.set_integrity_hook(hook_at(IntegrityStage::Removing, move |_| {
+        std::fs::remove_file(&blocked).unwrap();
+        std::fs::create_dir(&blocked).unwrap();
+        std::fs::write(blocked.join("keep"), b"x").unwrap();
+    }));
+
+    let report = layout.verify_integrity_once(u64::MAX).await.unwrap();
+
+    assert!(report.corrupted.is_empty(), "削除できていないのに数えた");
+    assert_eq!(layout.stored_bytes(), before, "外した記録を戻していない");
+}
+
+/// REQ-0077: 破損の件数は、実体を実際に削除できた時だけ数える。判定の後に
+/// 退避・回収が先に消していたものは数えない。
+#[tokio::test]
+async fn integrity_sampling_does_not_count_what_was_already_gone() {
+    use oci_cache::storage::IntegrityStage;
+
+    let root = tempdir().unwrap();
+    let mut layout = Layout::new(root.path(), Some(u64::MAX)).unwrap();
+    let content = b"content removed by someone else".to_vec();
+    let digest = digest_of(&content);
+    layout.store_blob(&digest, &content).await.unwrap();
+    let path = layout.blob_path(&digest).unwrap();
+    std::fs::write(&path, b"bit rot").unwrap();
+    let gone = path.clone();
+    layout.set_integrity_hook(hook_at(IntegrityStage::Removing, move |_| {
+        std::fs::remove_file(&gone).unwrap();
+    }));
+
+    let report = layout.verify_integrity_once(u64::MAX).await.unwrap();
+
+    assert!(report.corrupted.is_empty(), "既に無いものを数えた");
+}
+
+/// REQ-0077 / REQ-0025: 現役のタグのマニフェストを検査が壊れたものとして消した後に、
+/// 回収が「辿れない」を「参照されていない」と取り違えて、別のタグと共有している
+/// レイヤーを消してはならない。辿れない間は回収を見送り、辿れるようになったら行う。
+#[tokio::test]
+async fn gc_defers_when_a_live_tag_manifest_was_removed_by_the_sampler() {
+    let root = tempdir().unwrap();
+    let layout = Layout::new(root.path(), Some(u64::MAX)).unwrap();
+    let (shared, old_only) = (b"shared layer".as_slice(), b"old only layer".as_slice());
+    let old = manifest_with(b"old config", &[old_only, shared]);
+    let new = manifest_with(b"new config", &[]);
+    let other = manifest_with(b"other config", &[shared]);
+    for bytes in [
+        shared,
+        old_only,
+        b"old config",
+        b"new config",
+        b"other config",
+        old.as_slice(),
+        new.as_slice(),
+        other.as_slice(),
+    ] {
+        layout.store_blob(&digest_of(bytes), bytes).await.unwrap();
+    }
+    let put = |repository: &'static str, manifest: &[u8]| {
+        let digest = digest_of(manifest);
+        let layout = &layout;
+        async move {
+            layout
+                .put_tag("docker.io", repository, "v1", &digest)
+                .await
+                .unwrap()
+        }
+    };
+    put("library/app", &old).await;
+    put("library/other", &other).await;
+    // 置換で、旧マニフェストが回収待ちになる。
+    put("library/app", &new).await;
+    // 現役の別タグのマニフェストが壊れ、検査に消される。
+    std::fs::write(layout.blob_path(&digest_of(&other)).unwrap(), b"{}").unwrap();
+    let report = layout.verify_integrity_once(u64::MAX).await.unwrap();
+    assert_eq!(report.corrupted, vec![digest_of(&other)]);
+
+    let collected = layout.collect_pending_garbage().await.unwrap();
+
+    assert!(collected.is_empty(), "辿れないのに回収した: {collected:?}");
+    assert!(
+        blob_exists(root.path(), &digest_of(shared)),
+        "別のタグと共有しているレイヤーを消した"
+    );
+    assert!(blob_exists(root.path(), &digest_of(&old)));
+    // 全件の回収も同様に見送る。
+    assert!(layout.collect_garbage().await.unwrap().is_empty());
+    assert!(blob_exists(root.path(), &digest_of(shared)));
+
+    // 取り直されて辿れるようになれば、先送りした回収が行われる。
+    layout.store_blob(&digest_of(&other), &other).await.unwrap();
+    layout.collect_pending_garbage().await.unwrap();
+    assert!(!blob_exists(root.path(), &digest_of(old_only)));
+    assert!(!blob_exists(root.path(), &digest_of(&old)));
+    assert!(blob_exists(root.path(), &digest_of(shared)));
+}
+
+/// REQ-0070 / REQ-0071: タグから内容を導出する時、タグが指すマニフェストが無い・
+/// 読めない、または Image Index の子が読めない場合は、部分的な結果を返さず誤りにする
+/// （拒否から漏れるものが出るため）。保存されていない子は、選ばれなかった
+/// プラットフォームのものなので、誤りにしない。
+#[tokio::test]
+async fn tag_contents_fails_when_the_derivation_cannot_follow_a_reference() {
+    let root = tempdir().unwrap();
+    let layout = Layout::new(root.path(), Some(u64::MAX)).unwrap();
+
+    // 1. タグが直接指すマニフェストが無い。
+    let lost = manifest_with(b"c1", &[b"l1"]);
+    layout
+        .put_tag("docker.io", "library/lost", "1", &digest_of(&lost))
+        .await
+        .unwrap();
+    assert!(layout.tag_contents("library/lost", "1").await.is_err());
+
+    // 2. Image Index の子が、保存されているが壊れている。
+    let child = manifest_with(b"c2", &[b"l2"]);
+    let stored_missing_child = digest_of(b"never cached platform");
+    let index = serde_json::to_vec(&serde_json::json!({
+        "schemaVersion": 2,
+        "manifests": [
+            {"digest": digest_of(&child), "mediaType": "x", "size": 0},
+            {"digest": stored_missing_child, "mediaType": "x", "size": 0},
+        ],
+    }))
+    .unwrap();
+    layout.store_blob(&digest_of(&index), &index).await.unwrap();
+    layout
+        .put_tag("docker.io", "library/idx", "1", &digest_of(&index))
+        .await
+        .unwrap();
+    // 子が保存されていない（選ばれなかったプラットフォーム）だけなら、導出できる。
+    let contents = layout
+        .tag_contents("library/idx", "1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(contents.manifests.contains(&digest_of(&child)));
+    // 保存されているのに解釈できない子があれば、誤りにする。
+    layout.store_blob(&digest_of(&child), &child).await.unwrap();
+    std::fs::write(layout.blob_path(&digest_of(&child)).unwrap(), b"not json").unwrap();
+    assert!(layout.tag_contents("library/idx", "1").await.is_err());
 }
 
 /// REQ-0077: 周期（6 時間。独立した検査のタスク）と 1 回の検査量（1 GiB）が
