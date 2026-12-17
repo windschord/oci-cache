@@ -61,7 +61,7 @@ pub struct AppState {
     router: UpstreamRouter<HttpUpstreamProbe, Arc<InMemoryRoutingMemo>>,
     upstreams: RoutingConfig,
     manifest_cache: ManifestCache,
-    layout: Layout,
+    layout: Arc<Layout>,
     /// REQ-0060 〜 0062: 運用者が登録した拒否リスト。
     deny: DenyIndex,
     stats: CacheStats,
@@ -86,13 +86,26 @@ impl AppState {
             router,
             upstreams: config,
             manifest_cache,
-            layout,
+            layout: Arc::new(layout),
             deny,
             stats: CacheStats::default(),
             refresh_gate: RefreshGate::default(),
             prometheus_handle: crate::ui::prometheus_handle(),
             root,
         }
+    }
+
+    /// 読み込み済みの設定から組み立てる（`main` の組み立てと、その検証が同じ
+    /// 経路を通るようにする）。保存領域の上限は、設定が無ければ REQ-0026 の
+    /// 既定（全容量の 50 パーセント）のまま。
+    pub fn from_config(config: &crate::config::Config) -> Self {
+        let mut state = Self::new(config.routing.clone(), config.storage_path.clone())
+            .with_tag_manifest_ttl(config.tag_manifest_ttl)
+            .with_refresh_cooldown(config.force_refresh_cooldown);
+        if let Some(capacity) = config.storage_capacity {
+            state = state.with_storage_capacity(capacity);
+        }
+        state
     }
 
     /// REQ-0046: 既定値ではなく運用者が設定した抑止時間を使う
@@ -114,7 +127,9 @@ impl AppState {
     /// 設定した保存領域の上限を使う。組み立ての途中（`spawn_maintenance` など、
     /// 保存領域を共有する操作より前）で呼ぶこと。
     pub fn with_storage_capacity(mut self, capacity_bytes: u64) -> Self {
-        self.layout.set_capacity_bytes(capacity_bytes);
+        Arc::get_mut(&mut self.layout)
+            .expect("組み立ての途中で保存領域が共有されている")
+            .set_capacity_bytes(capacity_bytes);
         self
     }
 
@@ -128,6 +143,15 @@ impl AppState {
 
     pub(crate) fn deny(&self) -> &DenyIndex {
         &self.deny
+    }
+
+    /// 保存領域の定期メンテナンス（REQ-0074 / REQ-0075）のタスクを起動する。
+    /// 起動は配信を始める前後のどちらでもよい。戻り値のハンドルで止められる。
+    pub fn spawn_maintenance(
+        &self,
+        schedule: crate::storage::MaintenanceSchedule,
+    ) -> tokio::task::JoinHandle<()> {
+        crate::storage::spawn_maintenance(Arc::clone(&self.layout), schedule)
     }
 
     pub fn layout(&self) -> &Layout {

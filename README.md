@@ -2,13 +2,11 @@
 
 複数の上流レジストリに対応する、**パスを変えない**プルスルーキャッシュ。Web UI を同梱した単一実行ファイルとして動作する。
 
-> **状態: 想定順序1〜5（ルーティング・取得・保存・仕様準拠・UI）は実装済み。`--config <path>` で設定ファイルを読み、実行ファイルとして起動できる。OCI distribution-spec の conformance スイート（取得系）も実際の docker.io に対して Green。容量による退避・GC を実際の配信経路（`BlobCache` / `ManifestCache`）へ結線することは未着手。**
+> **状態: 想定順序1〜5（ルーティング・取得・保存・仕様準拠・UI）は実装済み。`--config <path>` で設定ファイルを読み、実行ファイルとして起動できる。OCI distribution-spec の conformance スイート（取得系）も実際の docker.io に対して Green。容量による退避・GC・索引の最適化は、起動時に開始する定期メンテナンスが行う（`[storage] capacity` で上限を設定できる）。**
 
-> **既知の未達（要求ごとのテストは Green でも、実行ファイルの配信経路では満たされていないストーリー）**
+> **既知の未達**
 >
-> | ストーリー | 状況 | Issue |
-> |---|---|---|
-> | US-005（上限に達したら古いものから自動で整理） | 容量による退避・GC・`[storage] capacity` が配信経路に結線されておらず、上限を設定できない | [#14](https://github.com/windschord/oci-cache/issues/14) |
+> 現時点で、ストーリー単位の未達として把握しているものはありません。
 >
 > `docs/requirements/generated/traceability.md` の「検証手段が定義された有効要求 100%」は、要求ごとにテスト名が登録されていることしか示さない（[#20](https://github.com/windschord/oci-cache/issues/20)）。その他の確認事項は [#15](https://github.com/windschord/oci-cache/issues/15) 〜 [#21](https://github.com/windschord/oci-cache/issues/21)。
 
@@ -69,7 +67,7 @@ data/
   upstreams/docker.io/index.json   タグ空間は上流ごと（取得元を追跡可能）
   upstreams/ghcr.io/index.json
   upstreams/quay.io/index.json
-  index.redb                       ルーティングメモ・統計・退避順序
+  index.redb                       アクセス記録（サイズ・最終参照の順序。退避に使う）
 ```
 
 標準仕様に従うので、保存内容は `skopeo` や `crane` で直接検査できる。

@@ -177,6 +177,8 @@ requirements:
     verification:
       - kind: test
         ref: tests/storage.rs::configured_capacity_overrides_default
+      - kind: test
+        ref: tests/storage.rs::storage_capacity_from_the_config_file_is_applied
 
   - id: REQ-0028
     title: 退避された blob の再取得
@@ -216,12 +218,12 @@ requirements:
       - kind: test
         ref: tests/storage.rs::manifest_digest_mismatch_rejects_and_does_not_store
 
-  # --- 保存領域の維持管理（#14）。実装は段階的な PR で入れるため、検証手段が揃うまで draft ---
+  # --- 保存領域の維持管理（#14） ---
   - id: REQ-0074
     title: 保存領域の定期メンテナンス
     statement: システムは容量超過の blob の退避、参照されなくなったマニフェストと blob の回収、取得途中の残骸の削除、アクセス記録の永続化を、クライアントからの要求の処理とは別に定期的に実行しなければならない
     type: functional
-    status: draft
+    status: active
     priority: should
     stories: [US-005]
     depends_on: [REQ-0023, REQ-0025]
@@ -233,9 +235,60 @@ requirements:
       decided_at: 2026-12-15
       alternatives_rejected:
         - 要求の処理の中で毎回、退避と回収を同期的に行う
+    measures:
+      - subject: storage.maintenance.flush_interval
+        op: "=="
+        value: 30
+        unit: sec
+      - subject: storage.maintenance.evict_interval
+        op: "=="
+        value: 60
+        unit: sec
+      - subject: storage.maintenance.housekeeping_interval
+        op: "=="
+        value: 6
+        unit: h
+      - subject: storage.maintenance.notification_min_gap
+        op: "=="
+        value: 10
+        unit: sec
+      - subject: storage.eviction.low_watermark
+        op: "=="
+        value: 90
+        unit: percent
+      - subject: storage.temp_file.stale_age
+        op: "=="
+        value: 60
+        unit: min
     verification:
       - kind: test
-        ref: tests/storage.rs::maintenance_evicts_over_capacity_blobs_and_collects_garbage
+        ref: tests/storage.rs::maintenance_default_schedule_matches_the_requirement
+      - kind: test
+        ref: tests/storage.rs::eviction_stops_exactly_at_ninety_percent_of_capacity
+      - kind: test
+        ref: tests/storage.rs::temp_files_become_stale_after_one_hour
+      - kind: test
+        ref: tests/storage.rs::eviction_continues_past_a_candidate_that_cannot_be_removed
+      - kind: test
+        ref: tests/storage.rs::housekeeping_runs_the_other_steps_when_collection_fails
+      - kind: test
+        ref: tests/storage.rs::failed_eviction_keeps_the_reference_order
+      - kind: test
+        ref: tests/storage.rs::background_maintenance_evicts_when_capacity_is_exceeded
+      - kind: test
+        ref: tests/storage.rs::background_maintenance_evicts_periodically_without_notification
+      - kind: test
+        ref: tests/storage.rs::background_maintenance_flushes_access_records_periodically
+      - kind: test
+        ref: tests/storage.rs::background_maintenance_runs_housekeeping_periodically
+      - kind: test
+        ref: tests/storage.rs::maintenance_task_is_restarted_after_a_panic
+      - kind: test
+        ref: tests/storage.rs::background_maintenance_collects_released_content_after_tag_replacement
+      - kind: test
+        ref: tests/storage.rs::tag_replacement_does_not_collect_inside_the_request
+      - kind: test
+        ref: tests/storage.rs::housekeeping_removes_only_old_temp_files
       - kind: test
         ref: tests/storage.rs::maintenance_reconciles_the_index_with_the_disk
       - kind: test
@@ -245,9 +298,9 @@ requirements:
 
   - id: REQ-0075
     title: 索引の定期的な最適化
-    statement: システムはアクセス記録・ルーティングメモ・統計を保持する索引ファイルの肥大化を抑える最適化を、定期的に実行しなければならない
+    statement: システムはアクセス記録を保持する索引ファイル（index.redb）の肥大化を抑える最適化を、定期的に実行しなければならない
     type: quality
-    status: draft
+    status: active
     priority: should
     stories: [US-005]
     depends_on: [REQ-0074]
@@ -259,3 +312,5 @@ requirements:
     verification:
       - kind: test
         ref: tests/storage.rs::maintenance_compacts_the_access_index
+      - kind: test
+        ref: tests/storage.rs::housekeeping_runs_the_index_compaction
