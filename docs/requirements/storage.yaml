@@ -239,11 +239,11 @@ requirements:
       - subject: storage.maintenance.flush_interval
         op: "=="
         value: 30
-        unit: s
+        unit: sec
       - subject: storage.maintenance.evict_interval
         op: "=="
         value: 60
-        unit: s
+        unit: sec
       - subject: storage.maintenance.housekeeping_interval
         op: "=="
         value: 6
@@ -251,7 +251,7 @@ requirements:
       - subject: storage.maintenance.notification_min_gap
         op: "=="
         value: 10
-        unit: s
+        unit: sec
       - subject: storage.eviction.low_watermark
         op: "=="
         value: 90
