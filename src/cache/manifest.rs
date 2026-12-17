@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use oci_client::errors::{OciDistributionError, OciErrorCode};
+use oci_client::errors::{DigestError, OciDistributionError, OciErrorCode};
 use oci_client::secrets::RegistryAuth;
 use oci_client::{Reference, RegistryOperation};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
@@ -592,6 +592,11 @@ impl ManifestCache {
             // 成功したが、このリポジトリ自体が非公開化された場合に、この
             // 経路を見落としていた）。
             Err(err) if is_authorization_denial(&err) => Err(err.into()),
+            // REQ-0076: 上流が付けた `Docker-Content-Digest` と受信内容から計算した
+            // ダイジェストが食い違う場合（`oci-client` が `DigestError` で検出する）は、
+            // 上流の応答が信用できない。到達不能ではないので、保存済みの内容での
+            // stale 応答にも切り替えず誤りを返す。内容は保存しない。
+            Err(err) if is_digest_mismatch(&err) => Err(err.into()),
             Err(err) => {
                 // REQ-0014: 再検証（上流への問い合わせ）が失敗しても、
                 // 保存済みの内容があればそれを stale として返す。有効期限を
@@ -753,6 +758,27 @@ impl ManifestCache {
         let path = self.digest_store.blob_path(digest)?;
         tokio::fs::read(&path).await.map_err(BlobFetchError::Io)
     }
+}
+
+/// `err` が上流の付けたダイジェストと受信内容の食い違い（REQ-0076）かを判定する。
+///
+/// `DigestError` のうち本当の不一致である `VerificationError` だけを対象にする。
+/// ヘッダの形式不正（`InvalidHeader` / `UnsupportedAlgorithm` / `MissingAlgorithm`）
+/// は「一致しない」ではなく不一致でない誤りで、REQ-0076 の対象外のため、
+/// 従来どおり `Err(err)` 節（stale 可）で扱う。
+///
+/// oci-client 0.17 は、`sha256:garbage` や `sha256:` のようにアルゴリズム名だけ
+/// 正しく値が不正なヘッダでも、本文と比べて `VerificationError` を返す。これも
+/// 「上流が付けたダイジェストと一致しない」ではなくヘッダの形式不正なので、
+/// 上流が付けた値（`expected`）が正しい形式のダイジェストである時だけ不一致とする。
+fn is_digest_mismatch(err: &BlobFetchError) -> bool {
+    matches!(
+        err,
+        BlobFetchError::Pull {
+            source: OciDistributionError::DigestError(DigestError::VerificationError { expected, .. }),
+            ..
+        } if crate::names::is_valid_digest(expected)
+    )
 }
 
 /// `err` が認証・認可の拒否（≒非公開化）を表すかを判定する。

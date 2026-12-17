@@ -49,3 +49,9 @@ stories:
     i_want: 破損または改竄された内容をキャッシュに保存しないでほしい
     so_that: 誤った内容が以降のすべての配備へ伝播して原因の特定が困難になる事態を避けられる
     status: active
+
+  - id: US-009
+    as_a: ホームラボの運用者
+    i_want: 保存内容を OCI Image Layout 準拠の形で持ってほしい
+    so_that: skopeo・oras・crane などの標準の道具で中身を検査・移行でき、このシステムに閉じ込められない
+    status: active

@@ -8,6 +8,7 @@ requirements:
     type: constraint
     status: active
     priority: must
+    stories: [US-009]
     terms: [OCI Image Layout]
     tags: [storage]
     rationale:
@@ -217,6 +218,30 @@ requirements:
     verification:
       - kind: test
         ref: tests/storage.rs::manifest_digest_mismatch_rejects_and_does_not_store
+
+  - id: REQ-0076
+    title: タグ指定のマニフェストの整合性検証
+    statement: タグを指定してマニフェストを上流から取得した時、上流が返した Docker-Content-Digest と、受信内容から計算したダイジェストが一致しない場合、システムはその内容を保存せず誤りを返さなければならない
+    type: functional
+    status: active
+    priority: must
+    stories: [US-008]
+    depends_on: [REQ-0029]
+    terms: [マニフェスト, ダイジェスト, 上流レジストリ]
+    tags: [storage, security]
+    rationale:
+      why: REQ-0029 はダイジェスト指定の取得だけを対象にしており、タグ指定では上流が返したダイジェストと内容の食い違いが検出されないまま保存され、REQ-0011 の有効期間内は誤った内容が配信され続けるため。食い違う応答は到達不能ではなく信用できない応答なので、REQ-0014 の stale 応答にも切り替えない
+      source: 2026-12-17 ユーザー承認（Issue #16 / #17 / #19 の判断）
+      decided_at: 2026-12-17
+    verification:
+      - kind: server-test
+        ref: tests/cache.rs::tag_manifest_with_mismatched_digest_header_is_rejected_and_not_stored
+      - kind: server-test
+        ref: tests/cache.rs::tag_manifest_digest_mismatch_is_not_masked_by_stale_content
+      - kind: server-test
+        ref: tests/cache.rs::tag_manifest_with_malformed_digest_header_is_not_treated_as_mismatch
+      - kind: server-test
+        ref: tests/cache.rs::tag_manifest_with_matching_digest_header_is_stored_and_served
 
   # --- 保存領域の維持管理（#14） ---
   - id: REQ-0074
