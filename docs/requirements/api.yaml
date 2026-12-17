@@ -37,7 +37,7 @@ requirements:
       - key: api.push
         value: implemented
     verification:
-      - kind: test
+      - kind: server-test
         ref: tests/conformance.rs::push_endpoints_are_absent
 
   - id: REQ-0032
@@ -55,7 +55,7 @@ requirements:
       source: 2026-08-25 設計相談。フルスクラッチ実装で誤りやすい箇所として特定された
       decided_at: 2026-08-25
     verification:
-      - kind: test
+      - kind: server-test
         ref: tests/conformance.rs::content_digest_header_matches_body
 
   - id: REQ-0033
@@ -73,9 +73,9 @@ requirements:
       source: 2026-08-25 設計相談。フルスクラッチ実装で誤りやすい箇所として特定された
       decided_at: 2026-08-25
     verification:
-      - kind: test
+      - kind: server-test
         ref: tests/conformance.rs::manifest_media_type_negotiation
-      - kind: test
+      - kind: server-test
         ref: tests/cache.rs::stored_tag_without_media_type_is_not_acceptable_for_a_disjoint_accept
 
   - id: REQ-0034
@@ -93,7 +93,7 @@ requirements:
       source: 2026-08-25 設計相談。Raspberry Pi による構成とワークステーションが併存する前提
       decided_at: 2026-08-25
     verification:
-      - kind: test
+      - kind: server-test
         ref: tests/conformance.rs::manifest_list_passed_through_unmodified
 
   - id: REQ-0035
@@ -111,9 +111,9 @@ requirements:
       source: 2026-08-25 設計相談
       decided_at: 2026-08-25
     verification:
-      - kind: test
+      - kind: server-test
         ref: tests/conformance.rs::range_request_returns_partial_content
-      - kind: test
+      - kind: server-test
         ref: tests/cache.rs::range_request_on_a_stored_blob_returns_partial_content_without_the_upstream
 
   - id: REQ-0036
@@ -130,5 +130,5 @@ requirements:
       source: 2026-08-25 要求レビュー。distribution の読み取り専用モードが同じ状況で 405 を返す前例に基づく
       decided_at: 2026-08-25
     verification:
-      - kind: test
+      - kind: server-test
         ref: tests/conformance.rs::push_request_is_rejected_as_not_allowed

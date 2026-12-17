@@ -86,7 +86,7 @@ requirements:
       source: 2026-08-25 設計相談。tsk さんが acme.sh と Cloud DNS による証明書管理の仕組みを既に運用している前提
       decided_at: 2026-08-25
     verification:
-      - kind: test
+      - kind: server-test
         ref: tests/platform.rs::tls_listener_accepts_configured_certificate
 
   - id: REQ-0055

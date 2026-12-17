@@ -18,9 +18,9 @@ requirements:
     verification:
       - kind: test
         ref: tests/cache.rs::blob_served_from_store_without_upstream_call
-      - kind: test
+      - kind: server-test
         ref: tests/cache.rs::stored_blob_is_served_through_the_server_while_upstream_is_down
-      - kind: test
+      - kind: server-test
         ref: tests/cache.rs::cache_hits_through_the_server_make_no_upstream_requests
 
   - id: REQ-0011
@@ -39,8 +39,8 @@ requirements:
     verification:
       - kind: test
         ref: tests/cache.rs::expired_tag_manifest_triggers_revalidation
-      - kind: test
-        ref: tests/cache.rs::fresh_tag_manifest_is_served_through_the_server_while_upstream_is_down
+      - kind: server-test
+        ref: tests/cache.rs::expired_tag_manifest_is_revalidated_through_the_server
 
   - id: REQ-0012
     title: ダイジェスト参照マニフェストの無期限保持
@@ -58,7 +58,7 @@ requirements:
     verification:
       - kind: test
         ref: tests/cache.rs::digest_manifest_never_revalidated
-      - kind: test
+      - kind: server-test
         ref: tests/cache.rs::cache_hits_through_the_server_make_no_upstream_requests
 
   - id: REQ-0013
@@ -100,13 +100,13 @@ requirements:
     verification:
       - kind: test
         ref: tests/cache.rs::stale_content_served_when_upstream_unreachable
-      - kind: test
+      - kind: server-test
         ref: tests/cache.rs::expired_tag_manifest_is_served_stale_through_the_server_while_upstream_is_down
-      - kind: test
+      - kind: server-test
         ref: tests/cache.rs::expired_tag_manifest_is_not_served_when_upstream_denies_access
-      - kind: test
+      - kind: server-test
         ref: tests/cache.rs::stale_is_not_served_when_the_probe_is_denied_and_the_fetch_is_missing_or_refused
-      - kind: test
+      - kind: server-test
         ref: tests/cache.rs::expired_tag_manifest_is_served_stale_when_the_refetch_hangs
       - kind: test
         ref: tests/routing.rs::probe_separates_transient_failure_from_denial
@@ -166,7 +166,7 @@ requirements:
       source: 2026-08-25 tsk さんの指示
       decided_at: 2026-08-25
     verification:
-      - kind: test
+      - kind: server-test
         ref: tests/ui.rs::force_refresh_bypasses_remaining_ttl
 
   - id: REQ-0018

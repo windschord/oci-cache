@@ -40,6 +40,10 @@ jobs:
       - name: 矛盾・欠落の検査
         run: python3 scripts/reqctl.py validate --strict --check-tests
 
+      # server-test の判定（コメント・文字列・補助関数の扱い）の回帰テスト。Issue #20
+      - name: reqctl の判定の回帰テスト
+        run: python3 -B scripts/test_reqctl.py
+
       # generated/ は手で編集しない決まりなので、再生成して差分が出るなら
       # YAML の変更が生成物へ反映されていない
       # git diff では追跡されていない生成物を見落とすため、status で見る

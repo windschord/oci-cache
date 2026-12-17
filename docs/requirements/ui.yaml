@@ -16,7 +16,7 @@ requirements:
       source: 2026-08-25 tsk さんの要求。rpardini/docker-registry-proxy に UI がない点が課題として挙げられた
       decided_at: 2026-08-25
     verification:
-      - kind: test
+      - kind: server-test
         ref: tests/ui.rs::catalog_lists_stored_repositories
 
   - id: REQ-0041
@@ -34,7 +34,7 @@ requirements:
       source: 2026-08-25 設計相談。名前衝突の可能性を運用で検知する手段として位置付ける
       decided_at: 2026-08-25
     verification:
-      - kind: test
+      - kind: server-test
         ref: tests/ui.rs::image_entry_shows_source_upstream
 
   - id: REQ-0042
@@ -50,7 +50,7 @@ requirements:
       source: 2026-08-25 設計相談
       decided_at: 2026-08-25
     verification:
-      - kind: test
+      - kind: server-test
         ref: tests/ui.rs::stats_endpoint_reports_hit_and_miss
 
   - id: REQ-0043
@@ -67,7 +67,7 @@ requirements:
       source: 2026-08-25 設計相談。rust-embed による埋め込みを想定した判断
       decided_at: 2026-08-25
     verification:
-      - kind: test
+      - kind: server-test
         ref: tests/ui.rs::assets_served_from_embedded_bundle
 
   - id: REQ-0044
@@ -84,7 +84,7 @@ requirements:
       source: 2026-08-25 設計相談。tsk さんの既存の監視構成に合わせる判断
       decided_at: 2026-08-25
     verification:
-      - kind: test
+      - kind: server-test
         ref: tests/ui.rs::metrics_endpoint_exposes_prometheus_format
 
   - id: REQ-0045
@@ -101,7 +101,7 @@ requirements:
       source: 2026-08-26 tsk さんの指示
       decided_at: 2026-08-26
     verification:
-      - kind: test
+      - kind: server-test
         ref: tests/ui.rs::force_refresh_rejected_within_cooldown
 
   - id: REQ-0046
@@ -140,5 +140,5 @@ requirements:
       source: 2026-08-26 tsk さんの指示
       decided_at: 2026-08-26
     verification:
-      - kind: test
+      - kind: server-test
         ref: tests/ui.rs::force_refresh_control_disabled_during_cooldown
