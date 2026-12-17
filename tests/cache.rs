@@ -2983,3 +2983,54 @@ async fn tag_state_saved_in_the_future_is_not_trusted_after_restart() {
         "未来の時刻の状態を有効期間内として扱っている"
     );
 }
+
+/// REQ-0080 / REQ-0014: 保存時刻が未来の状態は読み捨てず期限切れとして読み込むので、
+/// 再起動後に上流へ届かなくても、保存済みの内容を stale（Warning 110）で返せる。
+#[tokio::test]
+async fn tag_state_saved_in_the_future_is_served_stale_when_upstream_is_down() {
+    let manifest = server_manifest();
+    let upstream = serving_upstream(&manifest, b"x").await;
+    let dir = tempdir().unwrap();
+    first_run_fetching_latest(dir.path(), &upstream, &manifest).await;
+    {
+        let index = oci_cache::storage::AccessIndex::open(dir.path().join("index.redb")).unwrap();
+        let mut state = index.load_tag_states().unwrap().remove(0);
+        state.fetched_at_unix += 24 * 60 * 60;
+        index.record_tag_state(&state);
+        index.flush().unwrap();
+    }
+    take_down(&upstream).await;
+
+    let app = build_router_shared(server_state(dir.path(), &upstream.uri(), None));
+    let (status, headers, body) =
+        server_get(&app, &format!("/v2/{SERVER_REPO}/manifests/latest")).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(body, manifest);
+    assert!(
+        headers
+            .get("warning")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.starts_with("110")),
+        "未来の時刻の状態が stale として返されていない: {headers:?}"
+    );
+}
+
+/// REQ-0080: 通常の停止前に呼ぶ `flush_pending` が、定期の書き出しを待たずに
+/// 保留中のタグの再検証状態を `index.redb` へ書き出す。
+#[tokio::test]
+async fn flush_pending_writes_tag_state_before_shutdown() {
+    let manifest = server_manifest();
+    let upstream = serving_upstream(&manifest, b"x").await;
+    let dir = tempdir().unwrap();
+    let state = server_state(dir.path(), &upstream.uri(), None);
+    let app = build_router_shared(state.clone());
+    let (status, _, _) = server_get(&app, &format!("/v2/{SERVER_REPO}/manifests/latest")).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+
+    state.flush_pending().await.unwrap();
+    drop(app);
+    drop(state);
+
+    let index = oci_cache::storage::AccessIndex::open(dir.path().join("index.redb")).unwrap();
+    assert_eq!(index.load_tag_states().unwrap().len(), 1);
+}

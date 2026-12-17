@@ -232,7 +232,7 @@ requirements:
     terms: [マニフェスト, 上流レジストリ]
     tags: [cache, storage]
     rationale:
-      why: 最終再検証時刻が再起動で消えると、保存済みの全タグが再起動の直後に一斉に再検証の対象となり、Docker Hub の要求回数制限を消費する。時刻は壁時計で保存し、読み込み時に経過時間から有効期間を判定する。保存時刻が現在より未来（時計が戻った）の場合は、有効期間を判定できないので保持した状態を使わず、期限切れと同じく再取得する。統計は保持しない
+      why: 最終再検証時刻が再起動で消えると、保存済みの全タグが再起動の直後に一斉に再検証の対象となり、Docker Hub の要求回数制限を消費する。時刻は壁時計で保存し、読み込み時に経過時間から有効期間を判定する。保存時刻が現在より未来（時計が戻った）の場合は、有効期間を判定できないので期限切れとして読み込み、次の要求で再検証する（上流に届かなければ保存済みの内容を stale で返せる）。統計は保持しない
       source: 2026-12-17 ユーザー承認（Issue #18 の判断）
       decided_at: 2026-12-17
     verification:
@@ -242,3 +242,5 @@ requirements:
         ref: tests/cache.rs::expired_tag_state_is_revalidated_after_restart_through_the_server
       - kind: server-test
         ref: tests/cache.rs::tag_state_saved_in_the_future_is_not_trusted_after_restart
+      - kind: server-test
+        ref: tests/cache.rs::tag_state_saved_in_the_future_is_served_stale_when_upstream_is_down

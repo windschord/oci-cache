@@ -191,6 +191,14 @@ impl AppState {
         crate::storage::spawn_maintenance(Arc::clone(&self.layout), schedule)
     }
 
+    /// 保留中の変更（アクセス記録・ルーティングメモ・タグの再検証状態。いずれも
+    /// `index.redb` へ定期に書き出される）を今すぐ書き出す。通常の停止
+    /// （SIGTERM / Ctrl-C）の前に呼び、定期の書き出しの間に溜まった変更を
+    /// 失わないようにする（REQ-0079 / REQ-0080）。
+    pub async fn flush_pending(&self) -> Result<(), crate::cache::BlobFetchError> {
+        self.layout.flush_access().await
+    }
+
     pub fn layout(&self) -> &Layout {
         &self.layout
     }

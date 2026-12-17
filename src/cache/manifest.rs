@@ -283,7 +283,9 @@ impl BlobSource for ManifestByDigestSource {
 #[derive(Debug, Clone)]
 struct TagState {
     digest: String,
-    fetched_at: tokio::time::Instant,
+    /// 最終再検証の時刻。`None` は「いつか分からないので期限切れとして扱う」
+    /// （再起動で読み込んだ状態の時計が戻っていた場合など。REQ-0080）。
+    fetched_at: Option<tokio::time::Instant>,
 }
 
 /// マニフェストのキャッシュ。
@@ -332,8 +334,11 @@ impl ManifestCache {
     /// 書き出しが行う）。
     ///
     /// 最終再検証の時刻は壁時計（UNIX 時刻）で保存し、読み込み時に経過時間を
-    /// 求めて `Instant` へ直す。保存時刻が現在より未来（時計が戻った）の状態は、
-    /// 経過時間を判定できないので読み込まない（上流へ取り直す側に倒す）。
+    /// 求めて `Instant` へ直す。保存時刻が現在より未来（時計が戻った）の状態や、
+    /// `Instant` で表せないほど古い状態は、経過時間を判定できないので「期限切れ」
+    /// として読み込む。読み捨てると、上流に届かない時に保存済みの内容を stale で
+    /// 返せなくなる（REQ-0014）が、期限切れなら次の要求で再検証し、届かなければ
+    /// stale で返せる。
     pub fn with_persistence(mut self, index: Arc<AccessIndex>) -> Self {
         match index.load_tag_states() {
             Ok(stored) => {
@@ -341,12 +346,9 @@ impl ManifestCache {
                 let now = tokio::time::Instant::now();
                 let mut states = self.tag_state.lock().unwrap();
                 for item in stored {
-                    let Some(elapsed) = now_unix.checked_sub(item.fetched_at_unix) else {
-                        continue;
-                    };
-                    let Some(fetched_at) = now.checked_sub(Duration::from_secs(elapsed)) else {
-                        continue;
-                    };
+                    let fetched_at = now_unix
+                        .checked_sub(item.fetched_at_unix)
+                        .and_then(|elapsed| now.checked_sub(Duration::from_secs(elapsed)));
                     states.insert(
                         (item.upstream, item.repository, item.tag),
                         TagState {
@@ -384,14 +386,19 @@ impl ManifestCache {
         }
         if let Some(index) = &self.persist {
             // `fetched_at` は `Instant`。壁時計へは、現在との差を引いて直す。
-            let age = tokio::time::Instant::now().saturating_duration_since(state.fetched_at);
+            // 時刻が不明（期限切れ扱い）の状態は 0（UNIX 時刻の起点）で保存し、
+            // 読み込み時にも期限切れへ戻る。
+            let fetched_at_unix = state.fetched_at.map_or(0, |fetched_at| {
+                let age = tokio::time::Instant::now().saturating_duration_since(fetched_at);
+                unix_now().saturating_sub(age.as_secs())
+            });
             let (upstream, repository, tag) = key.clone();
             index.record_tag_state(&StoredTagState {
                 upstream,
                 repository,
                 tag,
                 digest: state.digest.clone(),
-                fetched_at_unix: unix_now().saturating_sub(age.as_secs()),
+                fetched_at_unix,
             });
         }
         tag_state.insert(key, state);
@@ -604,7 +611,7 @@ impl ManifestCache {
                                 key.clone(),
                                 TagState {
                                     digest: state.digest.clone(),
-                                    fetched_at: now,
+                                    fetched_at: Some(now),
                                 },
                                 Some(&state.digest),
                             );
@@ -635,7 +642,7 @@ impl ManifestCache {
                     key,
                     TagState {
                         digest: digest.clone(),
-                        fetched_at: now,
+                        fetched_at: Some(now),
                     },
                     None,
                 );
@@ -819,7 +826,8 @@ impl ManifestCache {
         now: tokio::time::Instant,
     ) -> Option<TagState> {
         let state = self.tag_state.lock().unwrap().get(key).cloned()?;
-        (now.saturating_duration_since(state.fetched_at) < self.tag_ttl).then_some(state)
+        let fetched_at = state.fetched_at?;
+        (now.saturating_duration_since(fetched_at) < self.tag_ttl).then_some(state)
     }
 
     async fn read_stored(&self, digest: &str) -> Result<Vec<u8>, BlobFetchError> {
