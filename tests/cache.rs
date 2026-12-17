@@ -2799,49 +2799,57 @@ async fn tag_manifest_digest_mismatch_is_not_masked_by_stale_content() {
 /// 保存済みの内容を stale（REQ-0014）で返せることを固定する。
 #[tokio::test]
 async fn tag_manifest_with_malformed_digest_header_is_not_treated_as_mismatch() {
-    let manifest = server_manifest();
-    let upstream = serving_upstream(&manifest, b"x").await;
-    let dir = tempdir().unwrap();
-    let app = build_router_shared(server_state(
-        dir.path(),
-        &upstream.uri(),
-        Some(Duration::ZERO),
-    ));
-    let uri = format!("/v2/{SERVER_REPO}/manifests/latest");
-    let (status, _, _) = server_get(&app, &uri).await;
-    assert_eq!(status, axum::http::StatusCode::OK);
+    // アルゴリズム名すら無いもの、アルゴリズム名は正しいが値が不正なもの、値が空のもの。
+    // oci-client は後の 2 つでも `VerificationError` を返すため、形式で区別する必要がある。
+    for malformed in ["garbage", "sha256:garbage", "sha256:"] {
+        let manifest = server_manifest();
+        let upstream = serving_upstream(&manifest, b"x").await;
+        let dir = tempdir().unwrap();
+        let app = build_router_shared(server_state(
+            dir.path(),
+            &upstream.uri(),
+            Some(Duration::ZERO),
+        ));
+        let uri = format!("/v2/{SERVER_REPO}/manifests/latest");
+        let (status, _, _) = server_get(&app, &uri).await;
+        assert_eq!(status, axum::http::StatusCode::OK);
 
-    // 期限切れの後、上流が形式不正のダイジェストを付けて返すようになる
-    upstream.reset().await;
-    for (route, body) in [
-        ("/v2/".to_string(), String::new()),
-        (format!("/v2/{SERVER_REPO}/tags/list"), "{}".to_string()),
-    ] {
+        // 期限切れの後、上流が形式不正のダイジェストを付けて返すようになる
+        upstream.reset().await;
+        for (route, body) in [
+            ("/v2/".to_string(), String::new()),
+            (format!("/v2/{SERVER_REPO}/tags/list"), "{}".to_string()),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(route))
+                .respond_with(ResponseTemplate::new(200).set_body_string(body))
+                .mount(&upstream)
+                .await;
+        }
         Mock::given(method("GET"))
-            .and(path(route))
-            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .and(path(format!("/v2/{SERVER_REPO}/manifests/latest")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(manifest.clone())
+                    .insert_header("Docker-Content-Digest", malformed),
+            )
             .mount(&upstream)
             .await;
+        let (status, headers, body) = server_get(&app, &uri).await;
+        assert_eq!(
+            status,
+            axum::http::StatusCode::OK,
+            "{malformed}: 502 になってはならない"
+        );
+        assert_eq!(body, manifest, "{malformed}");
+        assert!(
+            headers
+                .get("Warning")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|w| w.contains("110")),
+            "{malformed}: stale として返される: {headers:?}"
+        );
     }
-    Mock::given(method("GET"))
-        .and(path(format!("/v2/{SERVER_REPO}/manifests/latest")))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_bytes(manifest.clone())
-                .insert_header("Docker-Content-Digest", "garbage"),
-        )
-        .mount(&upstream)
-        .await;
-    let (status, headers, body) = server_get(&app, &uri).await;
-    assert_eq!(status, axum::http::StatusCode::OK, "502 になってはならない");
-    assert_eq!(body, manifest);
-    assert!(
-        headers
-            .get("Warning")
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|w| w.contains("110")),
-        "stale として返される: {headers:?}"
-    );
 }
 
 /// REQ-0076: 一致する `Docker-Content-Digest` なら通常どおり保存・配信する。

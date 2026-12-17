@@ -766,13 +766,18 @@ impl ManifestCache {
 /// ヘッダの形式不正（`InvalidHeader` / `UnsupportedAlgorithm` / `MissingAlgorithm`）
 /// は「一致しない」ではなく不一致でない誤りで、REQ-0076 の対象外のため、
 /// 従来どおり `Err(err)` 節（stale 可）で扱う。
+///
+/// oci-client 0.17 は、`sha256:garbage` や `sha256:` のようにアルゴリズム名だけ
+/// 正しく値が不正なヘッダでも、本文と比べて `VerificationError` を返す。これも
+/// 「上流が付けたダイジェストと一致しない」ではなくヘッダの形式不正なので、
+/// 上流が付けた値（`expected`）が正しい形式のダイジェストである時だけ不一致とする。
 fn is_digest_mismatch(err: &BlobFetchError) -> bool {
     matches!(
         err,
         BlobFetchError::Pull {
-            source: OciDistributionError::DigestError(DigestError::VerificationError { .. }),
+            source: OciDistributionError::DigestError(DigestError::VerificationError { expected, .. }),
             ..
-        }
+        } if crate::names::is_valid_digest(expected)
     )
 }
 
