@@ -534,6 +534,11 @@ impl ManifestCache {
             // 成功したが、このリポジトリ自体が非公開化された場合に、この
             // 経路を見落としていた）。
             Err(err) if is_authorization_denial(&err) => Err(err.into()),
+            // REQ-0076: 上流が付けた `Docker-Content-Digest` と受信内容から計算した
+            // ダイジェストが食い違う場合（`oci-client` が `DigestError` で検出する）は、
+            // 上流の応答が信用できない。到達不能ではないので、保存済みの内容での
+            // stale 応答にも切り替えず誤りを返す。内容は保存しない。
+            Err(err) if is_digest_mismatch(&err) => Err(err.into()),
             Err(err) => {
                 // REQ-0014: 再検証（上流への問い合わせ）が失敗しても、
                 // 保存済みの内容があればそれを stale として返す。有効期限を
@@ -712,6 +717,16 @@ impl ManifestCache {
 /// 失敗等も同じ型で返る）ため、`Pull` と同様に `source` の内容で判定する
 /// （CodeRabbit レビュー指摘2回目: 一律に認可拒否と断定すると、本来は
 /// stale で救えたはずの一時的な失敗まで即時エラーにしてしまう）。
+fn is_digest_mismatch(err: &BlobFetchError) -> bool {
+    matches!(
+        err,
+        BlobFetchError::Pull {
+            source: OciDistributionError::DigestError(_),
+            ..
+        }
+    )
+}
+
 fn is_authorization_denial(err: &BlobFetchError) -> bool {
     match err {
         BlobFetchError::AuthenticationRequired { .. } | BlobFetchError::UntrustedRealm { .. } => {

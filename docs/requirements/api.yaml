@@ -25,6 +25,7 @@ requirements:
     type: constraint
     status: active
     priority: must
+    stories: [US-007]
     terms: [書き込み系エンドポイント]
     tags: [api, scope]
     rationale:
@@ -122,6 +123,7 @@ requirements:
     type: constraint
     status: active
     priority: must
+    stories: [US-001]
     depends_on: [REQ-0031]
     terms: [書き込み系エンドポイント]
     tags: [api, conformance]

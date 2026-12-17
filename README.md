@@ -57,6 +57,25 @@ GET /v2/library/nginx/manifests/latest
 - タグの有効期間の記録は主記憶にあるため、再起動するとタグ参照は一度上流へ再検証する。上流が止まったままだと、保存済みでも返せない
 - 保存済みの内容は、取得時と別のリポジトリ参照からも、ダイジェストを指定すれば返る（blob は全上流で共有しているため）。即時に止めたい内容は拒否リストで止める
 
+### クライアント側の想定構成
+
+本システムは、クライアントが取得先をミラーとして本システムへ向けることで経由する。上流ごとに向け先を分けられるかは、クライアントの種類で決まる（REQ-0078）。
+
+- **Docker の classic image store**: `daemon.json` の `registry-mirrors` は **docker.io にしか効かない**。ghcr.io や quay.io のイメージは本システムを経由しない
+- **containerd（kubeadm など）**: `/etc/containerd/certs.d/<host>/hosts.toml` で、docker.io / ghcr.io / quay.io のそれぞれに本システムをミラーとして指定できる。このとき containerd が `?ns=<元のレジストリ>` を付けるので、本システムは上流を確定でき、イメージ参照は書き換えない
+- **Docker の containerd image store**: `/etc/docker/certs.d/<host>/hosts.toml` が読まれるとされる。**実機での確認は未了**
+
+`hosts.toml` の例（ghcr.io 用。`/etc/containerd/certs.d/ghcr.io/hosts.toml`）。docker.io・quay.io も同じ形で、`server` だけを変える。
+
+```toml
+server = "https://ghcr.io"
+
+[host."https://cache.example:5000"]
+  capabilities = ["pull", "resolve"]
+```
+
+`capabilities` を pull と resolve に限るのは、本システムが書き込み系を実装しないため（REQ-0031）。
+
 ### 保存
 
 OCI Image Layout 仕様に準拠する。blob は全上流で共有して重複排除し、タグの情報だけを上流ごとに分離する。
