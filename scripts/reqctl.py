@@ -42,7 +42,7 @@ STORY_STATUS = {"draft", "active", "done", "dropped"}
 # server-test: サーバ（build_router 系）の経路を実際に通るテスト。部品を直接呼ぶ test と区別する（Issue #20）
 SERVER_TEST_KIND = "server-test"
 VERIFY_KINDS = {"test", SERVER_TEST_KIND, "manual", "review", "metric"}
-SERVER_ENTRY_MARK = "build_router"  # サーバ経由とみなす関数名の目印（build_router / build_router_shared）
+SERVER_ENTRY_MARK = "build_router 系"  # サーバ経由とみなす呼び出し（正規表現は _SERVER_ENTRY_CALL_RE）
 OPS = {"<", "<=", ">", ">=", "==", "!="}
 
 LIVE_STATUS = {"draft", "active"}  # 生きている要求
@@ -751,26 +751,108 @@ def check_duplicates(reg: Registry) -> list[dict]:
 # サーバ経路の検査（server-test）
 # --------------------------------------------------------------------------
 
-_RUST_FN_RE = re.compile(r"^(?:pub\s+)?(?:async\s+)?fn\s+([A-Za-z0-9_]+)", re.M)
+_RUST_FN_RE = re.compile(
+    r"^[ \t]*(?:pub(?:\([^)]*\))?\s+)?(?:(?:async|const|unsafe)\s+)*fn\s+([A-Za-z0-9_]+)", re.M)
+# 呼び出しの形で照合する（コメントや識別子の一部には当たらない）。管理用の待ち受けも通る経路に数える
+_SERVER_ENTRY_CALL_RE = re.compile(r"\bbuild_(?:admin_)?router(?:_shared)?\s*\(")
+
+
+def _mask_rust(text: str) -> str:
+    """コメントと文字列・文字リテラルの中身を空白に置き換える（長さと改行は保つ）.
+
+    括弧の対応や呼び出しの検出で、コメントや文字列中の記述を拾わないための前処理。
+    """
+    out = list(text)
+    i, n = 0, len(text)
+
+    def blank(lo: int, hi: int) -> None:
+        for k in range(lo, hi):
+            if out[k] != "\n":
+                out[k] = " "
+
+    while i < n:
+        c = text[i]
+        if text.startswith("//", i):
+            j = text.find("\n", i)
+            j = n if j < 0 else j
+            blank(i, j)
+            i = j
+        elif text.startswith("/*", i):
+            depth, j = 1, i + 2
+            while j < n and depth:
+                if text.startswith("/*", j):
+                    depth, j = depth + 1, j + 2
+                elif text.startswith("*/", j):
+                    depth, j = depth - 1, j + 2
+                else:
+                    j += 1
+            blank(i, j)
+            i = j
+        elif c in "rb" and re.match(r"b?r#*\"", text[i:i + 12]) and not (i and (text[i - 1].isalnum() or text[i - 1] == "_")):
+            m = re.match(r"b?r(#*)\"", text[i:])
+            close = '"' + m.group(1)
+            j = text.find(close, i + m.end())
+            j = n if j < 0 else j + len(close)
+            blank(i + m.end(), max(i + m.end(), j - len(close)))
+            i = j
+        elif c == '"':
+            j = i + 1
+            while j < n and text[j] != '"':
+                j += 2 if text[j] == "\\" else 1
+            blank(i + 1, min(j, n))
+            i = j + 1
+        elif c == "'":
+            # 文字リテラル（'x' / '\n'）とライフタイム（'a）を区別する
+            if i + 1 < n and text[i + 1] == "\\":
+                j = text.find("'", i + 2)
+                j = n if j < 0 else j
+                blank(i + 1, j)
+                i = j + 1
+            elif i + 2 < n and text[i + 2] == "'":
+                blank(i + 1, i + 2)
+                i += 3
+            else:
+                i += 1
+        else:
+            i += 1
+    return "".join(out)
 
 
 def _rust_fn_bodies(text: str) -> dict[str, str]:
-    """列0から始まる Rust 関数の本体を名前ごとに返す（rustfmt 済みで閉じ括弧が列0にある前提）."""
+    """Rust 関数の本体（コメントと文字列を除いたもの）を名前ごとに返す.
+
+    宣言の後の最初の `{` から、括弧の深さが 0 に戻るところまでを本体とする。
+    """
+    masked = _mask_rust(text)
     bodies: dict[str, str] = {}
-    for m in _RUST_FN_RE.finditer(text):
-        end = text.find("\n}", m.end())
-        bodies[m.group(1)] = text[m.start(): end if end >= 0 else len(text)]
+    for m in _RUST_FN_RE.finditer(masked):
+        start = masked.find("{", m.end())
+        semi = masked.find(";", m.end())
+        if start < 0 or (0 <= semi < start):
+            continue  # 本体の無い宣言
+        depth, j = 0, start
+        while j < len(masked):
+            if masked[j] == "{":
+                depth += 1
+            elif masked[j] == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            j += 1
+        bodies[m.group(1)] = masked[m.start(): j + 1]
     return bodies
 
 
 def server_routed_tests(path: Path) -> dict[str, bool]:
     """テストファイル内の各関数が、サーバ経路を通るかを返す.
 
-    関数本体が build_router 系を呼ぶか、同じファイルの補助関数（それ自身が到達するもの）を
-    呼ぶ場合に真とする。補助関数は固定点まで辿る。
+    関数本体が build_router 系（build_router / build_router_shared / build_admin_router）を
+    呼ぶか、同じファイルの補助関数（それ自身が到達するもの）を呼ぶ場合に真とする。
+    補助関数は固定点まで辿る。これは「ルータを組み立てて呼んでいる」ことの文字列検査で、
+    そのルータへ実際に要求を送ることまでは確認しない（CLAUDE.md を参照）。
     """
     bodies = _rust_fn_bodies(path.read_text(encoding="utf-8"))
-    routed = {n for n, b in bodies.items() if SERVER_ENTRY_MARK in b}
+    routed = {n for n, b in bodies.items() if _SERVER_ENTRY_CALL_RE.search(b)}
     changed = True
     while changed:
         changed = False
@@ -787,6 +869,7 @@ def check_coverage(reg: Registry, check_tests: bool, repo_root: Path) -> list[di
     """テスト条件＝要求とユーザーストーリーが満たされること、を担保する検査."""
     out = []
     story_of_req = {rid: list(r.get("stories") or []) for rid, r in reg.requirements.items()}
+    routed_cache: dict[Path, dict[str, bool]] = {}
 
     for rid, r in reg.requirements.items():
         if r.get("status") != "active":
@@ -803,20 +886,22 @@ def check_coverage(reg: Registry, check_tests: bool, repo_root: Path) -> list[di
                     continue
                 ref = str(v.get("ref") or "")
                 path = repo_root / ref.split("::", 1)[0]
-                if not path.exists():
+                if not path.is_file():
                     out.append(finding(LEVEL_ERROR, "E-TESTMISS", rid,
                                        f"verification が指すテストファイルが存在しません: {ref}"))
                     continue
                 if v.get("kind") != SERVER_TEST_KIND:
                     continue
                 fn = ref.split("::", 1)[1] if "::" in ref else ""
-                routed = server_routed_tests(path)
+                if path not in routed_cache:
+                    routed_cache[path] = server_routed_tests(path)
+                routed = routed_cache[path]
                 if fn not in routed:
                     out.append(finding(LEVEL_ERROR, "E-TESTMISS", rid,
                                        f"verification が指すテスト関数が見つかりません: {ref}"))
                 elif not routed[fn]:
                     out.append(finding(LEVEL_ERROR, "E-NOT-SERVER-ROUTED", rid,
-                                       f"{SERVER_TEST_KIND} が指すテストが {SERVER_ENTRY_MARK} 系を経由していません: {ref}",
+                                       f"{SERVER_TEST_KIND} が指すテストが {SERVER_ENTRY_MARK}を経由していません: {ref}",
                                        "部品を直接呼ぶテストなら kind を test にするか、サーバ経由のテストを指してください"))
 
     for sid, s in reg.stories.items():
@@ -978,7 +1063,7 @@ def gen_traceability(reg: Registry) -> str:
                       if r.get("status") == "active" and r.get("type") == "functional"
                       and not _has_server_test(r))
     lines += ["", "## サーバ経由の検証がない有効な機能要求", "",
-              "部品の単体テストだけで検証されている要求。配信経路への結線が未確認の可能性がある。", ""]
+              "server-test を持たない要求（部品の単体テスト・手動・レビューのみ）。配信経路への結線が未確認の可能性がある。", ""]
     lines += [f"- {rid}: {reg.requirements[rid].get('title','')}" for rid in unrouted] or ["- なし"]
     return "\n".join(lines) + "\n"
 

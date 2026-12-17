@@ -1707,6 +1707,56 @@ async fn expired_tag_manifest_is_served_stale_through_the_server_while_upstream_
     );
 }
 
+/// REQ-0011: 有効期間を過ぎたタグ参照は、サーバ経由でも上流へ再問い合わせし、
+/// 上流で更新された内容を返す（保存済みの古い内容を返さない）。
+#[tokio::test]
+async fn expired_tag_manifest_is_revalidated_through_the_server() {
+    let old_manifest = server_manifest();
+    let upstream = serving_upstream(&old_manifest, b"x").await;
+    let dir = tempdir().unwrap();
+    let app = build_router_shared(server_state(
+        dir.path(),
+        &upstream.uri(),
+        Some(Duration::ZERO),
+    ));
+    let uri = format!("/v2/{SERVER_REPO}/manifests/latest");
+    let (status, _, body) = server_get(&app, &uri).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(body, old_manifest);
+
+    // 上流のタグが別の内容を指すようになった状態へ切り替える。
+    let new_manifest = String::from_utf8(old_manifest.clone())
+        .unwrap()
+        .replace(
+            "\"layers\":[]",
+            "\"layers\":[],\"annotations\":{\"v\":\"2\"}",
+        )
+        .into_bytes();
+    assert_ne!(new_manifest, old_manifest);
+    upstream.reset().await;
+    for (route, response) in [
+        ("/v2/".to_string(), ResponseTemplate::new(200)),
+        (
+            format!("/v2/{SERVER_REPO}/tags/list"),
+            ResponseTemplate::new(200).set_body_string("{}"),
+        ),
+        (
+            format!("/v2/{SERVER_REPO}/manifests/latest"),
+            ResponseTemplate::new(200).set_body_bytes(new_manifest.clone()),
+        ),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(route))
+            .respond_with(response)
+            .mount(&upstream)
+            .await;
+    }
+
+    let (status, _, body) = server_get(&app, &uri).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(body, new_manifest, "期限切れの後に古い内容を返している");
+}
+
 /// REQ-0014 / REQ-0013 の趣旨: 有効期間を過ぎたタグ参照が、上流の認可の拒否
 /// （非公開化）で再検証できない時は、保存済みの内容を stale として返さない。
 /// 上流に届かない時の stale 応答への道を、非公開化の抜け道にしない。

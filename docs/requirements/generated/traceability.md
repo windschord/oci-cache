@@ -42,7 +42,7 @@
 | US-004 | REQ-0004 | すべての上流レジストリが対象のリポジトリ参照に対して不存在を返した時、システムはその結果を有効期間付きで記録し、有効期間内は上流レジストリへ再問い合わせせずに不存在を返さなければならない | test:tests/routing.rs::negative_cache_suppresses_reprobe | - |
 | US-004 | REQ-0005 | システムはネガティブキャッシュの既定の有効期間を30分としなければならない | test:tests/routing.rs::negative_cache_default_ttl_is_30_minutes | - |
 | US-004 | REQ-0010 | 上流レジストリから blob を取得した時、システムはその blob をダイジェストを鍵として保存し、以降の同一ダイジェストへの要求に対して上流レジストリへ問い合わせずに応答しなければならない | test:tests/cache.rs::blob_served_from_store_without_upstream_call, server-test:tests/cache.rs::stored_blob_is_served_through_the_server_while_upstream_is_down, server-test:tests/cache.rs::cache_hits_through_the_server_make_no_upstream_requests | ○ |
-| US-004 | REQ-0011 | クライアントがタグを指定してマニフェストを要求し、かつ保存済みマニフェストの有効期間が経過している時、システムは上流レジストリへ再問い合わせしなければならない | test:tests/cache.rs::expired_tag_manifest_triggers_revalidation, server-test:tests/cache.rs::fresh_tag_manifest_is_served_through_the_server_while_upstream_is_down | ○ |
+| US-004 | REQ-0011 | クライアントがタグを指定してマニフェストを要求し、かつ保存済みマニフェストの有効期間が経過している時、システムは上流レジストリへ再問い合わせしなければならない | test:tests/cache.rs::expired_tag_manifest_triggers_revalidation, server-test:tests/cache.rs::expired_tag_manifest_is_revalidated_through_the_server | ○ |
 | US-004 | REQ-0012 | クライアントがダイジェストを指定してマニフェストを要求した時、システムは保存済みマニフェストが存在すれば有効期間を確認せずに応答しなければならない | test:tests/cache.rs::digest_manifest_never_revalidated, server-test:tests/cache.rs::cache_hits_through_the_server_make_no_upstream_requests | ○ |
 | US-004 | REQ-0014 | 上流レジストリへの問い合わせが失敗した時、システムは保存済みの内容が存在すればそれを返し、その応答が再検証されていないことをクライアントへ示さなければならない | test:tests/cache.rs::stale_content_served_when_upstream_unreachable, server-test:tests/cache.rs::expired_tag_manifest_is_served_stale_through_the_server_while_upstream_is_down, server-test:tests/cache.rs::expired_tag_manifest_is_not_served_when_upstream_denies_access, server-test:tests/cache.rs::stale_is_not_served_when_the_probe_is_denied_and_the_fetch_is_missing_or_refused, server-test:tests/cache.rs::expired_tag_manifest_is_served_stale_when_the_refetch_hangs, test:tests/routing.rs::probe_separates_transient_failure_from_denial | ○ |
 | US-004 | REQ-0015 | システムはタグを指定して取得したマニフェストの既定の有効期間を30分としなければならない | test:tests/cache.rs::tag_manifest_default_ttl_is_30_minutes | - |
@@ -95,7 +95,7 @@
 
 ## サーバ経由の検証がない有効な機能要求
 
-部品の単体テストだけで検証されている要求。配信経路への結線が未確認の可能性がある。
+server-test を持たない要求（部品の単体テスト・手動・レビューのみ）。配信経路への結線が未確認の可能性がある。
 
 - REQ-0001: 名前空間ヒントの優先
 - REQ-0002: 順序フォールバックによる上流決定

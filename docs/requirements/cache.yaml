@@ -40,7 +40,7 @@ requirements:
       - kind: test
         ref: tests/cache.rs::expired_tag_manifest_triggers_revalidation
       - kind: server-test
-        ref: tests/cache.rs::fresh_tag_manifest_is_served_through_the_server_while_upstream_is_down
+        ref: tests/cache.rs::expired_tag_manifest_is_revalidated_through_the_server
 
   - id: REQ-0012
     title: ダイジェスト参照マニフェストの無期限保持
