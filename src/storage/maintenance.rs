@@ -11,6 +11,10 @@
 //! マニフェストの回収を blob の退避と別の周期にしているのは、前者がタグ索引の
 //! 排他とマニフェストの読み込みを伴い、後者より急がないため。
 //!
+//! 保存内容の抜き取り検査（REQ-0077）は、最大 1 GiB を読むため、上の手順とは
+//! 独立したタスクで `integrity_interval` ごとに行う。同じタスクで行うと、読んでいる
+//! 間はアクセス記録の書き出しも退避も止まってしまう。
+//!
 //! 通知による起動は、前回の起動から `min_gap` 以上空ける。容量を満たせない状態
 //! （保護対象だけで上限を超える）では参照のたびに通知が出るため、空振りが
 //! 続く間は間隔を倍々に延ばす（上限 10 分）。間隔を待っている間も、周期の
@@ -33,6 +37,8 @@ pub struct MaintenanceSchedule {
     pub evict_interval: Duration,
     /// 回収・残骸の削除・索引の最適化の間隔。
     pub housekeeping_interval: Duration,
+    /// 保存内容の抜き取り検査の間隔（REQ-0077）。
+    pub integrity_interval: Duration,
     /// 通知による起動の最小の間隔。
     pub min_gap: Duration,
 }
@@ -43,6 +49,7 @@ impl Default for MaintenanceSchedule {
             flush_interval: Duration::from_secs(30),
             evict_interval: Duration::from_secs(60),
             housekeeping_interval: Duration::from_secs(6 * 60 * 60),
+            integrity_interval: Duration::from_secs(6 * 60 * 60),
             min_gap: Duration::from_secs(10),
         }
     }
@@ -57,20 +64,34 @@ const MAX_EVICTION_BACKOFF: Duration = Duration::from_secs(10 * 60);
 /// 誰も監視していないタスクが無音で止まると、退避も回収も行われなくなるため。
 pub fn spawn_maintenance(layout: Arc<Layout>, schedule: MaintenanceSchedule) -> JoinHandle<()> {
     tokio::spawn(async move {
-        loop {
-            let mut worker = AbortOnDrop(tokio::spawn(maintenance_loop(
-                Arc::clone(&layout),
-                schedule,
-            )));
-            match (&mut worker.0).await {
-                Err(err) if err.is_panic() => {
-                    tracing::error!(%err, "保存領域の維持管理のタスクが異常終了しました。起動し直します");
-                    tokio::time::sleep(schedule.min_gap).await;
-                }
-                _ => return,
-            }
-        }
+        // 検査（長く読む）は他の手順と独立して動かし、互いに止めない。
+        // どちらかが panic しても、それぞれ別に起動し直す。
+        tokio::join!(
+            supervise(Arc::clone(&layout), schedule, |layout, schedule| {
+                tokio::spawn(maintenance_loop(layout, schedule))
+            }),
+            supervise(layout, schedule, |layout, schedule| {
+                tokio::spawn(integrity_loop(layout, schedule))
+            }),
+        );
     })
+}
+
+async fn supervise(
+    layout: Arc<Layout>,
+    schedule: MaintenanceSchedule,
+    start: impl Fn(Arc<Layout>, MaintenanceSchedule) -> JoinHandle<()>,
+) {
+    loop {
+        let mut worker = AbortOnDrop(start(Arc::clone(&layout), schedule));
+        match (&mut worker.0).await {
+            Err(err) if err.is_panic() => {
+                tracing::error!(%err, "保存領域の維持管理のタスクが異常終了しました。起動し直します");
+                tokio::time::sleep(schedule.min_gap).await;
+            }
+            _ => return,
+        }
+    }
 }
 
 /// 待っている間に取り消されたら、作業のタスクも止める。
@@ -79,6 +100,30 @@ struct AbortOnDrop(JoinHandle<()>);
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
         self.0.abort();
+    }
+}
+
+/// 保存内容の抜き取り検査（REQ-0077）。起動の直後には行わない。
+async fn integrity_loop(layout: Arc<Layout>, schedule: MaintenanceSchedule) {
+    let mut ticker = interval_at(
+        Instant::now() + schedule.integrity_interval,
+        schedule.integrity_interval,
+    );
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        ticker.tick().await;
+        match layout
+            .verify_integrity_once(layout.integrity_budget_bytes())
+            .await
+        {
+            Ok(report) => tracing::info!(
+                checked = report.checked,
+                checked_bytes = report.checked_bytes,
+                corrupted = report.corrupted.len(),
+                "保存内容の抜き取り検査を行いました"
+            ),
+            Err(err) => tracing::warn!(%err, "保存内容の抜き取り検査に失敗しました"),
+        }
     }
 }
 

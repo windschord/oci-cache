@@ -1618,6 +1618,53 @@ async fn tag_denial_covers_every_upstream_that_holds_the_tag() {
     );
 }
 
+/// REQ-0070 / REQ-0071: タグが指すマニフェストが読めない（保存内容の検査が壊れたものとして
+/// 消した後など）時は、部分的な導出で登録せず、誤りを返す（config・layers が漏れるため）。
+/// 運用者は、取り直された後にやり直せる。
+#[tokio::test]
+async fn denying_a_tag_whose_manifest_cannot_be_read_fails_and_can_be_retried() {
+    let server = MockServer::start().await;
+    register_anonymous_v2(&server).await;
+    let img = image("c-x", "l-x");
+    publish(&server, REPO, "1.27", &img).await;
+    let apps = build_apps(&server.uri());
+    cache_image(&apps.client, REPO, "1.27", &img).await;
+    let manifest_file = apps
+        ._dir
+        .path()
+        .join("blobs/sha256")
+        .join(img.manifest_digest.strip_prefix("sha256:").unwrap());
+    std::fs::remove_file(&manifest_file).unwrap();
+
+    let (status, _) = deny_tag(&apps.admin, &format!("{REPO}:1.27"), true).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    // 登録されていないので、タグは拒否されていない。取り直しで内容も戻る。
+    assert_eq!(
+        get_status(
+            &apps.client,
+            &format!("/v2/{REPO}/manifests/1.27?ns=docker.io")
+        )
+        .await,
+        StatusCode::OK
+    );
+    assert!(manifest_file.exists(), "マニフェストが取り直されていない");
+
+    let (status, _) = deny_tag(&apps.admin, &format!("{REPO}:1.27"), true).await;
+    assert_eq!(status, StatusCode::OK);
+    for digest in [&img.manifest_digest, &img.config_digest, &img.layer_digest] {
+        let uri = if *digest == img.manifest_digest {
+            format!("/v2/{REPO}/manifests/{digest}?ns=docker.io")
+        } else {
+            format!("/v2/{REPO}/blobs/{digest}?ns=docker.io")
+        };
+        assert_eq!(
+            get_status(&apps.client, &uri).await,
+            StatusCode::FORBIDDEN,
+            "{digest}"
+        );
+    }
+}
+
 /// REQ-0069 / REQ-0070: 上流の内容に取得できない書き方のダイジェストが含まれていても、
 /// タグの拒否は成立する（緊急の停止が、上流の内容次第で使えなくなってはならない）。
 /// 取得できる sha256 と sha512 は、導出して拒否する。

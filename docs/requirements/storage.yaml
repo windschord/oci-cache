@@ -339,3 +339,63 @@ requirements:
         ref: tests/storage.rs::maintenance_compacts_the_access_index
       - kind: test
         ref: tests/storage.rs::housekeeping_runs_the_index_compaction
+
+  - id: REQ-0077
+    title: 保存内容の抜き取り検査
+    statement: システムは定期メンテナンスで保存済みの blob とマニフェストの一部を抜き取って検査し、内容から計算したダイジェストが保存名と一致しないものを削除しなければならない
+    type: functional
+    status: active
+    priority: must
+    stories: [US-008]
+    depends_on: [REQ-0029, REQ-0074]
+    terms: [blob, マニフェスト, ダイジェスト]
+    tags: [storage]
+    rationale:
+      why: 取得時の検証（REQ-0029）は保存の前にしか働かず、保存後の破損（ディスク障害・手作業による改変）は読み出すまで見つからない。破損した内容が配信され続けると、誤った内容が以降のすべての配備へ伝播するため。全件を毎回読むと保存領域が大きい時に I/O を占有するので、周期と 1 回の検査量に上限を設けて抜き取りにする。1 回の上限より大きい blob は、その回で 1 件目なら上限を超えて読む（読まないと永久に未検査になるため）。未検査のものを最優先で読むので、新しい blob が 1 周期に上限以上入り続ける間は検査済みのものの再検査は行われない（抜き取りであり、再検査の周期は保証しない）。検査は他の維持管理（アクセス記録の書き出し・退避）を止めないよう、独立したタスクで行う。読んでから削除するまでの間に同じダイジェストの正常な実体が再取得されていたら消さない（ファイルの同一性を取り直して比べる）。実体を削除できなかった時は外した記録を戻し、破損の件数は実際に削除できた時だけ数える。sha256 と sha512 の双方を対象にする。壊れたマニフェストの削除後、タグが指すマニフェストを辿れない間は、回収（REQ-0025）が共有 blob を誤って消さないよう見送る
+      source: 2026-12-17 ユーザー承認（Issue #16 の判断）
+      decided_at: 2026-12-17
+      alternatives_rejected:
+        - 配信のたびに内容を検証する
+        - 保存領域の全件を毎回検査する
+    measures:
+      - subject: storage.integrity.sample_interval
+        op: "=="
+        value: 6
+        unit: h
+      - subject: storage.integrity.sample_limit
+        op: "=="
+        value: 1
+        unit: GiB
+    verification:
+      - kind: server-test
+        ref: tests/storage.rs::corrupted_blob_is_removed_and_refetched_through_the_server
+      - kind: test
+        ref: tests/storage.rs::integrity_sampling_keeps_intact_content
+      - kind: test
+        ref: tests/storage.rs::integrity_sampling_stops_at_the_limit_and_continues_next_time
+      - kind: test
+        ref: tests/storage.rs::integrity_sampling_reads_an_oversized_first_item
+      - kind: test
+        ref: tests/storage.rs::integrity_sampling_removes_corrupted_manifests_and_blobs
+      - kind: test
+        ref: tests/storage.rs::integrity_sampling_defaults_match_the_requirement
+      - kind: test
+        ref: tests/storage.rs::integrity_sampling_does_not_block_other_maintenance
+      - kind: test
+        ref: tests/storage.rs::integrity_sampling_rotates_unchecked_start_between_runs
+      - kind: test
+        ref: tests/storage.rs::integrity_sampling_keeps_an_entry_replaced_after_it_was_read
+      - kind: test
+        ref: tests/storage.rs::integrity_sampling_keeps_an_entry_replaced_just_before_removal
+      - kind: test
+        ref: tests/storage.rs::integrity_sampling_quarantine_survives_temp_file_cleanup
+      - kind: test
+        ref: tests/storage.rs::integrity_sampling_removes_leftover_quarantine_files
+      - kind: test
+        ref: tests/storage.rs::integrity_sampling_covers_sha512_content
+      - kind: test
+        ref: tests/storage.rs::integrity_sampling_restores_the_record_when_removal_fails
+      - kind: test
+        ref: tests/storage.rs::integrity_sampling_does_not_count_what_was_already_gone
+      - kind: test
+        ref: tests/storage.rs::gc_defers_when_a_live_tag_manifest_was_removed_by_the_sampler
