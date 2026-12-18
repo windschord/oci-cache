@@ -73,6 +73,7 @@ push 系のテストは REQ-0031 により意図的に未実装なので skip �
 | `ci.yml` | `fmt` / `clippy` / `test`、宣言した最小 Rust 版での `check`、amd64・arm64 双方のビルド（REQ-0050 / 0053） |
 | `conformance.yml` | 取得系の仕様準拠（REQ-0030）。Green |
 | `e2e.yml` | 管理画面のブラウザテスト（`e2e/`、Playwright）。管理画面・管理 API に関わる変更のときだけ実行。Node の依存は `e2e/` に閉じる |
+| `client-compat.yml` | 実クライアントとの互換確認（Docker の containerd image store と containerd の hosts.toml 経由、amd64 / arm64 の起動確認）。手動と週 1 回だけ実行し、一般の PR では走らせない（この検査自身を変える PR を除く）（上流の実レジストリに依存するため） |
 | `release.yml` | タグを起点に、タグと版の一致・main の CI 成功を検査したうえで両アーキテクチャの配布物を作り、来歴証明と `SHA256SUMS` を付けて公開する（REQ-0053、手順は `docs/release.md`） |
 
 検証手段が `review` の要求（REQ-0050 / 0053 / 0055）の確認手順は `docs/verification/review.md` にある。設計書ではないので、この文書は作ってよい。
@@ -106,6 +107,7 @@ tests/access.rs       REQ-0060 〜 0073
 - 要求がクライアントから見える振る舞いなら、`verification` に **`kind: server-test`** でサーバ経由のテストを登録する。部品の単体テストは従来どおり `kind: test`
 - `server-test` が指すテストは、関数本体（または同じファイルの補助関数経由）で `build_router` / `build_router_shared` / `build_admin_router` を呼んでいなければならない。`validate --check-tests` が `E-NOT-SERVER-ROUTED` で検査する
 - **自動判定の限界**: 検査はコメントと文字列を除いた関数本体の文字列照合で、組み立てたルータへ実際に要求を送ることまでは見ない。`traceability.md` の「サーバ経由」列も `kind` の宣言で決まる。○ が付いても、その `ref` が**要求の振る舞いそのもの**（例: 期限切れ後の再問い合わせ）を対象ルータへの要求で確かめているかは、レビューで確認する
+- 管理画面のように Playwright（`e2e/`）のブラウザテストで確かめる要求は **`kind: e2e`** で登録する。`ref` は `e2e/tests/<file>.js::<test() の第1引数と同じ題名>`。`validate --check-tests` がファイルと題名の存在を `E-E2E-NOT-FOUND` で検査する（数えるのは素の `test(` と `test.only(` だけ。`test.describe` の題名、`test.skip` / `test.fixme` / `test.step`、`${}` を含む題名や文字列連結の題名は指せない。`test.describe.skip` の中の子テストは正規表現では追えず数えてしまうので、使わない）。本物の実行ファイルの待ち受けへ実際に要求を送るため、`traceability.md` の「サーバ経由」列と上記の一覧では `server-test` と同じに数える。検査は題名の文字列照合で、そのテストが要求の振る舞いを確かめているかはレビューで確認する。`e2e.yml` は管理画面・管理 API に関わる変更のときだけ走る点に注意。e2e だけでサーバ経由とする要求は作らない（`e2e.yml` はパスフィルタ付きで、関係する変更でも走らないことがあるため）。作る場合は PR 本文に理由を書く
 - `traceability.md` の「サーバ経由の検証がない有効な機能要求」で、結線が未確認の要求を一覧できる。新しい機能要求を足したら、この一覧に載せない。設定の既定値など、サーバを通す意味がない要求は一覧に残してよいが、理由を PR 本文に書く
 - 判定ロジックの回帰テストは `scripts/test_reqctl.py`（`python3 scripts/test_reqctl.py`）
 

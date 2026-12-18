@@ -41,7 +41,9 @@ REQ_PRIORITY = {"must", "should", "could", "wont"}
 STORY_STATUS = {"draft", "active", "done", "dropped"}
 # server-test: サーバ（build_router 系）の経路を実際に通るテスト。部品を直接呼ぶ test と区別する（Issue #20）
 SERVER_TEST_KIND = "server-test"
-VERIFY_KINDS = {"test", SERVER_TEST_KIND, "manual", "review", "metric"}
+# e2e: 本物の実行ファイルを Playwright のブラウザで操作するテスト（e2e/）。ref は `e2e/tests/<file>.js::<テスト名>`
+E2E_KIND = "e2e"
+VERIFY_KINDS = {"test", SERVER_TEST_KIND, E2E_KIND, "manual", "review", "metric"}
 SERVER_ENTRY_MARK = "build_router 系"  # サーバ経由とみなす呼び出し（正規表現は _SERVER_ENTRY_CALL_RE）
 OPS = {"<", "<=", ">", ">=", "==", "!="}
 
@@ -865,11 +867,69 @@ def server_routed_tests(path: Path) -> dict[str, bool]:
     return {n: n in routed for n in bodies}
 
 
+# Playwright の test("題名", ...) / test.only("題名", ...) の呼び出しだけを数える。
+# - test.skip / test.fixme / test.step / test.describe(.skip) などは数えない（実行されない・テストではない）
+# - 直前が . / 英数字 / $ のものは数えない（/a/.test("x") や obj.test("x") のメソッド呼び出し）
+# - 題名は同じ引用符で閉じる文字列リテラルで、直後（空白を除く）が , のものに限る（"a" + "b" は除く）
+_E2E_TEST_CALL_RE = re.compile(
+    r"""(?<![.\w$])test(?:\.only)?\(\s*(["'`])((?:\\.|(?!\1).)*)\1\s*,""", re.S)
+_E2E_ESCAPE_RE = re.compile(r"\\([\\\"'`])")
+
+
+def _strip_js_comments(text: str) -> str:
+    """JavaScript の // と /* */ のコメントを空白にする（文字列の中の // は残す）.
+
+    限界: JS の字句解析はしない。引用符を含む正規表現リテラル（例: /"/）は文字列の開始と
+    誤認して以降の判定がずれることがある。テストファイルでは正規表現リテラルに引用符を書かない。
+    """
+    out, i, n = list(text), 0, len(text)
+    while i < n:
+        c = text[i]
+        if c in "\"'`":
+            j = i + 1
+            while j < n and text[j] != c:
+                j += 2 if text[j] == "\\" else 1
+            i = j + 1
+        elif text.startswith("//", i) or text.startswith("/*", i):
+            if text.startswith("//", i):
+                j = text.find("\n", i)
+                j = n if j < 0 else j
+            else:
+                j = text.find("*/", i + 2)
+                j = n if j < 0 else j + 2
+            for k in range(i, j):
+                if out[k] != "\n":
+                    out[k] = " "
+            i = j
+        else:
+            i += 1
+    return "".join(out)
+
+
+def e2e_test_titles(path: Path) -> set[str]:
+    """Playwright のテストファイルに書かれたテスト名（test() 呼び出しの第1引数）の集合を返す.
+
+    数えるのは素の test(...) と test.only(...) だけ。test.describe の題名や、
+    test.skip / test.fixme / test.step の題名は含めない。題名が ${...} を含むテンプレートリテラルや、
+    文字列連結（"a" + "b"）で組んだものも含めない（静的に確定しないため）。
+    限界: test.describe.skip(...) の中の子テストは正規表現では追えず、数えてしまう。
+    実際に実行されるか（条件付き登録など）も見ない。
+    """
+    text = _strip_js_comments(path.read_text(encoding="utf-8"))
+    titles = set()
+    for m in _E2E_TEST_CALL_RE.finditer(text):
+        if "${" in m.group(2):
+            continue
+        titles.add(_E2E_ESCAPE_RE.sub(r"\1", m.group(2)))
+    return titles
+
+
 def check_coverage(reg: Registry, check_tests: bool, repo_root: Path) -> list[dict]:
     """テスト条件＝要求とユーザーストーリーが満たされること、を担保する検査."""
     out = []
     story_of_req = {rid: list(r.get("stories") or []) for rid, r in reg.requirements.items()}
     routed_cache: dict[Path, dict[str, bool]] = {}
+    e2e_cache: dict[Path, set[str]] = {}
 
     for rid, r in reg.requirements.items():
         if r.get("status") != "active":
@@ -882,10 +942,23 @@ def check_coverage(reg: Registry, check_tests: bool, repo_root: Path) -> list[di
                                "どのユーザーストーリーにも紐付いていない機能要求です"))
         if check_tests:
             for v in r.get("verification") or []:
-                if not isinstance(v, dict) or v.get("kind") not in {"test", SERVER_TEST_KIND}:
+                if not isinstance(v, dict) or v.get("kind") not in {"test", SERVER_TEST_KIND, E2E_KIND}:
                     continue
                 ref = str(v.get("ref") or "")
                 path = repo_root / ref.split("::", 1)[0]
+                if v.get("kind") == E2E_KIND:
+                    if not path.is_file():
+                        out.append(finding(LEVEL_ERROR, "E-E2E-NOT-FOUND", rid,
+                                           f"e2e が指すテストファイルが存在しません: {ref}"))
+                        continue
+                    title = ref.split("::", 1)[1] if "::" in ref else ""
+                    if path not in e2e_cache:
+                        e2e_cache[path] = e2e_test_titles(path)
+                    if title not in e2e_cache[path]:
+                        out.append(finding(LEVEL_ERROR, "E-E2E-NOT-FOUND", rid,
+                                           f"e2e が指すテスト名が見つかりません: {ref}",
+                                           "ref は `e2e/tests/<file>.js::<test() の第1引数と同じ題名>` の形にしてください"))
+                    continue
                 if not path.is_file():
                     out.append(finding(LEVEL_ERROR, "E-TESTMISS", rid,
                                        f"verification が指すテストファイルが存在しません: {ref}"))
@@ -1012,8 +1085,12 @@ def gen_index(reg: Registry) -> str:
 
 
 def _has_server_test(r: dict) -> bool:
-    """要求がサーバ経路を通る検証（server-test）を1つ以上持つか."""
-    return any(isinstance(v, dict) and v.get("kind") == SERVER_TEST_KIND
+    """要求がサーバ経路を通る検証（server-test / e2e）を1つ以上持つか.
+
+    e2e は本物の実行ファイルのクライアント向け・管理用の待ち受けへ実際に要求を送るため、
+    配信経路への結線を確かめる検証として server-test と同じに数える。
+    """
+    return any(isinstance(v, dict) and v.get("kind") in {SERVER_TEST_KIND, E2E_KIND}
                for v in r.get("verification") or [])
 
 
@@ -1055,7 +1132,10 @@ def gen_traceability(reg: Registry) -> str:
     pct = f"{len(verified) / len(active) * 100:.0f}%" if active else "-"
     lines += ["", "## カバレッジ", "", f"- 検証手段が定義された有効要求: {rate}（{pct}）"]
     server = [r for r in active if _has_server_test(r)]
-    lines += [f"- サーバ経路を通る検証（{SERVER_TEST_KIND}）がある有効要求: {len(server)}/{len(active)}"]
+    lines += [f"- サーバ経路を通る検証（{SERVER_TEST_KIND} / {E2E_KIND}）がある有効要求: {len(server)}/{len(active)}"]
+    e2e = [r for r in active if any(isinstance(v, dict) and v.get("kind") == E2E_KIND
+                                    for v in r.get("verification") or [])]
+    lines += [f"- ブラウザ操作の検証（{E2E_KIND}）がある有効要求: {len(e2e)}/{len(active)}"]
 
     # 検証手段の定義だけでは配信経路への結線は保証されない（Issue #20）。
     # 機能要求のうちサーバ経由の検証が無いものを、確認が済んでいない要求として一覧する。
@@ -1063,7 +1143,7 @@ def gen_traceability(reg: Registry) -> str:
                       if r.get("status") == "active" and r.get("type") == "functional"
                       and not _has_server_test(r))
     lines += ["", "## サーバ経由の検証がない有効な機能要求", "",
-              "server-test を持たない要求（部品の単体テスト・手動・レビューのみ）。配信経路への結線が未確認の可能性がある。", ""]
+              "server-test / e2e を持たない要求（部品の単体テスト・手動・レビューのみ）。配信経路への結線が未確認の可能性がある。", ""]
     lines += [f"- {rid}: {reg.requirements[rid].get('title','')}" for rid in unrouted] or ["- なし"]
     return "\n".join(lines) + "\n"
 
