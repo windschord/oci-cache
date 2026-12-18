@@ -1,0 +1,332 @@
+# 実クライアントとの互換確認（Issue 17 / 19 / 21、REQ-0053 / REQ-0078）
+#
+# Docker の containerd image store と containerd が、hosts.toml のミラー指定で
+# 本システムを実際に経由するか、amd64 / arm64 の双方で起動するかを実機（GitHub
+# のランナー）で確かめる。
+#
+# 手動実行と週 1 回だけで動かし、PR ごとには走らせない。上流（ghcr.io / quay.io）
+# の実レジストリへ取得しにいくため、上流の事情で落ちる検査を PR の合否に
+# 混ぜないため。Docker Hub は共有ランナーだと要求回数制限に当たりやすいので使わない。
+name: client-compat
+
+on:
+  workflow_dispatch:
+  schedule:
+    # 毎週月曜 03:17 UTC（毎時 0 分の混雑を避けた時刻）
+    - cron: "17 3 * * 1"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # 取得に使う小さな公開イメージ（各上流から 1 つずつ）
+  GHCR_IMAGE: ghcr.io/linuxcontainers/alpine:latest
+  QUAY_IMAGE: quay.io/prometheus/busybox:latest
+
+jobs:
+  docker-hosts-toml:
+    # Issue 17: Docker の containerd image store が /etc/docker/certs.d/<host>/hosts.toml
+    # を読み、本システムを経由するか。経由しなければ失敗にする
+    name: Docker (containerd image store) と hosts.toml
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-client-compat-${{ hashFiles('Cargo.lock') }}
+
+      - name: 実行ファイルのビルド
+        run: cargo build --release --locked
+
+      - name: containerd image store の有効化
+        run: |
+          set -euo pipefail
+          sudo mkdir -p /etc/docker
+          if [ -s /etc/docker/daemon.json ]; then
+            sudo jq '. + {"features": ((.features // {}) + {"containerd-snapshotter": true})}' \
+              /etc/docker/daemon.json | sudo tee /etc/docker/daemon.json.new
+            sudo mv /etc/docker/daemon.json.new /etc/docker/daemon.json
+          else
+            echo '{"features":{"containerd-snapshotter":true}}' | sudo tee /etc/docker/daemon.json
+          fi
+          sudo systemctl restart docker
+          docker info > docker-info.txt
+          docker version --format 'Docker Engine {{.Server.Version}}' | tee versions.txt
+          grep -i 'containerd' docker-info.txt || true
+          # classic image store のままだと hosts.toml は読まれず、検査の意味が無い
+          if ! grep -q 'io.containerd.snapshotter.v1' docker-info.txt; then
+            echo "containerd image store になっていません。" >&2
+            cat docker-info.txt >&2
+            exit 1
+          fi
+          docker info --format 'containerd: {{.ContainerdCommit.ID}}' >> versions.txt || true
+          sudo containerd --version >> versions.txt 2>&1 || true
+
+      - name: oci-cache と記録用中継の起動
+        run: scripts/client-compat/start-stack.sh target/release/oci-cache "$RUNNER_TEMP/stack"
+
+      # README の例に合わせ、TLS なしの待ち受けなので http スキームで書く
+      - name: hosts.toml の配置
+        run: |
+          set -euo pipefail
+          for host in ghcr.io quay.io; do
+            sudo mkdir -p "/etc/docker/certs.d/${host}"
+            sudo tee "/etc/docker/certs.d/${host}/hosts.toml" > /dev/null <<TOML
+          server = "https://${host}"
+
+          [host."http://127.0.0.1:5000"]
+            capabilities = ["pull", "resolve"]
+          TOML
+            cat "/etc/docker/certs.d/${host}/hosts.toml"
+          done
+
+      - name: 取得とキャッシュ経由の確認
+        run: |
+          set -euo pipefail
+          stats() { curl -fsS http://127.0.0.1:5000/api/stats | jq '.manifest_hits + .manifest_misses'; }
+          log="$RUNNER_TEMP/stack/proxy.jsonl"
+          : > results.md
+          failed=0
+          for pair in "ghcr.io|$GHCR_IMAGE" "quay.io|$QUAY_IMAGE"; do
+            host="${pair%%|*}"; image="${pair#*|}"
+            before="$(stats)"
+            ok=0
+            # 上流の一時的な不調に備えて 3 回まで再試行する
+            for attempt in 1 2 3; do
+              docker rmi -f "$image" > /dev/null 2>&1 || true
+              if docker pull "$image"; then ok=1; break; fi
+              sleep 10
+            done
+            after="$(stats)"
+            via="$(python3 -I scripts/client-compat/summarize.py count "$log" "$host")"
+            if [ "$ok" = 1 ] && [ "$via" -gt 0 ] && [ "$after" -gt "$before" ]; then
+              result="経由した"
+            else
+              result="**経由しなかった（失敗）**"
+              failed=1
+            fi
+            echo "| ${image} | pull 成功=${ok} | ?ns=${host} の要求 ${via} 件 | マニフェスト統計 ${before} -> ${after} | ${result} |" >> results.md
+          done
+          {
+            echo "### Docker (containerd image store) + hosts.toml"
+            echo
+            echo '```'; cat versions.txt; echo '```'
+            echo
+            echo "| イメージ | 取得 | 本システムへの要求 | 統計 | 判定 |"
+            echo "|---|---|---|---|---|"
+            cat results.md
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$failed" != 0 ]; then
+            echo "本システムを経由しませんでした。Docker が hosts.toml を読んでいない可能性があります。" >&2
+            exit 1
+          fi
+
+      # 観測のみ。失敗条件にしない（Issue 19 / REQ-0032 / REQ-0035）
+      - name: Docker クライアントの挙動の観測
+        if: always()
+        run: |
+          [ -s "$RUNNER_TEMP/stack/proxy.jsonl" ] || exit 0
+          python3 -I scripts/client-compat/summarize.py report \
+            "$RUNNER_TEMP/stack/proxy.jsonl" "観測: Docker の要求ヘッダと Docker-Content-Digest（失敗条件ではない）" \
+            >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 失敗時のログ
+        if: failure()
+        run: |
+          tail -n 50 "$RUNNER_TEMP/stack/oci-cache.log" || true
+          tail -n 30 "$RUNNER_TEMP/stack/proxy.jsonl" || true
+
+      - name: 終了処理
+        if: always()
+        run: |
+          kill "$(cat "$RUNNER_TEMP/stack/oci-cache.pid")" "$(cat "$RUNNER_TEMP/stack/proxy.pid")" 2>/dev/null || true
+
+  containerd-hosts-toml:
+    # Issue 17 / US-002: kubeadm 想定の containerd が hosts.toml で本システムを
+    # 経由し、?ns=<元のレジストリ> を付けること（REQ-0001 / REQ-0078）
+    name: containerd と hosts.toml
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-client-compat-${{ hashFiles('Cargo.lock') }}
+
+      - name: 実行ファイルのビルド
+        run: cargo build --release --locked
+
+      - name: containerd の確認
+        run: |
+          set -euo pipefail
+          sudo systemctl start containerd || true
+          sudo systemctl is-active containerd
+          { sudo containerd --version; sudo ctr version; } 2>&1 | tee versions.txt
+
+      - name: oci-cache と記録用中継の起動
+        run: scripts/client-compat/start-stack.sh target/release/oci-cache "$RUNNER_TEMP/stack"
+
+      # ctr には --hosts-dir で専用の置き場を渡す。サービス側の設定
+      # （config_path）に依存せず、hosts.toml の解釈だけを見られる
+      - name: hosts.toml の配置
+        run: |
+          set -euo pipefail
+          for host in ghcr.io quay.io; do
+            sudo mkdir -p "/etc/containerd/certs.d/${host}"
+            sudo tee "/etc/containerd/certs.d/${host}/hosts.toml" > /dev/null <<TOML
+          server = "https://${host}"
+
+          [host."http://127.0.0.1:5000"]
+            capabilities = ["pull", "resolve"]
+          TOML
+          done
+
+      - name: 取得とキャッシュ経由の確認
+        run: |
+          set -euo pipefail
+          stats() { curl -fsS http://127.0.0.1:5000/api/stats | jq '.manifest_hits + .manifest_misses'; }
+          log="$RUNNER_TEMP/stack/proxy.jsonl"
+          : > results.md
+          failed=0
+          for pair in "ghcr.io|$GHCR_IMAGE" "quay.io|$QUAY_IMAGE"; do
+            host="${pair%%|*}"; image="${pair#*|}"
+            before="$(stats)"
+            ok=0
+            for attempt in 1 2 3; do
+              sudo ctr -n compat image rm "$image" > /dev/null 2>&1 || true
+              if sudo ctr -n compat image pull --hosts-dir /etc/containerd/certs.d "$image"; then ok=1; break; fi
+              sleep 10
+            done
+            after="$(stats)"
+            via="$(python3 -I scripts/client-compat/summarize.py count "$log" "$host")"
+            if [ "$ok" = 1 ] && [ "$via" -gt 0 ] && [ "$after" -gt "$before" ]; then
+              result="経由した"
+            else
+              result="**経由しなかった（失敗）**"
+              failed=1
+            fi
+            echo "| ${image} | pull 成功=${ok} | ?ns=${host} の要求 ${via} 件 | マニフェスト統計 ${before} -> ${after} | ${result} |" >> results.md
+          done
+          {
+            echo "### containerd (ctr) + hosts.toml"
+            echo
+            echo '```'; cat versions.txt; echo '```'
+            echo
+            echo "| イメージ | 取得 | 本システムへの要求 | 統計 | 判定 |"
+            echo "|---|---|---|---|---|"
+            cat results.md
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$failed" != 0 ]; then
+            echo "本システムを経由しませんでした。" >&2
+            exit 1
+          fi
+
+      # 観測のみ。失敗条件にしない
+      - name: containerd の挙動の観測
+        if: always()
+        run: |
+          [ -s "$RUNNER_TEMP/stack/proxy.jsonl" ] || exit 0
+          python3 -I scripts/client-compat/summarize.py report \
+            "$RUNNER_TEMP/stack/proxy.jsonl" "観測: containerd の要求ヘッダと Docker-Content-Digest（失敗条件ではない）" \
+            >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 失敗時のログ
+        if: failure()
+        run: |
+          tail -n 50 "$RUNNER_TEMP/stack/oci-cache.log" || true
+          tail -n 30 "$RUNNER_TEMP/stack/proxy.jsonl" || true
+
+      - name: 終了処理
+        if: always()
+        run: |
+          kill "$(cat "$RUNNER_TEMP/stack/oci-cache.pid")" "$(cat "$RUNNER_TEMP/stack/proxy.pid")" 2>/dev/null || true
+
+  startup:
+    # Issue 21 / REQ-0053: 各アーキテクチャのランナーで組み、実行ファイルと最小の設定
+    # だけを空のディレクトリに置いて起動できること（docs/verification/review.md）
+    name: 起動確認 (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ matrix.arch }}-cargo-client-compat-${{ hashFiles('Cargo.lock') }}
+
+      - name: リリースビルド
+        run: cargo build --release --locked
+
+      - name: 空のディレクトリでの起動
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          cp target/release/oci-cache "$work/"
+          cat > "$work/config.toml" <<'TOML'
+          [server]
+          listen = "127.0.0.1:5000"
+
+          [storage]
+          path = "./data"
+          TOML
+          cd "$work"
+          ./oci-cache --config config.toml > server.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+
+          ok=0
+          for _ in $(seq 1 150); do
+            if curl -fsS --connect-timeout 2 --max-time 5 -o /dev/null http://127.0.0.1:5000/v2/; then ok=1; break; fi
+            kill -0 "$pid" 2>/dev/null || break
+            sleep 0.2
+          done
+          if [ "$ok" != 1 ]; then
+            echo "起動しませんでした。" >&2
+            sed 's/^/  | /' server.log >&2
+            exit 1
+          fi
+          v2="$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:5000/v2/)"
+          ui="$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:5000/)"
+          {
+            echo "### 起動確認 (${{ matrix.arch }})"
+            echo
+            echo "| 項目 | 結果 |"
+            echo "|---|---|"
+            echo "| \`uname -m\` | $(uname -m) |"
+            echo "| \`/v2/\` | ${v2} |"
+            echo "| UI (\`/\`) | ${ui} |"
+            echo "| \`ldd\` | $(ldd oci-cache | awk '{print $1}' | tr '\n' ' ') |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          [ "$v2" = 200 ] && [ "$ui" = 200 ]

@@ -87,6 +87,14 @@ curl -fsS http://127.0.0.1:5000/v2/    # 待ち受けに入っていること
 上の3点すべてを満たすこと。3 を両アーキテクチャの実機で行っていない場合は、
 行っていないほうを確認できていないものとして扱う。
 
+### 実機確認のワークフロー（client-compat.yml）
+
+`.github/workflows/client-compat.yml` を workflow_dispatch で実行する（週 1 回の定期実行もある。PR では走らせない）。
+`startup` ジョブが amd64 / arm64 のランナーで、実行ファイルと最小の設定だけを空のディレクトリに置いて起動し、`/v2/` と UI が 200 を返すことを確かめる。上の 4 の確認と、ランナー上での起動までを代替する。
+
+- 代替できないもの: 配備先の実機（OS の版・同居するもの）での起動。手順 3 はこちらを指すので、配備先が CI のランナーと同等と言える場合に限り、このジョブの結果で済ませてよいかを運用者が判断する
+- 代替できないもの: タグ起点の `publish`（リリースへの添付）。最初のタグを切って初めて確認できる（Issue 21）
+
 ---
 
 ## REQ-0055 常駐メモリ上限の実行環境への委譲
@@ -142,6 +150,15 @@ rg -n -i 'memory|mem_limit|rss|available_memory|sysinfo' src/ config.example.tom
    - Docker の containerd image store の扱いが、実機確認の済んだ範囲だけを断定していること
 2. `hosts.toml` の例が、`server` と `[host."https://..."]`、`capabilities = ["pull", "resolve"]`
    を備え、containerd の docs/hosts.md の書式と一致すること。
+`client-compat.yml` の `docker-hosts-toml` ジョブは、Docker の containerd image store が
+`/etc/docker/certs.d/<host>/hosts.toml` を読んで ghcr.io / quay.io を本システム経由で
+取得するかを実機（ランナー）で確かめる。`containerd-hosts-toml` ジョブは、containerd
+（`ctr --hosts-dir`）が同様に本システムを経由し `?ns=` を付けるかを確かめる。経由しなければ
+失敗する。結果（Docker と containerd の版、`?ns=` の要求数）はジョブのサマリに残る。
+成功したら、README の「実機での確認は未了」の記述を、確認した版を添えて更新する（手順 3）。
+同じジョブが `Range` 付きの要求と `Docker-Content-Digest` の使われ方を観測してサマリに出す
+（Issue 19 / REQ-0032 / REQ-0035。観測のみで失敗条件ではない）。
+
 3. 実機で確認できた構成が増えたら、README の「未了」の記述を更新すること。
 
 ### 判定
