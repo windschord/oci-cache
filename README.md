@@ -200,7 +200,7 @@ CI は4本に分けてある。
 | `req-lint.yml` | 要求レジストリの矛盾と `generated/` の再生成漏れ |
 | `ci.yml` | `cargo fmt` / `cargo clippy` / `cargo test`、`Cargo.toml` が宣言する最小 Rust 版で組めるかの確認、amd64・arm64 双方のビルド（REQ-0050 / 0053） |
 | `conformance.yml` | 取得系の仕様準拠（REQ-0030）。実際の docker.io に対して Green |
-| `release.yml` | タグを起点に両アーキテクチャの配布物を作ってリリースへ添付する（REQ-0053） |
+| `release.yml` | タグを起点に両アーキテクチャの配布物を作ってリリースへ添付する（REQ-0053）。手順は [docs/release.md](docs/release.md) |
 
 conformance を手元で回す場合は Go・`curl`・`jq` が要る。
 

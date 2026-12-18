@@ -72,6 +72,10 @@ requirements:
     verification:
       - kind: review
         ref: 双方のアーキテクチャ向け成果物が生成されることの確認手順
+      - kind: test
+        ref: tests/platform.rs::version_flag_prints_package_version
+      - kind: test
+        ref: tests/platform.rs::short_version_flag_prints_package_version
 
   - id: REQ-0054
     title: TLS 接続の受け入れ
