@@ -2416,6 +2416,32 @@ async fn admin_lockout_end_log_includes_actual_end_time() {
     assert!(end[0].contains("ended_secs_ago=180"), "{}", end[0]);
 }
 
+/// REQ-0085: IPv6 の /64 でまとめて締め出した場合も、終了の記録に締め出しを
+/// 始めた実際の送信元アドレスを含める（グループの表示だけでは足りない）。
+#[tokio::test(start_paused = true)]
+async fn admin_lockout_end_log_includes_real_ipv6_source_address() {
+    let capture = captured_log();
+    let (admin, _dir) = admin_with_sources(&[]);
+    // 10 回目（締め出しを始める失敗）は ::123。それ以前は同じ /64 の別アドレス。
+    let others = from(&admin, "2001:db8:1:2::1");
+    fail_times(&others, 9).await;
+    let trigger = from(&admin, "2001:db8:1:2::123");
+    fail_times(&trigger, 1).await;
+    tokio::time::advance(Duration::from_secs(15 * 60)).await;
+    // 終了に気づくのは、同じ /64 の別アドレスの最初の要求
+    let (status, _) = list_with(&from(&admin, "2001:db8:1:2::999"), Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    let end: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains("2001:db8:1:2::/64") && l.contains("締め出しを終了しました"))
+        .collect();
+    assert_eq!(end.len(), 1, "{log}");
+    assert!(end[0].contains("2001:db8:1:2::123"), "{}", end[0]);
+    assert!(!end[0].contains("2001:db8:1:2::999"), "{}", end[0]);
+}
+
 /// REQ-0086: 許可範囲の外の送信元は、認証より前に HTTP 403 で拒否する
 /// （正しいトークンでも、静的資産でも、送信元が分からない要求でも）。
 #[tokio::test(start_paused = true)]

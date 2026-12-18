@@ -468,6 +468,8 @@ requirements:
         ref: tests/access.rs::admin_failures_and_lockout_are_logged_with_source_but_not_token
       - kind: server-test
         ref: tests/access.rs::admin_lockout_end_log_includes_actual_end_time
+      - kind: server-test
+        ref: tests/access.rs::admin_lockout_end_log_includes_real_ipv6_source_address
 
   - id: REQ-0086
     title: 管理用待ち受けの送信元の制限

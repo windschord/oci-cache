@@ -33,7 +33,22 @@
 //! 持ち、待機（`sleep`）と記録（`tracing`）の間は保持しない。件数は [`MAX_TRACKED_SOURCES`]
 //! （10,000）で頭打ちにする。超えそうな時は、期限切れの項目を捨て、
 //! それでも足りなければ締め出し中でないもののうち最後の活動が最も古い項目を
-//! 捨てる。
+//! 捨てる。**締め出し中の項目は捨てない**（捨てると締め出しが 15 分より前に
+//! 解け、REQ-0083 に反する）。
+//!
+//! ## 表が締め出し中の項目で埋まった時（閉じる側に倒す）
+//!
+//! 全ての項目が締め出し中だと、新しい（追跡していない）送信元は表に入れられ
+//! ない。その送信元は、追跡できないまま通すと失敗を数えられず締め出しを避け
+//! られるので、`admit` / `record_failure` とも締め出し中（429）として扱う。
+//! `Retry-After` は最も早い締め出しの終了まで（最短 1 秒）。警告は掃除の間隔
+//! （[`PRUNE_INTERVAL`]）につき 1 回まで記録する。
+//!
+//! トレードオフ: これを起こすには攻撃者が上限件数以上の別々の送信元グループで
+//! 締め出されなければならない（IPv6 は /64 単位なので、多数の /64 を使える
+//! 攻撃者に限られる）。その間は無関係な新しい送信元も最長 15 分使えなくなる
+//! が、可用性より締め出しの維持を優先する。管理用待ち受けの既定はループバック
+//! で、`allowed_sources`（REQ-0086）で範囲を絞れば、範囲外は表を埋められない。
 
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
@@ -184,6 +199,9 @@ struct Entry {
     consecutive: usize,
     last_failure: Option<Instant>,
     locked_until: Option<Instant>,
+    /// 締め出しを始めた失敗（10 回目）の実際の送信元アドレス。締め出しの終了の
+    /// 記録に添える（REQ-0085。グループ化した鍵だけでは実際のアドレスが残らない）。
+    locked_source: Option<IpAddr>,
     last_seen: Option<Instant>,
 }
 
@@ -235,12 +253,15 @@ struct ForbiddenLog {
     last_prune: Instant,
 }
 
-/// 締め出しが終わった送信元と、その終了時刻（記録用）。
-type Ended = Vec<(Option<IpAddr>, Instant)>;
+/// 締め出しが終わった送信元（計数の鍵、締め出しを始めた実際のアドレス）と、
+/// その終了時刻（記録用）。
+type Ended = Vec<(Option<IpAddr>, Option<IpAddr>, Instant)>;
 
 struct State {
     entries: HashMap<Option<IpAddr>, Entry>,
     last_prune: Instant,
+    /// 追跡の表が締め出し中の項目で埋まった警告を最後に出した時刻（間引き用）。
+    last_saturation_log: Option<Instant>,
 }
 
 /// REQ-0084: `n` 回目（1 始まり）の連続失敗の後の遅延。
@@ -269,6 +290,7 @@ impl AdminGuard {
             state: Mutex::new(State {
                 entries: HashMap::new(),
                 last_prune: now,
+                last_saturation_log: None,
             }),
             forbidden_log: Mutex::new(ForbiddenLog {
                 seen: HashMap::new(),
@@ -303,11 +325,21 @@ impl AdminGuard {
         let key = self.key(source);
         let now = Instant::now();
         let mut ended = Ended::new();
+        let mut saturated = None;
         let admission = {
             let mut state = self.lock();
             state.prune_if_due(now, &mut ended);
             match state.entries.get_mut(&key) {
-                None => Admission::Allowed,
+                None => match state.saturation(now, self.max_tracked) {
+                    // 表が締め出し中の項目で埋まっている時、新しい送信元は
+                    // 追跡できない。追跡できないまま通すと失敗を数えられず
+                    // 締め出しを避けられるので、通さない（閉じる側に倒す）。
+                    Some(wait) => {
+                        saturated = Some((retry_after(wait), state.saturation_log_due(now)));
+                        Admission::Allowed
+                    }
+                    None => Admission::Allowed,
+                },
                 Some(entry) => {
                     entry.last_seen = Some(now);
                     match entry.locked_until {
@@ -317,7 +349,7 @@ impl AdminGuard {
                         Some(until) => {
                             // 締め出しの終了（REQ-0085）。期限後の最初の要求で記録する。
                             entry.locked_until = None;
-                            ended.push((key, until));
+                            ended.push((key, entry.locked_source.take(), until));
                             Admission::Allowed
                         }
                         None => Admission::Allowed,
@@ -327,6 +359,12 @@ impl AdminGuard {
         };
         // 記録はロックの外で行う。
         log_lockout_ends(&ended, now, self.ipv6_prefix);
+        if let Some((retry_after_secs, log_due)) = saturated {
+            if log_due {
+                warn_saturated(self.max_tracked);
+            }
+            return Admission::LockedOut { retry_after_secs };
+        }
         admission
     }
 
@@ -340,7 +378,17 @@ impl AdminGuard {
         let mut ended = Ended::new();
         let (outcome, locked_now) = {
             let mut state = self.lock();
-            state.make_room(&key, now, self.max_tracked, &mut ended);
+            if let Err(wait) = state.make_room(&key, now, self.max_tracked, &mut ended) {
+                let log_due = state.saturation_log_due(now);
+                drop(state);
+                log_lockout_ends(&ended, now, self.ipv6_prefix);
+                if log_due {
+                    warn_saturated(self.max_tracked);
+                }
+                return FailureOutcome::LockedOut {
+                    retry_after_secs: retry_after(wait),
+                };
+            }
             let entry = state.entries.entry(key).or_default();
             entry.last_seen = Some(now);
             match entry.locked_until {
@@ -353,7 +401,7 @@ impl AdminGuard {
                 }
                 Some(until) => {
                     entry.locked_until = None;
-                    ended.push((key, until));
+                    ended.push((key, entry.locked_source.take(), until));
                 }
                 None => {}
             }
@@ -378,6 +426,7 @@ impl AdminGuard {
             let locked = entry.failures.len() >= LOCKOUT_THRESHOLD;
             if locked {
                 entry.locked_until = Some(now + LOCKOUT_DURATION);
+                entry.locked_source = source;
                 // 締め出しの後は数え直す。期限後に 1 回の失敗で再び締め出さない。
                 entry.failures.clear();
             }
@@ -509,32 +558,79 @@ impl State {
         self.entries.retain(|source, entry| {
             if let Some(until) = entry.locked_until.filter(|until| *until <= now) {
                 entry.locked_until = None;
-                ended.push((*source, until));
+                ended.push((*source, entry.locked_source.take(), until));
             }
             entry.is_live(now)
         });
     }
 
+    /// 表が上限に達していて、全ての項目が締め出し中の時、最も早い締め出しの
+    /// 終了までの時間（1 秒以上）。そうでなければ `None`。
+    fn saturation(&self, now: Instant, cap: usize) -> Option<Duration> {
+        if self.entries.len() < cap {
+            return None;
+        }
+        let mut earliest: Option<Instant> = None;
+        for entry in self.entries.values() {
+            let until = entry.locked_until.filter(|until| *until > now)?;
+            earliest = Some(earliest.map_or(until, |e| e.min(until)));
+        }
+        earliest.map(|e| (e - now).max(Duration::from_secs(1)))
+    }
+
+    /// 満杯の警告を今出すべきか（掃除の間隔につき 1 回まで）。出すなら時刻を残す。
+    fn saturation_log_due(&mut self, now: Instant) -> bool {
+        if self
+            .last_saturation_log
+            .is_some_and(|t| now.duration_since(t) < PRUNE_INTERVAL)
+        {
+            return false;
+        }
+        self.last_saturation_log = Some(now);
+        true
+    }
+
     /// 新しい送信元を足す前に、上限を超えないよう場所を空ける。
-    fn make_room(&mut self, source: &Option<IpAddr>, now: Instant, cap: usize, ended: &mut Ended) {
+    ///
+    /// 締め出し中の項目は捨てない（捨てると締め出しが期限前に解ける。REQ-0083）。
+    /// 全てが締め出し中で場所を空けられない時は `Err(待つべき時間)`。呼び出し側は
+    /// 新しい送信元を締め出し中として扱う（閉じる側に倒す）。
+    fn make_room(
+        &mut self,
+        source: &Option<IpAddr>,
+        now: Instant,
+        cap: usize,
+        ended: &mut Ended,
+    ) -> Result<(), Duration> {
         if self.entries.len() < cap || self.entries.contains_key(source) {
-            return;
+            return Ok(());
         }
         self.prune_expired(now, ended);
         if self.entries.len() < cap {
-            return;
+            return Ok(());
         }
         // 締め出し中でないもののうち、最後の活動が最も古いものを捨てる。
-        // 締め出し中の項目を捨てると締め出しが解けてしまうため最後に回す。
         let victim = self
             .entries
             .iter()
-            .min_by_key(|(_, e)| (e.locked_until.is_some(), e.last_seen))
+            .filter(|(_, e)| !e.locked_until.is_some_and(|until| until > now))
+            .min_by_key(|(_, e)| e.last_seen)
             .map(|(k, _)| *k);
-        if let Some(victim) = victim {
-            self.entries.remove(&victim);
+        match victim {
+            Some(victim) => {
+                self.entries.remove(&victim);
+                Ok(())
+            }
+            None => Err(self.saturation(now, cap).unwrap_or(Duration::from_secs(1))),
         }
     }
+}
+
+fn warn_saturated(cap: usize) {
+    tracing::warn!(
+        tracked = cap,
+        "管理用待ち受けの追跡の表が締め出し中の送信元で埋まりました。新しい送信元は締め出し中として扱います"
+    );
 }
 
 fn display_source(source: Option<IpAddr>) -> String {
@@ -550,10 +646,11 @@ fn display_group(key: Option<IpAddr>, ipv6_prefix: u8) -> String {
 }
 
 fn log_lockout_ends(ended: &Ended, now: Instant, ipv6_prefix: u8) {
-    for (key, until) in ended {
+    for (key, source, until) in ended {
         // 終了は期限後の最初の要求か掃除で気づくので、実際の終了時刻は
         // 記録の時刻より前になる。何秒前に終わっていたかを添える。
         tracing::warn!(
+            source = %display_source(*source),
             group = %display_group(*key, ipv6_prefix),
             ended_secs_ago = now.saturating_duration_since(*until).as_secs(),
             "管理用待ち受けの送信元の締め出しを終了しました"
@@ -635,6 +732,7 @@ mod tests {
             consecutive: 1,
             last_failure: Some(seen),
             locked_until: locked.then(|| now + LOCKOUT_DURATION),
+            locked_source: None,
             last_seen: Some(seen),
         }
     }
@@ -643,6 +741,7 @@ mod tests {
         State {
             entries: entries.into_iter().map(|(k, e)| (ip(k), e)).collect(),
             last_prune: now,
+            last_saturation_log: None,
         }
     }
 
@@ -665,7 +764,9 @@ mod tests {
             later,
         );
         let mut ended = Ended::new();
-        state.make_room(&ip("10.0.0.9"), later, 3, &mut ended);
+        state
+            .make_room(&ip("10.0.0.9"), later, 3, &mut ended)
+            .unwrap();
         assert!(!state.entries.contains_key(&ip("10.0.0.1")));
         assert!(state.entries.contains_key(&ip("10.0.0.2")));
         assert!(state.entries.contains_key(&ip("10.0.0.3")));
@@ -685,7 +786,9 @@ mod tests {
             now,
         );
         let mut ended = Ended::new();
-        state.make_room(&ip("10.0.0.9"), now, 3, &mut ended);
+        state
+            .make_room(&ip("10.0.0.9"), now, 3, &mut ended)
+            .unwrap();
         assert_eq!(state.entries.len(), 2);
         assert!(
             state.entries.contains_key(&ip("10.0.0.1")),
@@ -695,9 +798,10 @@ mod tests {
         assert!(state.entries.contains_key(&ip("10.0.0.3")));
     }
 
-    /// 全てが締め出し中の時だけ、最後の活動が最も古い締め出し中の項目を捨てる。
+    /// 全てが締め出し中なら何も捨てず、新しい送信元は拒む（待つ時間は最も早い
+    /// 終了まで）。既に追跡中の送信元の更新は通る。
     #[tokio::test(start_paused = true)]
-    async fn make_room_evicts_locked_entries_last() {
+    async fn make_room_never_evicts_locked_entries_and_rejects_new_source() {
         let now = Instant::now();
         let mut state = state_with(
             vec![
@@ -708,12 +812,52 @@ mod tests {
             now,
         );
         let mut ended = Ended::new();
-        state.make_room(&ip("10.0.0.9"), now, 3, &mut ended);
-        assert_eq!(state.entries.len(), 2);
-        assert!(!state.entries.contains_key(&ip("10.0.0.2")));
-        // 既に追跡中の送信元の更新では何も捨てない
-        state.make_room(&ip("10.0.0.1"), now, 2, &mut ended);
-        assert_eq!(state.entries.len(), 2);
+        let wait = state
+            .make_room(&ip("10.0.0.9"), now, 3, &mut ended)
+            .unwrap_err();
+        assert_eq!(wait, LOCKOUT_DURATION);
+        assert_eq!(state.entries.len(), 3);
+        // 既に追跡中の送信元の更新では何もしない
+        assert!(state.make_room(&ip("10.0.0.1"), now, 3, &mut ended).is_ok());
+        // 終了まで 1 秒未満でも待ちは 1 秒以上
+        let mut almost = entry(now, true, 0);
+        almost.locked_until = Some(now + Duration::from_millis(100));
+        state.entries.insert(ip("10.0.0.2"), almost);
+        let wait = state
+            .make_room(&ip("10.0.0.9"), now, 3, &mut ended)
+            .unwrap_err();
+        assert_eq!(wait, Duration::from_secs(1));
+    }
+
+    /// cap=2 が締め出し中で埋まると、3 つ目の送信元は拒まれ、締め出し中の 2 つは
+    /// 期限まで解けない。期限後は 3 つ目も通る。
+    #[tokio::test(start_paused = true)]
+    async fn saturated_table_fails_closed_and_keeps_lockouts_until_expiry() {
+        let guard = AdminGuard::with_capacity(Vec::new(), 64, 2);
+        let a = ip("198.51.100.1");
+        let b = ip("198.51.100.2");
+        let c = ip("198.51.100.3");
+        for src in [a, b] {
+            for _ in 0..LOCKOUT_THRESHOLD {
+                guard.record_failure(src, "/x");
+            }
+        }
+        assert!(matches!(guard.admit(a), Admission::LockedOut { .. }));
+        assert!(matches!(guard.admit(b), Admission::LockedOut { .. }));
+        // 新しい送信元は、admit でも record_failure でも締め出し中として扱う
+        assert!(matches!(guard.admit(c), Admission::LockedOut { .. }));
+        assert!(matches!(
+            guard.record_failure(c, "/x"),
+            FailureOutcome::LockedOut { .. }
+        ));
+        assert_eq!(guard.lock().entries.len(), 2, "c は追跡しない");
+        tokio::time::advance(LOCKOUT_DURATION - Duration::from_secs(1)).await;
+        assert!(matches!(guard.admit(a), Admission::LockedOut { .. }));
+        assert!(matches!(guard.admit(b), Admission::LockedOut { .. }));
+        assert!(matches!(guard.admit(c), Admission::LockedOut { .. }));
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(matches!(guard.admit(c), Admission::Allowed));
+        assert!(matches!(guard.admit(a), Admission::Allowed));
     }
 
     /// 守り全体でも上限を超えず、締め出し中の送信元は押し出されない。
