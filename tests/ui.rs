@@ -15,6 +15,10 @@ use tower::ServiceExt;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+/// blob の不命中を起こすテストを直列にする。メトリクスのレコーダは同じテスト
+/// バイナリ内で共有されるため、並行して不命中が起きると増分の検証が崩れる。
+static BLOB_METRICS_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn digest_of(content: &[u8]) -> String {
     format!("sha256:{}", hex::encode(Sha256::digest(content)))
 }
@@ -160,6 +164,7 @@ async fn image_entry_shows_source_upstream() {
 /// 不命中回数、および保存領域の使用量を表示しなければならない。
 #[tokio::test]
 async fn stats_endpoint_reports_hit_and_miss() {
+    let _serial = BLOB_METRICS_LOCK.lock().await;
     let server = MockServer::start().await;
     let repo = "library/nginx";
     let content = b"blob content for stats test".to_vec();
@@ -259,6 +264,7 @@ fn metric_value(text: &str, name: &str) -> Option<f64> {
 /// Prometheus 形式でキャッシュ統計を返さなければならない。
 #[tokio::test]
 async fn metrics_endpoint_exposes_prometheus_format() {
+    let _serial = BLOB_METRICS_LOCK.lock().await;
     let server = MockServer::start().await;
     let repo = "library/nginx";
     let content_a = b"metrics test blob a".to_vec();
