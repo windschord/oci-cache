@@ -4,13 +4,19 @@
 # 本システムを実際に経由するか、amd64 / arm64 の双方で起動するかを実機（GitHub
 # のランナー）で確かめる。
 #
-# 手動実行と週 1 回だけで動かし、PR ごとには走らせない。上流（ghcr.io / quay.io）
+# 手動実行と週 1 回だけで動かし、一般の PR では走らせない。上流（ghcr.io / quay.io）
 # の実レジストリへ取得しにいくため、上流の事情で落ちる検査を PR の合否に
-# 混ぜないため。Docker Hub は共有ランナーだと要求回数制限に当たりやすいので使わない。
+# 混ぜないため。ただしこの検査自身（ワークフローと scripts/client-compat/）を
+# 変える PR では走らせる。workflow_dispatch は既定ブランチにあるワークフローしか
+# 起動できず、変更をマージ前に確かめる手段がほかにないため。Docker Hub は共有ランナーだと要求回数制限に当たりやすいので使わない。
 name: client-compat
 
 on:
   workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/client-compat.yml"
+      - "scripts/client-compat/**"
   schedule:
     # 毎週月曜 03:17 UTC（毎時 0 分の混雑を避けた時刻）
     - cron: "17 3 * * 1"
