@@ -34,17 +34,41 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def _record_headers(self, name):
+        # 同名ヘッダが複数あれば順序を保ったまま ", " でつなぐ
+        values = self.headers.get_all(name) or []
+        return ", ".join(values)
+
     def _proxy(self):
         started = time.time()
-        headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP}
-        conn = http.client.HTTPConnection("127.0.0.1", UPSTREAM, timeout=120)
         status, res_headers = 502, {}
+        sent = False  # 応答ヘッダをクライアントへ送り始めたか
+        conn = http.client.HTTPConnection("127.0.0.1", UPSTREAM, timeout=120)
         try:
-            conn.request(self.command, self.path, headers=headers)
+            # 本文付きの要求は転送しない。本システムに書き込み系は無い（REQ-0031）
+            if (int(self.headers.get("Content-Length") or 0) > 0
+                    or self.headers.get("Transfer-Encoding")):
+                status = 405
+                self.send_response(405)
+                self.send_header("Allow", "GET, HEAD")
+                self.send_header("Content-Length", "0")
+                self.send_header("Connection", "close")
+                self.close_connection = True
+                self.end_headers()
+                sent = True
+                return
+            # 重複ヘッダを潰さないよう、受け取った行を順に送る
+            conn.putrequest(self.command, self.path, skip_host=True,
+                            skip_accept_encoding=True)
+            for k, v in self.headers.items():
+                if k.lower() not in HOP:
+                    conn.putheader(k, v)
+            conn.endheaders()
             res = conn.getresponse()
             status = res.status
             res_headers = {k.lower(): v for k, v in res.getheaders()}
             self.send_response(status)
+            sent = True
             for k, v in res.getheaders():
                 if k.lower() not in HOP:
                     self.send_header(k, v)
@@ -60,7 +84,11 @@ class Handler(BaseHTTPRequestHandler):
                         break
                     self.wfile.write(chunk)
         except Exception as err:  # 観測用なので落とさず記録に残す
-            if status == 502:
+            if sent:
+                # 応答の途中で壊れた。新しい応答は書けないので接続を閉じるだけ
+                self.close_connection = True
+            else:
+                status = 502
                 self.send_error(502, str(err))
         finally:
             conn.close()
@@ -71,7 +99,7 @@ class Handler(BaseHTTPRequestHandler):
                 "path": parts.path,
                 "ns": (parse_qs(parts.query).get("ns") or [""])[0],
                 "status": status,
-                "req": {k: self.headers.get(k) for k in REQ_KEYS if self.headers.get(k)},
+                "req": {k: self._record_headers(k) for k in REQ_KEYS if self.headers.get(k)},
                 "res": {k: res_headers[k] for k in RES_KEYS if k in res_headers},
             }
             with LOCK, open(LOG, "a", encoding="utf-8") as f:

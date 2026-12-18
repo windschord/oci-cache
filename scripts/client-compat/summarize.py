@@ -2,6 +2,7 @@
 """中継の記録（JSON Lines）から、クライアントの挙動を読み取る。
 
   summarize.py count <記録> <ns>        その ns 付きで届いた要求数を標準出力へ
+  summarize.py count-blobs <記録> <ns>  その ns 付きの /blobs/ 要求で 200 / 206 を返した数
   summarize.py report <記録> <見出し>   観測結果を Markdown で標準出力へ
 
 report は観測のみで、失敗にしない（Issue 19 / REQ-0032 / REQ-0035）。
@@ -35,6 +36,10 @@ def main():
     if mode == "count":
         print(sum(1 for e in entries if e["ns"] == sys.argv[3] and e["status"] < 400
                   and kind(e["path"]) != "other"))
+        return
+    if mode == "count-blobs":
+        print(sum(1 for e in entries if e["ns"] == sys.argv[3]
+                  and kind(e["path"]) == "blobs" and e["status"] in (200, 206)))
         return
     title = sys.argv[3]
     api = [e for e in entries if kind(e["path"]) != "other"]

@@ -113,14 +113,20 @@ jobs:
               sleep 10
             done
             after="$(stats)"
-            via="$(python3 -I scripts/client-compat/summarize.py count "$log" "$host")"
-            if [ "$ok" = 1 ] && [ "$via" -gt 0 ] && [ "$after" -gt "$before" ]; then
+            via="$(python3 -I scripts/client-compat/summarize.py count "$log" "$host" || echo 0)"
+            # マニフェストだけ中継して blob は実上流へ落ちる（containerd は hosts.toml の
+            # server を暗黙のフォールバックにする）と誤って合格するため、blob が本システム
+            # 経由で 200 / 206 を返したことも条件にする。取得した全 digest が data/ に
+            # あることまでは、Docker / containerd の名前空間に前回分の内容が残り得て
+            # 脆いため確かめない（blob 経由の件数で代える）
+            blobs="$(python3 -I scripts/client-compat/summarize.py count-blobs "$log" "$host" || echo 0)"
+            if [ "$ok" = 1 ] && [ "$via" -gt 0 ] && [ "$blobs" -gt 0 ] && [ "$after" -gt "$before" ]; then
               result="経由した"
             else
               result="**経由しなかった（失敗）**"
               failed=1
             fi
-            echo "| ${image} | pull 成功=${ok} | ?ns=${host} の要求 ${via} 件 | マニフェスト統計 ${before} -> ${after} | ${result} |" >> results.md
+            echo "| ${image} | pull 成功=${ok} | ?ns=${host} の要求 ${via} 件（うち blob 成功 ${blobs} 件） | マニフェスト統計 ${before} -> ${after} | ${result} |" >> results.md
           done
           {
             echo "### Docker (containerd image store) + hosts.toml"
@@ -221,14 +227,20 @@ jobs:
               sleep 10
             done
             after="$(stats)"
-            via="$(python3 -I scripts/client-compat/summarize.py count "$log" "$host")"
-            if [ "$ok" = 1 ] && [ "$via" -gt 0 ] && [ "$after" -gt "$before" ]; then
+            via="$(python3 -I scripts/client-compat/summarize.py count "$log" "$host" || echo 0)"
+            # マニフェストだけ中継して blob は実上流へ落ちる（containerd は hosts.toml の
+            # server を暗黙のフォールバックにする）と誤って合格するため、blob が本システム
+            # 経由で 200 / 206 を返したことも条件にする。取得した全 digest が data/ に
+            # あることまでは、Docker / containerd の名前空間に前回分の内容が残り得て
+            # 脆いため確かめない（blob 経由の件数で代える）
+            blobs="$(python3 -I scripts/client-compat/summarize.py count-blobs "$log" "$host" || echo 0)"
+            if [ "$ok" = 1 ] && [ "$via" -gt 0 ] && [ "$blobs" -gt 0 ] && [ "$after" -gt "$before" ]; then
               result="経由した"
             else
               result="**経由しなかった（失敗）**"
               failed=1
             fi
-            echo "| ${image} | pull 成功=${ok} | ?ns=${host} の要求 ${via} 件 | マニフェスト統計 ${before} -> ${after} | ${result} |" >> results.md
+            echo "| ${image} | pull 成功=${ok} | ?ns=${host} の要求 ${via} 件（うち blob 成功 ${blobs} 件） | マニフェスト統計 ${before} -> ${after} | ${result} |" >> results.md
           done
           {
             echo "### containerd (ctr) + hosts.toml"
