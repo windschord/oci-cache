@@ -21,6 +21,7 @@ mod access_index;
 mod deny_index;
 mod integrity;
 mod maintenance;
+mod prune;
 mod tag_index;
 
 pub use access_index::{AccessIndex, AccessRecord, StoredRouting, StoredTagState};
@@ -29,6 +30,7 @@ pub use deny_index::{
 };
 pub use integrity::{IntegrityHook, IntegrityReport, IntegrityStage, INTEGRITY_SAMPLE_BYTES};
 pub use maintenance::{spawn_maintenance, MaintenanceSchedule};
+pub use prune::{PruneHook, PruneReport, PruneStage, RouteRecords, TagStateKey, TagStateRecords};
 pub use tag_index::TagIndex;
 
 use std::collections::HashSet;
@@ -79,6 +81,11 @@ pub struct Layout {
     integrity_budget_bytes: u64,
     /// 検査の節目で呼ぶ関数（テスト用）。
     integrity_hook: Option<IntegrityHook>,
+    /// 整理（REQ-0082）の対象にする記録の置き場。組み立ての時に登録する。
+    tag_state_records: Option<Arc<dyn TagStateRecords>>,
+    route_records: Option<Arc<dyn RouteRecords>>,
+    /// 整理の節目で呼ぶ関数（テスト用）。
+    prune_hook: Option<PruneHook>,
 }
 
 impl Layout {
@@ -120,6 +127,9 @@ impl Layout {
             verified: std::sync::Mutex::new(integrity::VerifiedLog::new()),
             integrity_budget_bytes: INTEGRITY_SAMPLE_BYTES,
             integrity_hook: None,
+            tag_state_records: None,
+            route_records: None,
+            prune_hook: None,
         })
     }
 
@@ -273,17 +283,28 @@ impl Layout {
     /// 別の周期で、次を行う。
     /// - タグから外れたマニフェストと、それが参照していたものの回収（REQ-0025）
     /// - 取得途中の残骸（古い一時ファイル）の削除
+    /// - 保存内容が残っていないタグの再検証状態・ルーティングメモの削除（REQ-0082）
     /// - 索引ファイルの最適化
     ///
     /// 保存内容の抜き取り検査（REQ-0077）は、読む量が大きく他の手順を長く止める
     /// ため、ここでは行わない（[`Layout::verify_integrity_once`] を別のタスクが呼ぶ）。
     pub async fn run_housekeeping_once(&self) -> Result<MaintenanceReport, BlobFetchError> {
-        // 3 つの作業は互いに従属しない。回収が失敗し続けても、残骸の削除と索引の
-        // 最適化は行う（失敗は最後に返す）。
+        // 4 つの作業は互いに従属しない。回収が失敗し続けても、残骸の削除・記録の整理・
+        // 索引の最適化は行う（失敗は最後に返す）。
         let collected = self.collect_pending_garbage().await;
         let temp_files_removed = self.remove_old_temp_files(STALE_TEMP_FILE_AGE).await;
         // 最適化の失敗は、回収・残骸の削除の結果を失わせない（ログに残して続ける）。
         let access = Arc::clone(&self.access);
+        // 記録の整理（REQ-0082）は索引の最適化より前に行う（減らした分を詰められる）。
+        let pruned = self.prune_records().await;
+        if pruned.tag_states > 0 || pruned.routes > 0 {
+            // 後続の `?` で Err を返しても、整理した件数を失わないよう先に残す。
+            tracing::info!(
+                tag_states = pruned.tag_states,
+                routes = pruned.routes,
+                "保存内容が残っていない記録を整理しました"
+            );
+        }
         let compacted = match tokio::task::spawn_blocking(move || access.compact()).await {
             Ok(Ok(compacted)) => compacted,
             Ok(Err(err)) => {
@@ -299,6 +320,8 @@ impl Layout {
             collected: collected?,
             temp_files_removed: temp_files_removed?,
             index_compacted: compacted,
+            pruned_tag_states: pruned.tag_states,
+            pruned_routes: pruned.routes,
             ..Default::default()
         })
     }
@@ -992,6 +1015,10 @@ pub struct MaintenanceReport {
     pub temp_files_removed: usize,
     /// 索引ファイルの最適化で領域を詰めたか。
     pub index_compacted: bool,
+    /// 整理で削除したタグの再検証状態の件数（REQ-0082）。
+    pub pruned_tag_states: usize,
+    /// 整理で削除したルーティングメモの件数（REQ-0082）。
+    pub pruned_routes: usize,
 }
 
 /// [`Layout::referenced_digests`] の戻り値。`leaves`（config・layers）は

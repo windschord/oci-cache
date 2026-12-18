@@ -418,3 +418,31 @@ requirements:
         ref: tests/storage.rs::integrity_sampling_does_not_count_what_was_already_gone
       - kind: test
         ref: tests/storage.rs::gc_defers_when_a_live_tag_manifest_was_removed_by_the_sampler
+
+  - id: REQ-0082
+    title: 保存内容と連動した記録の整理
+    statement: システムは定期メンテナンスにおいて、保存済みのマニフェストを指さなくなったタグの再検証状態と、保存内容が残っていないリポジトリ参照のルーティングメモの記録を削除しなければならない
+    type: functional
+    status: active
+    priority: must
+    stories: [US-005]
+    depends_on: [REQ-0074, REQ-0079, REQ-0080]
+    terms: [ルーティングメモ, マニフェスト]
+    tags: [storage, routing]
+    rationale:
+      why: 永続化した記録（REQ-0079 / REQ-0080）に削除の経路が無く、index.redb と起動時の読み込みが際限なく増えるため。保存内容の側（退避・回収・抜き取り検査）が減らす記録に連動させることで、期間や件数の新しい数値を持ち込まない。ただし現状はタグ索引の項目を消す経路が無く、退避もタグから辿れるマニフェストを消さないため、一度タグを記録したリポジトリの記録は残り続ける。この要求で実際に整理されるのは、タグを持たないリポジトリのメモと、抜き取り検査や回収で実体が消えたタグの状態であり、保存領域の上限（REQ-0027）が記録の上限になるのはタグ索引の整理を別に入れてからである。REQ-0079 は再起動をまたいで保持することの要求であり、整理の対象は保存内容が残っていないリポジトリの記録だけで、メモを消したリポジトリは次の要求で順序フォールバックから解決し直すだけなので矛盾しない。判定から削除までの間に再取得や解決し直しで記録が更新されていたら、新しい記録を消さない（削除は、判定した時の状態のままの時だけ行う）
+      source: 2026-12-18 ユーザー決定（Issue #40）
+      decided_at: 2026-12-18
+      alternatives_rejected:
+        - 最終再検証からの経過期間や、メモの未参照期間で消す（新しい数値の承認が要り、保存内容が残っているのに消す場合がある）
+    verification:
+      - kind: server-test
+        ref: tests/storage.rs::housekeeping_prunes_tag_state_of_a_manifest_that_is_no_longer_stored
+      - kind: server-test
+        ref: tests/storage.rs::housekeeping_prunes_the_routing_memo_of_a_repository_without_stored_content
+      - kind: server-test
+        ref: tests/storage.rs::pruning_keeps_a_tag_state_refreshed_to_a_new_digest_after_the_judgement
+      - kind: server-test
+        ref: tests/storage.rs::pruning_keeps_a_tag_state_whose_manifest_was_stored_again_after_the_judgement
+      - kind: server-test
+        ref: tests/storage.rs::pruning_keeps_a_routing_memo_recorded_again_after_the_judgement
