@@ -92,12 +92,12 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<PathBuf, String>
             }
             other => {
                 return Err(format!(
-                    "不明な引数です: {other}\n使い方: oci-cache --config <path>"
+                    "不明な引数です: {other}\n使い方: oci-cache --config <path> | --version"
                 ));
             }
         }
     }
-    config_path.ok_or_else(|| "使い方: oci-cache --config <path>".to_string())
+    config_path.ok_or_else(|| "使い方: oci-cache --config <path> | --version".to_string())
 }
 
 async fn run(config: Config) -> std::io::Result<()> {

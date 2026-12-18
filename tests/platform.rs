@@ -191,3 +191,17 @@ fn version_flag_prints_package_version() {
         format!("oci-cache {}", env!("CARGO_PKG_VERSION"))
     );
 }
+
+/// 短縮形 `-V` も `--version` と同じ表示になる（REQ-0053）。
+#[test]
+fn short_version_flag_prints_package_version() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_oci-cache"))
+        .arg("-V")
+        .output()
+        .expect("実行ファイルを起動できること");
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        format!("oci-cache {}", env!("CARGO_PKG_VERSION"))
+    );
+}

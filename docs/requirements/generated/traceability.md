@@ -67,7 +67,7 @@
 | US-006 | REQ-0043 | システムは Web UI の静的資産を実行ファイルに埋め込み、追加のファイル配置を伴わずに配信しなければならない | server-test:tests/ui.rs::assets_served_from_embedded_bundle | ○ |
 | US-006 | REQ-0050 | システムは外部のデータベースと追加の常駐プロセスを必要とせず、単一の実行ファイルで動作しなければならない | review:配布物が単一実行ファイルであることの確認手順 | - |
 | US-006 | REQ-0051 | システムは blob を上流レジストリから取得してクライアントへ中継する時、その blob の全体を主記憶上に保持してはならない | test:tests/platform.rs::large_blob_relay_does_not_buffer_whole_body | - |
-| US-006 | REQ-0053 | システムは linux/arm64 と linux/amd64 の双方で動作する実行ファイルを提供しなければならない | review:双方のアーキテクチャ向け成果物が生成されることの確認手順 | - |
+| US-006 | REQ-0053 | システムは linux/arm64 と linux/amd64 の双方で動作する実行ファイルを提供しなければならない | review:双方のアーキテクチャ向け成果物が生成されることの確認手順, test:tests/platform.rs::version_flag_prints_package_version, test:tests/platform.rs::short_version_flag_prints_package_version | - |
 | US-006 | REQ-0055 | システムは常駐メモリの使用量に自身で上限を設けず、実行環境が課す制限に従って動作しなければならない | review:独自のメモリ上限機構を持たないことを確認するコードレビュー手順 | - |
 | US-007 | REQ-0013 | 上流レジストリから取得したイメージが認証情報なしでは取得できないものである時、システムはその内容を保存してはならない | test:tests/cache.rs::authenticated_content_is_not_persisted, test:tests/cache.rs::expired_tag_manifest_is_not_served_when_made_private_even_if_credentialed_head_matches, server-test:tests/cache.rs::expired_tag_manifest_is_not_served_stale_when_denial_is_followed_by_throttling | ○ |
 | US-007 | REQ-0019 | システムは認証情報を用いない問い合わせで取得できることを確認できたイメージに限り、その内容を保存しなければならない | test:tests/cache.rs::persistence_requires_anonymous_pull_success | - |

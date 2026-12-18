@@ -23,7 +23,7 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # タグの実行だけで検査する。workflow_dispatch は「両アーキテクチャで組める」
+  # タグの push の実行だけで検査する。workflow_dispatch は「両アーキテクチャで組める」
   # ことの確認が目的なので、検査せず成功扱いにしてビルドへ進める
   verify:
     name: タグと CI の検査
@@ -47,8 +47,8 @@ jobs:
           set -euo pipefail
           version="$(cargo metadata --no-deps --format-version 1 --locked | jq -r '.packages[] | select(.name == "oci-cache") | .version')"
           echo "version=${version}" >> "$GITHUB_OUTPUT"
-          if [ "${GITHUB_REF_TYPE}" != "tag" ]; then
-            echo "タグの実行ではないため、タグと版の照合は行いません。"
+          if [ "${GITHUB_EVENT_NAME}" != "push" ]; then
+            echo "タグの push による実行ではないため、タグと版の照合は行いません。"
             exit 0
           fi
           if [ "${GITHUB_REF_NAME}" != "v${version}" ]; then
@@ -61,7 +61,7 @@ jobs:
       # 緑でないコミットや main に無いコミットを配布しない。
       # ワークフロー側で CI を待たず、main への push で済んだ結果を条件にする
       - name: タグのコミットが main にあること
-        if: github.ref_type == 'tag'
+        if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -79,7 +79,7 @@ jobs:
           esac
 
       - name: タグのコミットで CI が成功していること
-        if: github.ref_type == 'tag'
+        if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -96,7 +96,7 @@ jobs:
             fi
           done
           if [ "${failed}" != 0 ]; then
-            echo "CI が成功するまでリリースしません。完了を待つか、失敗を直してからタグを付け直してください。" >&2
+            echo "CI が成功するまでリリースしません。CI の完了を待ってから、このワークフローの失敗したジョブを再実行してください（タグの付け直しは不要）。" >&2
             exit 1
           fi
 
@@ -123,10 +123,11 @@ jobs:
 
       # タグの版と実行ファイルが名乗る版が食い違う配布物を出さない
       - name: 実行ファイルの版の確認
-        if: github.ref_type == 'tag'
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
         run: |
           set -euo pipefail
-          expected="oci-cache ${GITHUB_REF_NAME#v}"
+          expected="oci-cache ${VERSION}"
           actual="$(./target/release/oci-cache --version)"
           if [ "${actual}" != "${expected}" ]; then
             echo "実行ファイルの版が一致しません。期待: ${expected} / 実際: ${actual}" >&2
@@ -197,7 +198,8 @@ jobs:
   publish:
     name: リリースへの添付
     needs: [verify, build]
-    if: startsWith(github.ref, 'refs/tags/')
+    # 公開はタグの push に限る。workflow_dispatch はタグの ref を選んでも公開しない
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -225,6 +227,35 @@ jobs:
         with:
           subject-path: dist/*.tar.gz
 
+      # 検査したコミットにだけ公開を結びつける。タグが消された・付け替えられた後に
+      # 古い実行が公開すると、検査していないコミットの版が出てしまう
+      - name: タグが検査したコミットを指していること
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          if ! ref="$(gh api "repos/${GH_REPO}/git/ref/tags/${tag}" --jq '[.object.type, .object.sha] | @tsv')"; then
+            echo "タグ ${tag} がリモートに存在しません。公開しません。" >&2
+            exit 1
+          fi
+          type="${ref%%$'\t'*}"
+          sha="${ref##*$'\t'}"
+          # 注釈付きタグは指す先のコミットまで辿る
+          while [ "${type}" = "tag" ]; do
+            obj="$(gh api "repos/${GH_REPO}/git/tags/${sha}" --jq '[.object.type, .object.sha] | @tsv')"
+            type="${obj%%$'\t'*}"
+            sha="${obj##*$'\t'}"
+          done
+          if [ "${type}" != "commit" ] || [ "${sha}" != "${GITHUB_SHA}" ]; then
+            echo "タグ ${tag} は現在 ${sha}（${type}）を指しており、検査したコミット ${GITHUB_SHA} と一致しません。公開しません。" >&2
+            exit 1
+          fi
+          echo "タグ ${tag} は検査したコミット ${GITHUB_SHA} を指しています。"
+
+      # 下書きで作って全ファイルを添付し、揃ったことを確かめてから公開する。
+      # 途中で失敗しても、利用者には欠けた添付物のリリースが見えない
       - name: リリースの作成と添付
         env:
           GH_TOKEN: ${{ github.token }}
@@ -232,7 +263,40 @@ jobs:
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
-          if ! gh release view "$tag" >/dev/null 2>&1; then
-            gh release create "$tag" --title "$tag" --generate-notes
+          draft=1
+          if info="$(gh release view "$tag" --json isDraft,assets --jq '[.isDraft, (.assets | length)] | @tsv' 2>/dev/null)"; then
+            is_draft="${info%%$'\t'*}"
+            count="${info##*$'\t'}"
+            if [ "${is_draft}" = "true" ]; then
+              # 前回の失敗で残った下書き。添付物を消して作り直す
+              echo "下書きのリリース ${tag} が残っています。添付物を消して再利用します。"
+              gh release view "$tag" --json assets --jq '.assets[].name' | while read -r name; do
+                gh release delete-asset "$tag" "$name" --yes
+              done
+            elif [ "${count}" != 0 ]; then
+              echo "リリース ${tag} は既に公開され添付物を持っています（${count} 件）。一度公開した版は再利用しません。" >&2
+              echo "新しいパッチ版を切ってください（docs/release.md）。" >&2
+              exit 1
+            else
+              echo "公開済みのリリース ${tag} に添付物がありません。そのまま添付します。"
+              draft=0
+            fi
+          else
+            gh release create "$tag" --draft --verify-tag --target "${GITHUB_SHA}" --title "$tag" --generate-notes
           fi
-          gh release upload "$tag" dist/* --clobber
+
+          gh release upload "$tag" dist/*
+
+          expected="$(ls dist | sort)"
+          actual="$(gh release view "$tag" --json assets --jq '.assets[].name' | sort)"
+          if [ "${expected}" != "${actual}" ]; then
+            echo "添付物が揃っていません。公開しません。" >&2
+            echo "期待:" >&2; echo "${expected}" | sed 's/^/  /' >&2
+            echo "実際:" >&2; echo "${actual}" | sed 's/^/  /' >&2
+            exit 1
+          fi
+
+          if [ "${draft}" = 1 ]; then
+            gh release edit "$tag" --draft=false
+          fi
+          echo "リリース ${tag} を公開しました。"
