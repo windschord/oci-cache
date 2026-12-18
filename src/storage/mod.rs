@@ -289,14 +289,22 @@ impl Layout {
     /// 保存内容の抜き取り検査（REQ-0077）は、読む量が大きく他の手順を長く止める
     /// ため、ここでは行わない（[`Layout::verify_integrity_once`] を別のタスクが呼ぶ）。
     pub async fn run_housekeeping_once(&self) -> Result<MaintenanceReport, BlobFetchError> {
-        // 3 つの作業は互いに従属しない。回収が失敗し続けても、残骸の削除と索引の
-        // 最適化は行う（失敗は最後に返す）。
+        // 4 つの作業は互いに従属しない。回収が失敗し続けても、残骸の削除・記録の整理・
+        // 索引の最適化は行う（失敗は最後に返す）。
         let collected = self.collect_pending_garbage().await;
         let temp_files_removed = self.remove_old_temp_files(STALE_TEMP_FILE_AGE).await;
         // 最適化の失敗は、回収・残骸の削除の結果を失わせない（ログに残して続ける）。
         let access = Arc::clone(&self.access);
         // 記録の整理（REQ-0082）は索引の最適化より前に行う（減らした分を詰められる）。
         let pruned = self.prune_records().await;
+        if pruned.tag_states > 0 || pruned.routes > 0 {
+            // 後続の `?` で Err を返しても、整理した件数を失わないよう先に残す。
+            tracing::info!(
+                tag_states = pruned.tag_states,
+                routes = pruned.routes,
+                "保存内容が残っていない記録を整理しました"
+            );
+        }
         let compacted = match tokio::task::spawn_blocking(move || access.compact()).await {
             Ok(Ok(compacted)) => compacted,
             Ok(Err(err)) => {

@@ -3,7 +3,11 @@
 //! タグの再検証状態（REQ-0080）とルーティングメモ（REQ-0079）は、追加の経路しか
 //! 無いと `index.redb` と起動時の読み込みが際限なく増える。保存内容と連動させて、
 //! 実体が残っていない記録を定期メンテナンスで削除する。基準に時間や件数の数値は
-//! 使わない（保存領域の上限 REQ-0027 が、そのまま記録の上限になる）。
+//! 使わない。ただし現状はタグ索引の項目を消す経路が無く、退避もタグから辿れる
+//! マニフェストを消さないため、一度タグを記録したリポジトリの記録は残り続ける。
+//! 実際に整理されるのは、タグを持たないリポジトリのメモと、抜き取り検査や回収で
+//! 実体が消えたタグの状態である。保存領域の上限（REQ-0027）が記録の上限になるのは、
+//! タグ索引の整理（Issue #43）を入れてからである。
 //!
 //! 記録の本体は呼び出し側（`ManifestCache` / ルーティングメモ）の主記憶にある。
 //! ここでは [`Layout`] が判定に使う窓口だけを定め、判定から削除までの間に記録が
@@ -68,6 +72,12 @@ pub struct PruneReport {
 /// 長く持たない。
 const PRUNE_CHUNK: usize = 256;
 
+/// 実体が無いと確認できた時だけ真。確認自体が失敗した時は偽（記録を残す）。
+/// パスが決まらない（ダイジェストの形式が不正）場合は、保存できないので真。
+fn is_confirmed_missing(path: Option<&std::path::Path>) -> bool {
+    path.is_none_or(|path| path.try_exists().is_ok_and(|exists| !exists))
+}
+
 impl Layout {
     /// 整理の対象にする記録の置き場を登録する（組み立ての時に 1 回）。
     pub fn set_record_stores(
@@ -110,13 +120,22 @@ impl Layout {
 
     async fn prune_tag_states(&self, records: &dyn TagStateRecords) -> usize {
         let mut missing = Vec::new();
+        // 実体の確認に失敗した記録の数と最初の失敗（パスの末尾に 1 回だけ警告する）。
+        let mut check_failures = 0usize;
+        let mut first_failure: Option<(String, std::io::Error)> = None;
         for chunk in records.tag_states().chunks(PRUNE_CHUNK) {
             for state in chunk {
                 // ダイジェストの形式が不正な記録は、実体を保存できないので配信にも使えない。
                 let stored = match self.blobs.blob_path(&state.digest) {
                     Ok(path) => match tokio::fs::try_exists(&path).await {
                         Ok(exists) => exists,
-                        Err(_) => continue,
+                        Err(err) => {
+                            check_failures += 1;
+                            if first_failure.is_none() {
+                                first_failure = Some((state.digest.clone(), err));
+                            }
+                            continue;
+                        }
                     },
                     Err(_) => false,
                 };
@@ -126,6 +145,14 @@ impl Layout {
             }
             tokio::task::yield_now().await;
         }
+        if let Some((digest, err)) = first_failure {
+            tracing::warn!(
+                failures = check_failures,
+                %digest,
+                %err,
+                "実体の確認に失敗したタグの再検証状態は残しました"
+            );
+        }
         self.at_prune_stage(PruneStage::TagStatesJudged).await;
         let mut removed = 0;
         for chunk in missing.chunks(PRUNE_CHUNK) {
@@ -133,7 +160,7 @@ impl Layout {
                 // 判定の後に同じダイジェストの実体が再取得されていれば消さない
                 // （ロックの中で確かめ直す。短い stat だけ）。
                 let path = self.blobs.blob_path(&state.digest).ok();
-                let still_missing = || path.as_ref().is_none_or(|path| !path.exists());
+                let still_missing = || is_confirmed_missing(path.as_deref());
                 if records.remove_tag_state_if(state, &still_missing) {
                     removed += 1;
                 }
@@ -148,6 +175,9 @@ impl Layout {
         if routes.is_empty() {
             return 0;
         }
+        // 記録した直後（タグを記録する前）のメモは、この間に整理が走ると消えることが
+        // ある。害は無く、次の要求で順序フォールバックにより同じ結果へ決定的に解決し
+        // 直すだけである。
         // 保存内容が残っているリポジトリ参照。タグ索引を読めなければ判定できないので、
         // 何も消さない。
         let mut kept: HashSet<String> = match self.catalog().await {
@@ -176,5 +206,25 @@ impl Layout {
             tokio::task::yield_now().await;
         }
         removed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_confirmed_missing;
+
+    #[test]
+    fn confirmed_missing_only_when_absence_is_certain() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"x").unwrap();
+        // 存在する
+        assert!(!is_confirmed_missing(Some(&file)));
+        // 存在しないと確認できた
+        assert!(is_confirmed_missing(Some(&dir.path().join("none"))));
+        // 確認自体が失敗した（ファイルの下は ENOTDIR）。残す
+        assert!(!is_confirmed_missing(Some(&file.join("child"))));
+        // パスが決まらない
+        assert!(is_confirmed_missing(None));
     }
 }
