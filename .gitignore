@@ -13,3 +13,6 @@
 
 # Graphify が生成するナレッジグラフ（CLAUDE.md の「ナレッジグラフによる裏付け調査」参照）
 /graphify-out/
+
+# Python のバイトコード（scripts/ の実行で生成される）
+__pycache__/
