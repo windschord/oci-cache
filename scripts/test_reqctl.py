@@ -68,6 +68,18 @@ test.describe("まとまり", () => {
   test.only(`バッククォートの題名`, async () => {});
 });
 // test("コメント内の題名", ...)
+test.skip("skip の題名", async () => {});
+test.fixme("fixme の題名", async () => {});
+test.step("step の題名", async () => {});
+test.describe.skip("skip まとまり", () => {});
+const m1 = /a/.test("正規表現のメソッド題名", 1);
+const m2 = obj.test("メソッド題名", 1);
+test(`補間 ${x} の題名`, async () => {});
+test("連結" + "題名", async () => {});
+test("引用符 \"入り\" の題名", async () => {});
+test(
+  "改行後の題名" ,
+  async () => {});
 '''
 
 
@@ -109,6 +121,22 @@ class E2eKindTests(unittest.TestCase):
                     "e2e/tests/a.spec.js"):                  # 題名の無い ref
             with self.subTest(ref=ref):
                 self.assertEqual(self._codes(ref), ["E-E2E-NOT-FOUND"])
+
+    def test_only_is_counted_and_escaped_quote_matches(self) -> None:
+        for title in ('引用符 "入り" の題名', "改行後の題名"):
+            with self.subTest(title=title):
+                self.assertEqual(self._codes(f"e2e/tests/a.spec.js::{title}"), [])
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "b.spec.js"
+            path.write_text('test.only("only の題名", () => {});', encoding="utf-8")
+            self.assertEqual(reqctl.e2e_test_titles(path), {"only の題名"})
+
+    def test_uncountable_calls_are_not_titles(self) -> None:
+        for title in ("skip の題名", "fixme の題名", "step の題名", "skip まとまり",
+                      "正規表現のメソッド題名", "メソッド題名",
+                      "補間 ${x} の題名", "連結", "連結題名"):
+            with self.subTest(title=title):
+                self.assertEqual(self._codes(f"e2e/tests/a.spec.js::{title}"), ["E-E2E-NOT-FOUND"])
 
     def test_e2e_counts_as_server_routed_in_traceability(self) -> None:
         self.assertTrue(reqctl._has_server_test(_registry([{"kind": "e2e", "ref": "x::y"}]).requirements["REQ-0001"]))

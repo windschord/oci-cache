@@ -327,6 +327,8 @@ requirements:
       - kind: e2e
         ref: e2e/tests/admin.spec.js::タグを解除すると、導出したダイジェストもまとめて取得できるようになる
       - kind: e2e
+        ref: e2e/tests/admin.spec.js::タグに由来するだけのダイジェストは一覧に出ない
+      - kind: e2e
         ref: e2e/tests/admin.spec.js::直接登録したダイジェストの解除では、タグ由来の拒否が続くことを確認文で知らせる
 
   - id: REQ-0073
@@ -354,4 +356,6 @@ requirements:
       - kind: e2e
         ref: e2e/tests/admin.spec.js::タグを解除すると、導出したダイジェストもまとめて取得できるようになる
       - kind: e2e
-        ref: e2e/tests/admin.spec.js::タグに由来するだけのダイジェストは一覧に出ない
+        ref: e2e/tests/admin.spec.js::直接登録したダイジェストの解除では、タグ由来の拒否が続くことを確認文で知らせる
+      - kind: e2e
+        ref: e2e/tests/admin.spec.js::直接登録だけのダイジェストの解除には、タグ由来の注記が付かない

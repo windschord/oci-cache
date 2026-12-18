@@ -867,12 +867,21 @@ def server_routed_tests(path: Path) -> dict[str, bool]:
     return {n: n in routed for n in bodies}
 
 
-# Playwright の test("題名", ...) / test.only(...) 等の呼び出し。題名は同じ引用符で閉じる文字列リテラルに限る
-_E2E_TEST_CALL_RE = re.compile(r"""\btest(?:\.[A-Za-z]+)*\(\s*(["'`])((?:\\.|(?!\1).)*)\1""", re.S)
+# Playwright の test("題名", ...) / test.only("題名", ...) の呼び出しだけを数える。
+# - test.skip / test.fixme / test.step / test.describe(.skip) などは数えない（実行されない・テストではない）
+# - 直前が . / 英数字 / $ のものは数えない（/a/.test("x") や obj.test("x") のメソッド呼び出し）
+# - 題名は同じ引用符で閉じる文字列リテラルで、直後（空白を除く）が , のものに限る（"a" + "b" は除く）
+_E2E_TEST_CALL_RE = re.compile(
+    r"""(?<![.\w$])test(?:\.only)?\(\s*(["'`])((?:\\.|(?!\1).)*)\1\s*,""", re.S)
+_E2E_ESCAPE_RE = re.compile(r"\\([\\\"'`])")
 
 
 def _strip_js_comments(text: str) -> str:
-    """JavaScript の // と /* */ のコメントを空白にする（文字列の中の // は残す）."""
+    """JavaScript の // と /* */ のコメントを空白にする（文字列の中の // は残す）.
+
+    限界: JS の字句解析はしない。引用符を含む正規表現リテラル（例: /"/）は文字列の開始と
+    誤認して以降の判定がずれることがある。テストファイルでは正規表現リテラルに引用符を書かない。
+    """
     out, i, n = list(text), 0, len(text)
     while i < n:
         c = text[i]
@@ -900,15 +909,18 @@ def _strip_js_comments(text: str) -> str:
 def e2e_test_titles(path: Path) -> set[str]:
     """Playwright のテストファイルに書かれたテスト名（test() 呼び出しの第1引数）の集合を返す.
 
-    test.describe の題名は含めない（検証手段はテスト単位で指すため）。
-    文字列リテラルの検査で、実際に実行されるか（skip や条件付き登録）までは見ない。
+    数えるのは素の test(...) と test.only(...) だけ。test.describe の題名や、
+    test.skip / test.fixme / test.step の題名は含めない。題名が ${...} を含むテンプレートリテラルや、
+    文字列連結（"a" + "b"）で組んだものも含めない（静的に確定しないため）。
+    限界: test.describe.skip(...) の中の子テストは正規表現では追えず、数えてしまう。
+    実際に実行されるか（条件付き登録など）も見ない。
     """
     text = _strip_js_comments(path.read_text(encoding="utf-8"))
     titles = set()
     for m in _E2E_TEST_CALL_RE.finditer(text):
-        if text.startswith("test.describe", m.start()):
+        if "${" in m.group(2):
             continue
-        titles.add(re.sub(r"\\(.)", r"\1", m.group(2)))
+        titles.add(_E2E_ESCAPE_RE.sub(r"\1", m.group(2)))
     return titles
 
 
