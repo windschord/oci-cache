@@ -370,7 +370,7 @@ requirements:
     depends_on: [REQ-0064]
     terms: [管理用待ち受け, 管理用トークン]
     tags: [security]
-    design_refs: []
+    design_refs: [https://github.com/windschord/oci-cache/pull/46]
     rationale:
       why: トークンの最小長（REQ-0067）だけでは、到達できる送信元が時間をかけて推測を続けることを止められない。失敗が続いた送信元を一定期間止めれば、試行の回数に上限が付き、推測による突破が現実的でなくなる。締め出し中は認証を確かめないので、正しいトークンを持つ要求でも通らない。確かめると、締め出し中の応答の差から推測の成否が分かるため
       source: 2026-12-18 運用者の指示（Issue 23 L6。5 分で 10 回なら 15 分、で承認）
@@ -399,7 +399,7 @@ requirements:
     depends_on: [REQ-0064, REQ-0083]
     terms: [管理用待ち受け, 管理用トークン]
     tags: [security]
-    design_refs: []
+    design_refs: [https://github.com/windschord/oci-cache/pull/46]
     rationale:
       why: 失敗に待ちを付ければ、締め出しに至るまでの試行も遅くなり、推測の速度そのものを下げられる。回数に応じて延ばすのは、1 回の打ち間違いには短い待ちで済ませ、続く失敗にだけ重い待ちを課すため。数え直すのは、正しい運用者が一度の失敗の後もずっと待たされないようにするため
       source: 2026-12-18 運用者の指示（Issue 23 L6。失敗時の遅延は回数に応じて延ばす、で承認）
@@ -423,7 +423,7 @@ requirements:
     depends_on: [REQ-0064, REQ-0083]
     terms: [管理用待ち受け, 管理用トークン]
     tags: [security]
-    design_refs: []
+    design_refs: [https://github.com/windschord/oci-cache/pull/46]
     rationale:
       why: 総当たりの兆候を運用者が追うには、どの送信元がいつ失敗し、いつ締め出されたかが残っている必要がある。トークンの値を記録に残すと、記録を読める者がトークンまたはその手がかりを得るため、示された値も含めて残さない（打ち間違いが本物のトークンに近いことがある）
       source: 2026-12-18 運用者の指示（Issue 23 L6）
@@ -442,7 +442,7 @@ requirements:
     depends_on: [REQ-0063, REQ-0064]
     terms: [管理用待ち受け, 管理用トークン]
     tags: [security]
-    design_refs: []
+    design_refs: [https://github.com/windschord/oci-cache/pull/46]
     rationale:
       why: 管理用待ち受けの宛先をループバック以外へ広げた場合でも、操作できる送信元を運用者の端末の範囲に絞れれば、トークンが漏れた場合や推測を試される場合の到達範囲が狭まる。認証より前に拒否するので、範囲外の送信元には、トークンの有無による応答の差も見せない。設定の誤り（打ち間違い）を黙って無視すると、制限したつもりで開いたままになるため、起動を失敗させる
       source: 2026-12-18 運用者の指示（Issue 23 L6）
