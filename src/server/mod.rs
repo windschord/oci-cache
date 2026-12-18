@@ -31,10 +31,11 @@ use crate::ui::{CacheStats, RefreshGate};
 use oci_client::errors::{OciDistributionError, OciErrorCode};
 
 mod admin;
+pub mod admin_guard;
 mod tls;
 
-pub use admin::build_admin_router;
-pub use tls::serve_tls_on;
+pub use admin::{build_admin_router, build_admin_router_with_sources};
+pub use tls::{serve, serve_tls_on};
 
 /// マニフェスト応答が本文の内容から計算したダイジェストを示すヘッダ
 /// （REQ-0032）。`ManifestResponse::digest` は `oci-client` が本文から計算

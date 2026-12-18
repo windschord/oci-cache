@@ -2140,3 +2140,618 @@ async fn dot_segments_are_rejected_when_registering() {
         serde_json::json!([])
     );
 }
+
+// ---------------------------------------------------------------------------
+// 管理用待ち受けの認証の強化（REQ-0083 〜 0086）
+//
+// 時間は `start_paused = true` で止めてあり、`sleep` と `advance` は実時間を
+// 使わずに進む。送信元アドレスは `MockConnectInfo` で与える（実際の待ち受けでは
+// `into_make_service_with_connect_info` が接続の相手アドレスを載せる）。
+// ---------------------------------------------------------------------------
+
+use axum::extract::connect_info::MockConnectInfo;
+use oci_cache::server::admin_guard::Cidr;
+use oci_cache::server::build_admin_router_with_sources;
+use std::net::SocketAddr;
+use tokio::time::Instant;
+
+fn admin_with_sources(sources: &[&str]) -> (axum::Router, TempDir) {
+    admin_with_prefix(sources, 64)
+}
+
+fn admin_with_prefix(sources: &[&str], ipv6_prefix: u8) -> (axum::Router, TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    // 管理用待ち受けしか使わないので、上流には届かない宛先でよい
+    let state = new_state(dir.path(), "http://127.0.0.1:9");
+    let allowed = sources.iter().map(|s| s.parse::<Cidr>().unwrap()).collect();
+    (
+        build_admin_router_with_sources(state, TOKEN, allowed, ipv6_prefix),
+        dir,
+    )
+}
+
+/// `router` を、接続元が `ip` であるものとして呼べるようにする。状態は共有される。
+fn from(router: &axum::Router, ip: &str) -> axum::Router {
+    let addr = SocketAddr::new(ip.parse().unwrap(), 40000);
+    router.clone().layer(MockConnectInfo(addr))
+}
+
+async fn list_with(
+    router: &axum::Router,
+    token: Option<&str>,
+) -> (StatusCode, axum::http::HeaderMap) {
+    let (status, headers, _) = send(router, "GET", "/admin/api/denylist", token, None).await;
+    (status, headers)
+}
+
+async fn fail_times(router: &axum::Router, times: usize) {
+    for _ in 0..times {
+        let (status, _) = list_with(router, Some("wrong-token-wrong-token")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+}
+
+/// REQ-0083: 同じ送信元からの失敗が 5 分以内に 10 回に達すると、正しい
+/// トークンでも HTTP 429 で拒否し、Retry-After で残りの秒数を示す。
+#[tokio::test(start_paused = true)]
+async fn admin_source_is_locked_out_after_ten_failures_even_with_correct_token() {
+    let (admin, _dir) = admin_with_sources(&[]);
+    let client = from(&admin, "198.51.100.5");
+
+    // 9 回目までは 401 のまま。まだ締め出されていないので正しいトークンは通る
+    fail_times(&client, 9).await;
+    // 10 回目の失敗で締め出しが始まる（この応答自体は 401）
+    fail_times(&client, 1).await;
+
+    let (status, headers) = list_with(&client, Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    let retry_after: u64 = headers["retry-after"].to_str().unwrap().parse().unwrap();
+    // 10 回目の応答は 5 秒の遅延を挟むため、残りは 900 秒より少し短い
+    assert!((890..=900).contains(&retry_after), "{retry_after}");
+
+    // 間違ったトークンでも 429（認証を確かめない）
+    let (status, _) = list_with(&client, Some("wrong-token-wrong-token")).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+}
+
+/// REQ-0083: 締め出しは送信元ごと。ほかの送信元には及ばず、管理画面の
+/// 静的資産を含む待ち受け全体で効く。
+#[tokio::test(start_paused = true)]
+async fn admin_lockout_is_per_source_and_covers_static_assets() {
+    let (admin, _dir) = admin_with_sources(&[]);
+    let attacker = from(&admin, "198.51.100.5");
+    let operator = from(&admin, "198.51.100.6");
+    fail_times(&attacker, 10).await;
+
+    let (status, _, _) = send(&attacker, "GET", "/", None, None).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+
+    let (status, _) = list_with(&operator, Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = send(&operator, "GET", "/", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+/// REQ-0083: 締め出しは 15 分で終わる。
+#[tokio::test(start_paused = true)]
+async fn admin_lockout_ends_after_fifteen_minutes() {
+    let (admin, _dir) = admin_with_sources(&[]);
+    let client = from(&admin, "198.51.100.5");
+    fail_times(&client, 10).await;
+    // 10 回目の応答は 5 秒の遅延を挟むので、締め出しの開始から 5 秒経っている
+    tokio::time::advance(Duration::from_secs(14 * 60 + 54)).await;
+    let (status, _) = list_with(&client, Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "15 分の手前");
+
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let (status, _) = list_with(&client, Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::OK, "15 分を過ぎた");
+
+    // 締め出しが明けた後は数え直し。1 回の失敗で再び締め出さない
+    fail_times(&client, 1).await;
+    let (status, _) = list_with(&client, Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+/// REQ-0083: 5 分より前の失敗は数えない。5 分以内なら積み上がる。
+#[tokio::test(start_paused = true)]
+async fn admin_failures_older_than_five_minutes_do_not_count() {
+    let (admin, _dir) = admin_with_sources(&[]);
+
+    // 5 分より前の 9 回は数えない。続く 9 回を足しても締め出されない
+    let old = from(&admin, "198.51.100.5");
+    fail_times(&old, 9).await;
+    tokio::time::advance(Duration::from_secs(5 * 60)).await;
+    fail_times(&old, 9).await;
+    let (status, _) = list_with(&old, Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // 5 分以内（窓の内側）に分けた 5 回と 5 回は合わせて 10 回になる
+    let recent = from(&admin, "198.51.100.6");
+    fail_times(&recent, 5).await;
+    tokio::time::advance(Duration::from_secs(2 * 60)).await;
+    fail_times(&recent, 5).await;
+    let (status, _) = list_with(&recent, Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+}
+
+async fn timed_failure(router: &axum::Router) -> Duration {
+    let started = Instant::now();
+    let (status, _) = list_with(router, Some("wrong-token-wrong-token")).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    started.elapsed()
+}
+
+fn assert_delay(actual: Duration, expected_ms: u64) {
+    let expected = Duration::from_millis(expected_ms);
+    assert!(
+        actual >= expected && actual < expected + Duration::from_millis(5),
+        "{actual:?} != {expected:?}"
+    );
+}
+
+/// REQ-0084: 失敗への遅延は 0.5 → 1 → 2 → 4 → 5 秒（上限）。
+#[tokio::test(start_paused = true)]
+async fn admin_failure_delay_doubles_up_to_five_seconds() {
+    let (admin, _dir) = admin_with_sources(&[]);
+    let client = from(&admin, "198.51.100.5");
+    for expected_ms in [500, 1000, 2000, 4000, 5000, 5000, 5000, 5000, 5000] {
+        assert_delay(timed_failure(&client).await, expected_ms);
+    }
+}
+
+/// REQ-0084: 連続失敗の回数は、成功した時と、窓（5 分）が過ぎた時に数え直す。
+/// 遅延はほかの送信元の失敗に影響されない。
+#[tokio::test(start_paused = true)]
+async fn admin_failure_counter_resets_on_success_and_after_window() {
+    let (admin, _dir) = admin_with_sources(&[]);
+    let client = from(&admin, "198.51.100.5");
+    let other = from(&admin, "198.51.100.6");
+
+    for expected_ms in [500, 1000, 2000] {
+        assert_delay(timed_failure(&client).await, expected_ms);
+    }
+    // ほかの送信元の失敗は数えない
+    assert_delay(timed_failure(&other).await, 500);
+    // 成功で数え直す
+    let (status, _) = list_with(&client, Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_delay(timed_failure(&client).await, 500);
+    assert_delay(timed_failure(&client).await, 1000);
+
+    // 窓が過ぎても数え直す
+    tokio::time::advance(Duration::from_secs(5 * 60)).await;
+    assert_delay(timed_failure(&client).await, 500);
+}
+
+/// `tracing` の出力を取り込む書き込み先。
+#[derive(Clone, Default)]
+struct LogCapture(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogCapture {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogCapture {
+    type Writer = LogCapture;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// このテストバイナリ全体の記録を 1 か所へ集める。スレッドごとの購読者は、
+/// 並列に動く他のテストの呼び出し箇所の登録と競合して取りこぼすことがある
+/// ため、全体で 1 つだけ入れる。他のテストの記録も混ざるので、使う側は
+/// 自分の送信元アドレスで行を絞ること。
+fn captured_log() -> &'static LogCapture {
+    static CAPTURE: std::sync::OnceLock<LogCapture> = std::sync::OnceLock::new();
+    CAPTURE.get_or_init(|| {
+        let capture = LogCapture::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(capture.clone())
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::set_global_default(subscriber).unwrap();
+        capture
+    })
+}
+
+/// REQ-0085: 認証失敗・締め出しの開始と終了が送信元アドレス付きで記録され、
+/// トークン（示された値を含む）は記録に含まれない。
+#[tokio::test(start_paused = true)]
+async fn admin_failures_and_lockout_are_logged_with_source_but_not_token() {
+    let capture = captured_log();
+
+    let leaked = "leaky-wrong-token-12345";
+    let (admin, _dir) = admin_with_sources(&[]);
+    let client = from(&admin, "203.0.113.7");
+    for _ in 0..10 {
+        let (status, _) = list_with(&client, Some(leaked)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    // 締め出し中は、正しいトークンを示しても記録にその値を残さない
+    let (status, _) = list_with(&client, Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    tokio::time::advance(Duration::from_secs(15 * 60)).await;
+    let (status, _) = list_with(&client, Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    let mine: Vec<&str> = log.lines().filter(|l| l.contains("203.0.113.7")).collect();
+    let has = |text: &str| mine.iter().any(|l| l.contains(text));
+    assert!(has("認証に失敗しました"), "{mine:#?}");
+    assert!(has("締め出しました"), "{mine:#?}");
+    assert!(has("締め出しを終了しました"), "{mine:#?}");
+    // 失敗 10 回分と、開始・終了の記録
+    assert_eq!(mine.len(), 12, "{mine:#?}");
+    assert!(!log.contains(leaked), "{log}");
+    assert!(!log.contains(TOKEN), "{log}");
+}
+
+/// REQ-0085: 締め出しの終了の記録に、実際の終了時刻（何秒前に終わったか）を
+/// 添える。終了は期限後の最初の要求で気づくので、記録の時刻とは異なる。
+#[tokio::test(start_paused = true)]
+async fn admin_lockout_end_log_includes_actual_end_time() {
+    let capture = captured_log();
+    let (admin, _dir) = admin_with_sources(&[]);
+    let client = from(&admin, "203.0.113.77");
+    fail_times(&client, 10).await;
+    // 10 回目の失敗の記録（= 締め出しの開始）の 5 秒の遅延の後。期限の 3 分後に来る
+    tokio::time::advance(Duration::from_secs(15 * 60 - 5 + 180)).await;
+    let (status, _) = list_with(&client, Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    let end: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains("203.0.113.77") && l.contains("締め出しを終了しました"))
+        .collect();
+    assert_eq!(end.len(), 1, "{log}");
+    assert!(end[0].contains("ended_secs_ago=180"), "{}", end[0]);
+}
+
+/// REQ-0085: IPv6 の /64 でまとめて締め出した場合も、終了の記録に締め出しを
+/// 始めた実際の送信元アドレスを含める（グループの表示だけでは足りない）。
+#[tokio::test(start_paused = true)]
+async fn admin_lockout_end_log_includes_real_ipv6_source_address() {
+    let capture = captured_log();
+    let (admin, _dir) = admin_with_sources(&[]);
+    // 10 回目（締め出しを始める失敗）は ::123。それ以前は同じ /64 の別アドレス。
+    let others = from(&admin, "2001:db8:1:2::1");
+    fail_times(&others, 9).await;
+    let trigger = from(&admin, "2001:db8:1:2::123");
+    fail_times(&trigger, 1).await;
+    tokio::time::advance(Duration::from_secs(15 * 60)).await;
+    // 終了に気づくのは、同じ /64 の別アドレスの最初の要求
+    let (status, _) = list_with(&from(&admin, "2001:db8:1:2::999"), Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    let end: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains("2001:db8:1:2::/64") && l.contains("締め出しを終了しました"))
+        .collect();
+    assert_eq!(end.len(), 1, "{log}");
+    assert!(end[0].contains("2001:db8:1:2::123"), "{}", end[0]);
+    assert!(!end[0].contains("2001:db8:1:2::999"), "{}", end[0]);
+}
+
+/// REQ-0086: 許可範囲の外の送信元は、認証より前に HTTP 403 で拒否する
+/// （正しいトークンでも、静的資産でも、送信元が分からない要求でも）。
+#[tokio::test(start_paused = true)]
+async fn admin_source_outside_allowed_range_is_forbidden_before_auth() {
+    let (admin, _dir) = admin_with_sources(&["10.0.0.0/8", "::1/128"]);
+    let outside = from(&admin, "192.0.2.1");
+
+    let (status, _) = list_with(&outside, Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // トークンが無くても 401 ではなく 403（認証の成否を見せない）
+    let (status, _) = list_with(&outside, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = send(&outside, "GET", "/", None, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // 範囲の外は IPv6 でも
+    let (status, _) = list_with(&from(&admin, "::2"), Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // 送信元が分からない要求は、範囲内と確かめられないので通さない
+    let (status, _) = list_with(&admin, Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+/// REQ-0086: 範囲の中の送信元は認証へ進む。範囲が未設定なら、どの送信元も
+/// 制限しない。
+#[tokio::test(start_paused = true)]
+async fn admin_source_inside_allowed_range_passes_and_unset_allows_all() {
+    let (admin, _dir) = admin_with_sources(&["10.0.0.0/8", "::1/128"]);
+    let (status, _) = list_with(&from(&admin, "10.1.2.3"), Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = list_with(&from(&admin, "10.1.2.3"), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = list_with(&from(&admin, "::1"), Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (open, _dir) = admin_with_sources(&[]);
+    for ip in ["192.0.2.1", "10.1.2.3", "2001:db8::1"] {
+        let (status, _) = list_with(&from(&open, ip), Some(TOKEN)).await;
+        assert_eq!(status, StatusCode::OK, "{ip}");
+    }
+}
+
+/// REQ-0086: CIDR として解釈できない値は、起動（設定の読み込み）を失敗させる。
+/// トークンが無くても同じ。
+#[test]
+fn admin_invalid_allowed_source_fails_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    for bad in ["10.0.0.0/33", "10.0.0.0", "not-an-address/8", ""] {
+        let result = Config::load(&write_config(
+            dir.path(),
+            &format!(
+                "[admin]\ntoken = \"{TOKEN}\"\nallowed_sources = [\"10.0.0.0/8\", \"{bad}\"]\n"
+            ),
+        ));
+        assert!(
+            matches!(result, Err(ConfigError::InvalidAllowedSource(_))),
+            "{bad}"
+        );
+    }
+    let result = Config::load(&write_config(
+        dir.path(),
+        "[admin]\nallowed_sources = [\"10.0.0.0/33\"]\n",
+    ));
+    assert!(matches!(result, Err(ConfigError::InvalidAllowedSource(_))));
+
+    let ok = Config::load(&write_config(
+        dir.path(),
+        &format!("[admin]\ntoken = \"{TOKEN}\"\nallowed_sources = [\"10.0.0.0/8\", \"::1/128\"]\n"),
+    ))
+    .unwrap();
+    assert_eq!(ok.admin.unwrap().allowed_sources.len(), 2);
+}
+
+/// REQ-0083: 認証の成功は、締め出しの窓（5 分で 10 回）の失敗を消さない。
+/// 成功を挟んでも、窓の中の失敗は積み上がる。
+#[tokio::test(start_paused = true)]
+async fn admin_success_does_not_clear_lockout_window() {
+    let (admin, _dir) = admin_with_sources(&[]);
+    let client = from(&admin, "198.51.100.5");
+
+    fail_times(&client, 9).await;
+    let (status, _) = list_with(&client, Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::OK, "成功は通る");
+    // 10 回目の失敗（窓の中では 9 回 + 1 回）で締め出される
+    fail_times(&client, 1).await;
+    let (status, _) = list_with(&client, Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+}
+
+/// REQ-0084: 連続失敗の回数は「最後の失敗から 5 分」で数え直す。失敗が
+/// 0 分・4 分・8 分に起きた時、3 回目は窓（5 分）から 0 分の失敗が外れていても
+/// 連続しているので 2 秒。最後の失敗から 5 分が経てば 0.5 秒へ戻る。
+#[tokio::test(start_paused = true)]
+async fn admin_failure_delay_counts_from_last_failure_not_from_window() {
+    let (admin, _dir) = admin_with_sources(&[]);
+    let client = from(&admin, "198.51.100.5");
+    let start = Instant::now();
+
+    assert_delay(timed_failure(&client).await, 500); // 0 分
+    tokio::time::advance(Duration::from_secs(4 * 60) - start.elapsed()).await;
+    assert_delay(timed_failure(&client).await, 1000); // 4 分
+    tokio::time::advance(Duration::from_secs(8 * 60) - start.elapsed()).await;
+    assert_delay(timed_failure(&client).await, 2000); // 8 分
+
+    // 最後の失敗（8 分）の記録の 5 分後。ちょうどで数え直す
+    let last_failure = start + Duration::from_secs(8 * 60);
+    tokio::time::advance(Duration::from_secs(5 * 60) - last_failure.elapsed()).await;
+    assert_delay(timed_failure(&client).await, 500);
+}
+
+/// REQ-0083: 締め出し中の失敗は数えず、締め出しの期間を延ばさない
+/// （判定の後に締め出された並行要求は 429 になり、待たされない）。
+#[tokio::test(start_paused = true)]
+async fn admin_failure_during_lockout_does_not_extend_it() {
+    use oci_cache::server::admin_guard::{AdminGuard, Admission, FailureOutcome};
+    let guard = AdminGuard::new(Vec::new(), 64);
+    let ip = Some("198.51.100.5".parse().unwrap());
+    for _ in 0..10 {
+        assert!(matches!(
+            guard.record_failure(ip, "/admin/api/denylist"),
+            FailureOutcome::Delay(_)
+        ));
+    }
+    tokio::time::advance(Duration::from_secs(14 * 60)).await;
+    // 締め出し中に記録に来た失敗は 429 側へ回り、期間は変わらない
+    assert!(matches!(
+        guard.record_failure(ip, "/admin/api/denylist"),
+        FailureOutcome::LockedOut { .. }
+    ));
+    tokio::time::advance(Duration::from_secs(61)).await;
+    assert!(matches!(guard.admit(ip), Admission::Allowed));
+}
+
+/// 実際の待ち受け（`serve`。`main` と同じ経路）で、接続の相手アドレスが
+/// 管理用待ち受けへ届くこと（`ConnectInfo` の結線）を確かめる。
+/// 許可範囲（REQ-0086）と締め出し（REQ-0083）が、実接続の送信元 127.0.0.1 で効く。
+///
+/// 実接続では一時停止した時計が接続の待ちの間に進み、窓（5 分）を越えて
+/// しまうので、時計は止めない。失敗への遅延（合計 約 40 秒）は、失敗を並行して
+/// 送って約 5 秒に収める（失敗の記録は待つ前に済むため）。
+#[tokio::test]
+async fn admin_listener_sees_real_peer_address_over_a_socket() {
+    async fn spawn(sources: &[&str]) -> (String, TempDir) {
+        let (router, dir) = admin_with_sources(sources);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(oci_cache::server::serve(listener, None, router));
+        (url, dir)
+    }
+    async fn get(url: String, token: &'static str) -> u16 {
+        reqwest::Client::new()
+            .get(format!("{url}/admin/api/denylist"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16()
+    }
+
+    // 許可範囲の外（10.0.0.0/8）なら、接続元 127.0.0.1 は 403
+    let (outside, _d1) = spawn(&["10.0.0.0/8"]).await;
+    assert_eq!(get(outside, TOKEN).await, 403);
+
+    // 許可範囲の中（127.0.0.0/8）なら認証へ進み、失敗が 127.0.0.1 に数えられる
+    let (inside, _d2) = spawn(&["127.0.0.0/8"]).await;
+    assert_eq!(get(inside.clone(), TOKEN).await, 200);
+    let failures: Vec<_> = (0..10)
+        .map(|_| tokio::spawn(get(inside.clone(), "wrong-token-wrong-token")))
+        .collect();
+    for failure in failures {
+        assert_eq!(failure.await.unwrap(), 401);
+    }
+    assert_eq!(get(inside, TOKEN).await, 429);
+}
+
+/// REQ-0083: IPv6 は既定で上位 64 ビットが同じ送信元をまとめて数える。同じ /64 の
+/// 10 個の別アドレスで失敗を分散しても、その /64 の別のアドレスは締め出される。
+/// 別の /64 は巻き込まない。
+#[tokio::test(start_paused = true)]
+async fn admin_ipv6_failures_are_grouped_by_prefix() {
+    let (admin, _dir) = admin_with_prefix(&[], 64);
+    for i in 1..=10 {
+        let client = from(&admin, &format!("2001:db8:1:2::{i:x}"));
+        let (status, _) = list_with(&client, Some("wrong-token-wrong-token")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{i} 回目");
+    }
+    // 11 個目の別アドレス（正しいトークンでも）は同じ /64 なので 429
+    let (status, _) = list_with(&from(&admin, "2001:db8:1:2:ffff::1"), Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    // 別の /64 は影響を受けない
+    let (status, _) = list_with(&from(&admin, "2001:db8:1:3::1"), Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+/// REQ-0083: `ipv6_prefix = 128` ならアドレスごとに数える。同じ回転で締め出されない。
+#[tokio::test(start_paused = true)]
+async fn admin_ipv6_prefix_128_does_not_group_addresses() {
+    let (admin, _dir) = admin_with_prefix(&[], 128);
+    for i in 1..=10 {
+        let client = from(&admin, &format!("2001:db8:1:2::{i:x}"));
+        let (status, _) = list_with(&client, Some("wrong-token-wrong-token")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{i} 回目");
+    }
+    let (status, _) = list_with(&from(&admin, "2001:db8:1:2::ff"), Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+/// REQ-0083: IPv4 はアドレスごと。同じ /24 の別アドレスはまとめない。
+#[tokio::test(start_paused = true)]
+async fn admin_ipv4_addresses_are_not_grouped() {
+    let (admin, _dir) = admin_with_prefix(&[], 64);
+    for i in 1..=10 {
+        let client = from(&admin, &format!("198.51.100.{i}"));
+        let (status, _) = list_with(&client, Some("wrong-token-wrong-token")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{i} 回目");
+    }
+    let (status, _) = list_with(&from(&admin, "198.51.100.200"), Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+/// REQ-0083: IPv4 射影の IPv6 アドレス（`::ffff:10.0.0.1`）は IPv4 の
+/// `10.0.0.1` と同じ送信元として数える（両方のアドレス族で待ち受ける環境で
+/// 同じ利用者が 2 つの形で見える。形を替えて締め出しを避けられない）。
+#[tokio::test(start_paused = true)]
+async fn admin_ipv4_mapped_ipv6_is_counted_with_the_ipv4_address() {
+    let (admin, _dir) = admin_with_prefix(&[], 64);
+    let mapped = from(&admin, "::ffff:10.0.0.1");
+    let plain = from(&admin, "10.0.0.1");
+    for _ in 0..5 {
+        fail_times(&mapped, 1).await;
+        fail_times(&plain, 1).await;
+    }
+    // 合わせて 10 回。どちらの形でも、正しいトークンで 429
+    let (status, _) = list_with(&mapped, Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    let (status, _) = list_with(&plain, Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    // 別の IPv4 アドレスは巻き込まない
+    let (status, _) = list_with(&from(&admin, "10.0.0.2"), Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+/// REQ-0083: `admit` を通った後、成功の記録の前に別の要求の失敗で締め出しが
+/// 始まった並行要求は、正しいトークンでも通さない（通すと、締め出しの後に
+/// 応答の差から推測の成否が分かる）。ミドルウェアが使う守りの API を、
+/// その順序（admit → 10 回目の失敗 → record_success）で呼んで確かめる。
+#[tokio::test(start_paused = true)]
+async fn admin_success_after_lockout_began_is_rejected() {
+    use oci_cache::server::admin_guard::{AdminGuard, Admission, FailureOutcome, SuccessOutcome};
+    let guard = AdminGuard::new(Vec::new(), 64);
+    let ip = Some("198.51.100.5".parse().unwrap());
+    // 並行要求 A は締め出しの前に admit を通る
+    assert!(matches!(guard.admit(ip), Admission::Allowed));
+    for _ in 0..10 {
+        assert!(matches!(
+            guard.record_failure(ip, "/admin/api/denylist"),
+            FailureOutcome::Delay(_)
+        ));
+    }
+    // A が正しいトークンで成功を記録しに来た時は、締め出し中として拒否する
+    match guard.record_success(ip) {
+        SuccessOutcome::LockedOut { retry_after_secs } => {
+            assert!(
+                (899..=900).contains(&retry_after_secs),
+                "{retry_after_secs}"
+            );
+        }
+        SuccessOutcome::Ok => panic!("締め出しの後の成功を通した"),
+    }
+    // 別の送信元は影響を受けない。締め出しが明ければ通る
+    assert_eq!(
+        guard.record_success(Some("198.51.100.6".parse().unwrap())),
+        SuccessOutcome::Ok
+    );
+    tokio::time::advance(Duration::from_secs(15 * 60 + 1)).await;
+    assert_eq!(guard.record_success(ip), SuccessOutcome::Ok);
+}
+
+/// REQ-0084: 連続失敗の遅延も同じ /64 で共有する。別アドレスの 2 回目の失敗は 1 秒。
+#[tokio::test(start_paused = true)]
+async fn admin_failure_delay_is_shared_within_an_ipv6_prefix() {
+    let (admin, _dir) = admin_with_prefix(&[], 64);
+    assert_delay(timed_failure(&from(&admin, "2001:db8:1:2::1")).await, 500);
+    assert_delay(timed_failure(&from(&admin, "2001:db8:1:2::2")).await, 1000);
+    // 別の /64 は 1 回目から数える
+    assert_delay(timed_failure(&from(&admin, "2001:db8:1:3::1")).await, 500);
+}
+
+/// REQ-0083: `[admin] ipv6_prefix` は 48〜128（既定 64）。範囲外は起動を失敗させる。
+#[test]
+fn admin_ipv6_prefix_config_is_validated() {
+    let dir = tempfile::tempdir().unwrap();
+    let load = |extra: &str| {
+        Config::load(&write_config(
+            dir.path(),
+            &format!("[admin]\ntoken = \"{TOKEN}\"\n{extra}\n"),
+        ))
+    };
+    assert_eq!(load("").unwrap().admin.unwrap().ipv6_prefix, 64);
+    for ok in [48u8, 64, 128] {
+        let config = load(&format!("ipv6_prefix = {ok}")).unwrap();
+        assert_eq!(config.admin.unwrap().ipv6_prefix, ok);
+    }
+    for bad in ["47", "129", "0", "-1", "256"] {
+        assert!(
+            matches!(
+                load(&format!("ipv6_prefix = {bad}")),
+                Err(ConfigError::InvalidIpv6Prefix(_))
+            ),
+            "{bad}"
+        );
+    }
+}

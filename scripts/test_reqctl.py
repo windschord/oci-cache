@@ -26,6 +26,7 @@ fn raw_string_with_brace() {
 fn via_helper() { make_app(); }
 fn via_comment_helper() { /* make_app() */ }
 fn admin_only() { let a = build_admin_router(s); }
+fn admin_with_sources() { let a = build_admin_router_with_sources(s, t, v); }
 fn lifetime<'a>(x: &'a str) { let c = '}'; let d = '\n'; }
 mod t {
     pub(crate) async fn nested() { build_router(s); }
@@ -42,6 +43,7 @@ EXPECTED = {
     "via_helper": True,               # 補助関数経由
     "via_comment_helper": False,      # コメント中の補助関数呼び出しは数えない
     "admin_only": True,               # 管理用の待ち受けも経路に数える
+    "admin_with_sources": True,       # 送信元の許可範囲つきの管理用ルータも数える
     "lifetime": False,                # ライフタイムと文字リテラル `'}'` を取り違えない
     "nested": True,                   # 字下げされた pub(crate) async fn
     "after_oneliner": False,

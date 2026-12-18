@@ -7,6 +7,10 @@
 //! `Authorization: Bearer` で示した要求だけを通す（REQ-0064）。静的資産
 //! （管理画面）は認証なしで配信する。画面自体に秘密は無く、操作の際に
 //! 運用者が入力したトークンを `/admin/api/*` へ付けて送るため。
+//!
+//! 待ち受け全体（静的資産を含む）に、送信元の許可範囲（REQ-0086）と
+//! 締め出し（REQ-0083）を適用する。認証の失敗への遅延と記録は
+//! REQ-0084 / 0085（`admin_guard`）。
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -20,6 +24,9 @@ use axum::{Json, Router as AxumRouter};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
+use super::admin_guard::{
+    source_of, AdminGuard, Admission, Cidr, FailureOutcome, SuccessOutcome, DEFAULT_IPV6_PREFIX,
+};
 use super::AppState;
 use crate::storage::{validate_value, DenyError, DenyKind};
 
@@ -29,14 +36,31 @@ struct AdminState {
     /// 平文のトークンを要求の処理の間じゅう持ち回らないために、ハッシュ
     /// にしてから照合する。
     token_hash: [u8; 32],
+    guard: AdminGuard,
 }
 
 /// 管理用待ち受けのルーターを作る。`token` は呼び出し側（`Config::load`）が
-/// 最小長を検証済みであること（REQ-0067）。
+/// 最小長を検証済みであること（REQ-0067）。送信元は制限しない。
 pub fn build_admin_router(state: Arc<AppState>, token: &str) -> AxumRouter {
+    build_admin_router_with_sources(state, token, Vec::new(), DEFAULT_IPV6_PREFIX)
+}
+
+/// `build_admin_router` に、許可する送信元の範囲（REQ-0086）を足したもの。
+/// `allowed_sources` が空なら送信元で制限しない。送信元は接続の相手アドレス
+/// （`ConnectInfo<SocketAddr>`）で判定するため、待ち受けは
+/// `into_make_service_with_connect_info::<SocketAddr>()` で動かすこと。
+/// `ipv6_prefix` は、失敗の計数と締め出しで IPv6 の送信元をまとめる接頭辞長
+/// （REQ-0083 / 0084。既定 [`DEFAULT_IPV6_PREFIX`]）。
+pub fn build_admin_router_with_sources(
+    state: Arc<AppState>,
+    token: &str,
+    allowed_sources: Vec<Cidr>,
+    ipv6_prefix: u8,
+) -> AxumRouter {
     let admin = Arc::new(AdminState {
         app: state,
         token_hash: Sha256::digest(token.as_bytes()).into(),
+        guard: AdminGuard::new(allowed_sources, ipv6_prefix),
     });
     let api = AxumRouter::new()
         .route(
@@ -47,8 +71,30 @@ pub fn build_admin_router(state: Arc<AppState>, token: &str) -> AxumRouter {
         )
         .route("/admin/api/images", get(list_images))
         .route_layer(middleware::from_fn_with_state(admin.clone(), require_token))
-        .with_state(admin);
+        .with_state(admin.clone());
+    // `layer` は fallback（静的資産）も包む。許可範囲と締め出しは待ち受け全体に
+    // 効かせる（認証の失敗を数えるのは `/admin/api/*` だけ）。
     api.fallback(get(crate::ui::serve_admin_asset))
+        .layer(middleware::from_fn_with_state(admin, admit_source))
+}
+
+/// REQ-0086 → REQ-0083: 認証より前に、送信元の許可範囲と締め出しを判定する。
+async fn admit_source(
+    State(admin): State<Arc<AdminState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    match admin.guard.admit(source_of(&request)) {
+        Admission::Allowed => next.run(request).await,
+        Admission::Forbidden => (
+            StatusCode::FORBIDDEN,
+            Json(
+                serde_json::json!({"error": "この送信元アドレスからは管理用待ち受けを使えません"}),
+            ),
+        )
+            .into_response(),
+        Admission::LockedOut { retry_after_secs } => locked_out_response(retry_after_secs),
+    }
 }
 
 /// REQ-0064: `Authorization: Bearer <token>` が設定されたトークンと一致する
@@ -70,22 +116,40 @@ async fn require_token(
         let hash: [u8; 32] = Sha256::digest(token.as_bytes()).into();
         constant_time_eq(&hash, &admin.token_hash)
     });
+    let source = source_of(&request);
     if authorized {
-        next.run(request).await
+        // `admit` の後に別の要求の失敗で締め出しが始まっていたら、正しい
+        // トークンでも通さない（REQ-0083。応答の差から推測の成否が分かるため）。
+        match admin.guard.record_success(source) {
+            SuccessOutcome::Ok => next.run(request).await,
+            SuccessOutcome::LockedOut { retry_after_secs } => locked_out_response(retry_after_secs),
+        }
     } else {
-        // 総当たりの兆候を運用者が追えるよう、失敗を記録する（トークンの値は
-        // 記録しない）。
-        tracing::warn!(
-            path = %request.uri().path(),
-            "管理用待ち受けで認証に失敗しました"
-        );
-        (
-            StatusCode::UNAUTHORIZED,
-            [(header::WWW_AUTHENTICATE, "Bearer realm=\"oci-cache-admin\"")],
-            Json(serde_json::json!({"error": "管理用トークンが必要です"})),
-        )
-            .into_response()
+        // 失敗を数えて記録し（REQ-0083 / 0085。トークンの値は記録しない）、
+        // 連続失敗に応じて待ってから返す（REQ-0084）。待つ間はロックを持たない。
+        match admin.guard.record_failure(source, request.uri().path()) {
+            FailureOutcome::Delay(delay) => {
+                tokio::time::sleep(delay).await;
+                (
+                    StatusCode::UNAUTHORIZED,
+                    [(header::WWW_AUTHENTICATE, "Bearer realm=\"oci-cache-admin\"")],
+                    Json(serde_json::json!({"error": "管理用トークンが必要です"})),
+                )
+                    .into_response()
+            }
+            // 判定の後に締め出された並行要求。待たせず 429 で返す。
+            FailureOutcome::LockedOut { retry_after_secs } => locked_out_response(retry_after_secs),
+        }
     }
+}
+
+fn locked_out_response(retry_after_secs: u64) -> Response {
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        [(header::RETRY_AFTER, retry_after_secs.to_string())],
+        Json(serde_json::json!({"error": "認証の失敗が続いたため、しばらく受け付けません"})),
+    )
+        .into_response()
 }
 
 /// 同じ長さの 2 つのバイト列を、先頭からの不一致の位置に実行時間が

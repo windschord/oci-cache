@@ -359,3 +359,143 @@ requirements:
         ref: e2e/tests/admin.spec.js::直接登録したダイジェストの解除では、タグ由来の拒否が続くことを確認文で知らせる
       - kind: e2e
         ref: e2e/tests/admin.spec.js::直接登録だけのダイジェストの解除には、タグ由来の注記が付かない
+
+  - id: REQ-0083
+    title: 認証失敗が続いた送信元の締め出し
+    statement: 管理用待ち受けで、同じ送信元（IPv4 はアドレスごと、IPv6 は既定で上位 64 ビットが同じものを同じ送信元とし、設定で 48〜128 ビットに変えられる）からの認証失敗が 5 分以内に 10 回に達した時、システムはその送信元からの管理用待ち受けへの要求を 15 分間、認証を確かめずに HTTP 429 Too Many Requests で拒否し、Retry-After ヘッダで残りの秒数を示さなければならない
+    type: functional
+    status: active
+    priority: should
+    stories: [US-007]
+    depends_on: [REQ-0064]
+    terms: [管理用待ち受け, 管理用トークン]
+    tags: [security]
+    design_refs: [https://github.com/windschord/oci-cache/pull/46]
+    rationale:
+      why: トークンの最小長（REQ-0067）だけでは、到達できる送信元が時間をかけて推測を続けることを止められない。失敗が続いた送信元を一定期間止めれば、試行の回数に上限が付き、推測による突破が現実的でなくなる。締め出し中は認証を確かめないので、正しいトークンを持つ要求でも通らない。確かめると、締め出し中の応答の差から推測の成否が分かるため
+      source: 2026-12-18 運用者の指示（Issue 23 L6。5 分で 10 回なら 15 分、で承認）、2026-12-18 運用者の指示（IPv6 は /64 を既定に設定で変更可）
+      decided_at: 2026-12-18
+      alternatives_rejected:
+        - 失敗のたびに待たせるだけで締め出さない方式（並列の要求で試行の回数を稼げる）
+        - 締め出しの期間を失敗の回数に応じて延ばす方式（運用者が状態を把握しにくい）
+        - ヘッダの転送元（X-Forwarded-For）で送信元を判定する方式（要求の送り手が書き換えられる）
+        - IPv6 をアドレス全体（/128）で区別する方式（/64 を持つ攻撃者がアドレスを替えて締め出しを避けられる）
+    verification:
+      - kind: server-test
+        ref: tests/access.rs::admin_source_is_locked_out_after_ten_failures_even_with_correct_token
+      - kind: server-test
+        ref: tests/access.rs::admin_lockout_is_per_source_and_covers_static_assets
+      - kind: server-test
+        ref: tests/access.rs::admin_lockout_ends_after_fifteen_minutes
+      - kind: server-test
+        ref: tests/access.rs::admin_failures_older_than_five_minutes_do_not_count
+      - kind: server-test
+        ref: tests/access.rs::admin_success_does_not_clear_lockout_window
+      - kind: test
+        ref: tests/access.rs::admin_failure_during_lockout_does_not_extend_it
+      - kind: server-test
+        ref: tests/access.rs::admin_listener_sees_real_peer_address_over_a_socket
+      - kind: server-test
+        ref: tests/access.rs::admin_ipv6_failures_are_grouped_by_prefix
+      - kind: server-test
+        ref: tests/access.rs::admin_ipv6_prefix_128_does_not_group_addresses
+      - kind: server-test
+        ref: tests/access.rs::admin_ipv4_addresses_are_not_grouped
+      - kind: test
+        ref: tests/access.rs::admin_ipv6_prefix_config_is_validated
+      - kind: server-test
+        ref: tests/access.rs::admin_ipv4_mapped_ipv6_is_counted_with_the_ipv4_address
+      - kind: test
+        ref: tests/access.rs::admin_success_after_lockout_began_is_rejected
+      - kind: test
+        ref: src/server/admin_guard.rs::make_room_drops_expired_entries_first
+      - kind: test
+        ref: src/server/admin_guard.rs::make_room_evicts_oldest_non_locked_and_keeps_locked
+      - kind: test
+        ref: src/server/admin_guard.rs::make_room_evicts_locked_entries_last
+      - kind: test
+        ref: src/server/admin_guard.rs::guard_keeps_locked_source_when_table_is_full
+      - kind: test
+        ref: src/server/admin_guard.rs::forbidden_log_throttle_groups_by_source_key
+      - kind: test
+        ref: src/server/admin_guard.rs::forbidden_log_when_full_skips_new_keys_until_prune_is_due
+
+  - id: REQ-0084
+    title: 認証失敗への遅延
+    statement: 認証に失敗した要求に対し、システムはその送信元（REQ-0083 と同じ単位）の連続失敗の回数に応じて 0.5 秒から倍々に延ばし、上限を 5 秒として待ってから HTTP 401 Unauthorized を返さなければならない（1 回目 0.5 秒、2 回目 1 秒、3 回目 2 秒、4 回目 4 秒、5 回目以降 5 秒）。連続失敗の回数は、認証に成功した時、または最後の失敗から 5 分が経った時に数え直す
+    type: quality
+    status: active
+    priority: should
+    stories: [US-007]
+    depends_on: [REQ-0064, REQ-0083]
+    terms: [管理用待ち受け, 管理用トークン]
+    tags: [security]
+    design_refs: [https://github.com/windschord/oci-cache/pull/46]
+    rationale:
+      why: 失敗に待ちを付ければ、締め出しに至るまでの試行も遅くなり、推測の速度そのものを下げられる。回数に応じて延ばすのは、1 回の打ち間違いには短い待ちで済ませ、続く失敗にだけ重い待ちを課すため。数え直すのは、正しい運用者が一度の失敗の後もずっと待たされないようにするため
+      source: 2026-12-18 運用者の指示（Issue 23 L6。失敗時の遅延は回数に応じて延ばす、で承認）
+      decided_at: 2026-12-18
+      alternatives_rejected:
+        - 失敗のたびに一定の待ちを入れる方式（打ち間違い 1 回の負担と総当たりの抑止が両立しない）
+        - 待ちを入れない方式（締め出しまでの試行が最速で進む）
+    verification:
+      - kind: server-test
+        ref: tests/access.rs::admin_failure_delay_doubles_up_to_five_seconds
+      - kind: server-test
+        ref: tests/access.rs::admin_failure_counter_resets_on_success_and_after_window
+      - kind: server-test
+        ref: tests/access.rs::admin_failure_delay_counts_from_last_failure_not_from_window
+      - kind: server-test
+        ref: tests/access.rs::admin_failure_delay_is_shared_within_an_ipv6_prefix
+
+  - id: REQ-0085
+    title: 認証失敗と締め出しの記録
+    statement: システムは管理用待ち受けでの認証失敗、締め出しの開始と終了を、送信元アドレスを含めて記録しなければならない。記録にトークンの値（要求が示した値を含む）を含めてはならない
+    type: functional
+    status: active
+    priority: should
+    stories: [US-007]
+    depends_on: [REQ-0064, REQ-0083]
+    terms: [管理用待ち受け, 管理用トークン]
+    tags: [security]
+    design_refs: [https://github.com/windschord/oci-cache/pull/46]
+    rationale:
+      why: 総当たりの兆候を運用者が追うには、どの送信元がいつ失敗し、いつ締め出されたかが残っている必要がある。トークンの値を記録に残すと、記録を読める者がトークンまたはその手がかりを得るため、示された値も含めて残さない（打ち間違いが本物のトークンに近いことがある）
+      source: 2026-12-18 運用者の指示（Issue 23 L6）
+      decided_at: 2026-12-18
+    verification:
+      - kind: server-test
+        ref: tests/access.rs::admin_failures_and_lockout_are_logged_with_source_but_not_token
+      - kind: server-test
+        ref: tests/access.rs::admin_lockout_end_log_includes_actual_end_time
+      - kind: server-test
+        ref: tests/access.rs::admin_lockout_end_log_includes_real_ipv6_source_address
+
+  - id: REQ-0086
+    title: 管理用待ち受けの送信元の制限
+    statement: 管理用の許可する送信元アドレスの範囲（CIDR）が設定されている時、システムは範囲の外の送信元からの管理用待ち受けへの要求を、認証より前に HTTP 403 Forbidden で拒否しなければならない。設定されていない時は、送信元で制限してはならない。CIDR として解釈できない値が設定されている時は、起動を失敗させなければならない
+    type: constraint
+    status: active
+    priority: should
+    stories: [US-007]
+    depends_on: [REQ-0063, REQ-0064]
+    terms: [管理用待ち受け, 管理用トークン]
+    tags: [security]
+    design_refs: [https://github.com/windschord/oci-cache/pull/46]
+    rationale:
+      why: 管理用待ち受けの宛先をループバック以外へ広げた場合でも、操作できる送信元を運用者の端末の範囲に絞れれば、トークンが漏れた場合や推測を試される場合の到達範囲が狭まる。認証より前に拒否するので、範囲外の送信元には、トークンの有無による応答の差も見せない。設定の誤り（打ち間違い）を黙って無視すると、制限したつもりで開いたままになるため、起動を失敗させる
+      source: 2026-12-18 運用者の指示（Issue 23 L6）
+      decided_at: 2026-12-18
+      alternatives_rejected:
+        - 範囲の外にも認証を求めて通す方式（範囲を設ける意味が薄れ、到達範囲が狭まらない）
+        - ヘッダの転送元（X-Forwarded-For）で送信元を判定する方式（要求の送り手が書き換えられる）
+        - 不正な値を警告して無視する方式（制限したつもりで開いたままになる）
+    verification:
+      - kind: server-test
+        ref: tests/access.rs::admin_source_outside_allowed_range_is_forbidden_before_auth
+      - kind: server-test
+        ref: tests/access.rs::admin_source_inside_allowed_range_passes_and_unset_allows_all
+      - kind: server-test
+        ref: tests/access.rs::admin_listener_sees_real_peer_address_over_a_socket
+      - kind: test
+        ref: tests/access.rs::admin_invalid_allowed_source_fails_startup

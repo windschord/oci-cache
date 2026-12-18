@@ -24,6 +24,29 @@ pub async fn serve_tls_on(
     listener.set_nonblocking(true)?;
     let config = RustlsConfig::from_pem_file(cert_path, key_path).await?;
     axum_server::tls_rustls::from_tcp_rustls(listener, config)?
-        .serve(app.into_make_service())
+        .serve(app.into_make_service_with_connect_info::<std::net::SocketAddr>())
         .await
+}
+
+/// `listener` で `app` を配信する。TLS が設定されていれば TLS で
+/// 待ち受ける（REQ-0054）。
+pub async fn serve(
+    listener: std::net::TcpListener,
+    tls: Option<(std::path::PathBuf, std::path::PathBuf)>,
+    app: axum::Router,
+) -> std::io::Result<()> {
+    match tls {
+        Some((cert, key)) => serve_tls_on(listener, cert, key, app).await,
+        None => {
+            listener.set_nonblocking(true)?;
+            let listener = tokio::net::TcpListener::from_std(listener)?;
+            // 管理用待ち受けが送信元アドレスで制限・締め出しするため、接続の
+            // 相手アドレスを要求へ載せる（REQ-0083 / 0086）。
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+        }
+    }
 }

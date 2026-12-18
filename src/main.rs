@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use oci_cache::config::Config;
-use oci_cache::server::{build_admin_router, build_router_shared, serve_tls_on, AppState};
+use oci_cache::server::{build_admin_router_with_sources, build_router_shared, serve, AppState};
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -133,7 +133,12 @@ async fn run(config: Config) -> std::io::Result<()> {
                 listen = %admin_config.listen,
                 "oci-cache: 管理用待ち受けを開始します"
             );
-            let admin_app = build_admin_router(state.clone(), &admin_config.token);
+            let admin_app = build_admin_router_with_sources(
+                state.clone(),
+                &admin_config.token,
+                admin_config.allowed_sources.clone(),
+                admin_config.ipv6_prefix,
+            );
             Some((admin_listener, admin_app))
         }
         None => {
@@ -194,23 +199,6 @@ async fn shutdown_signal() {
     tokio::select! {
         () = ctrl_c => {}
         () = terminate => {}
-    }
-}
-
-/// `listener` で `app` を配信する。TLS が設定されていれば TLS で
-/// 待ち受ける（REQ-0054）。
-async fn serve(
-    listener: TcpListener,
-    tls: Option<(PathBuf, PathBuf)>,
-    app: axum::Router,
-) -> std::io::Result<()> {
-    match tls {
-        Some((cert, key)) => serve_tls_on(listener, cert, key, app).await,
-        None => {
-            listener.set_nonblocking(true)?;
-            let listener = tokio::net::TcpListener::from_std(listener)?;
-            axum::serve(listener, app.into_make_service()).await
-        }
     }
 }
 
