@@ -18,9 +18,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use oci_cache::config::Config;
-use oci_cache::server::{
-    build_admin_router_with_sources, build_router_shared, serve_tls_on, AppState,
-};
+use oci_cache::server::{build_admin_router_with_sources, build_router_shared, serve, AppState};
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -191,29 +189,6 @@ async fn shutdown_signal() {
     tokio::select! {
         () = ctrl_c => {}
         () = terminate => {}
-    }
-}
-
-/// `listener` で `app` を配信する。TLS が設定されていれば TLS で
-/// 待ち受ける（REQ-0054）。
-async fn serve(
-    listener: TcpListener,
-    tls: Option<(PathBuf, PathBuf)>,
-    app: axum::Router,
-) -> std::io::Result<()> {
-    match tls {
-        Some((cert, key)) => serve_tls_on(listener, cert, key, app).await,
-        None => {
-            listener.set_nonblocking(true)?;
-            let listener = tokio::net::TcpListener::from_std(listener)?;
-            // 管理用待ち受けが送信元アドレスで制限・締め出しするため、接続の
-            // 相手アドレスを要求へ載せる（REQ-0083 / 0086）。
-            axum::serve(
-                listener,
-                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-            )
-            .await
-        }
     }
 }
 

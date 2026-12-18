@@ -20,7 +20,7 @@
 //! # 状態と主記憶
 //!
 //! 送信元ごとの状態は `Mutex<HashMap>` に持つ。ロックは判定と更新の間だけ
-//! 持ち、待機（`sleep`）の間は保持しない。件数は [`MAX_TRACKED_SOURCES`]
+//! 持ち、待機（`sleep`）と記録（`tracing`）の間は保持しない。件数は [`MAX_TRACKED_SOURCES`]
 //! （10,000）で頭打ちにする。超えそうな時は、期限切れの項目を捨て、
 //! それでも足りなければ締め出し中でないもののうち最後の活動が最も古い項目を
 //! 捨てる。
@@ -28,7 +28,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use axum::extract::connect_info::{ConnectInfo, MockConnectInfo};
@@ -49,6 +49,8 @@ pub const MAX_DELAY: Duration = Duration::from_secs(5);
 pub const MAX_TRACKED_SOURCES: usize = 10_000;
 /// 期限切れの項目を定期的に掃除する間隔。
 const PRUNE_INTERVAL: Duration = Duration::from_secs(60);
+/// 許可範囲の外からの要求を、同じ送信元につき記録する最短の間隔。
+const FORBIDDEN_LOG_INTERVAL: Duration = Duration::from_secs(60);
 
 /// REQ-0086: 許可する送信元アドレスの範囲（CIDR）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,9 +76,23 @@ impl FromStr for Cidr {
         if prefix > max {
             return Err(invalid());
         }
+        // IPv4 射影の IPv6 アドレス（`::ffff:a.b.c.d/N`）は IPv4 の範囲として
+        // 扱う（`contains` が IPv4 射影を IPv4 に正規化するため）。前半の 96 ビット
+        // （`::ffff:0:0/96`）より短い接頭辞は、IPv4 以外のアドレスも含む範囲に
+        // なり IPv4 の範囲として表せないので、誤設定として拒否する。
+        let (addr, prefix) = match addr {
+            IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+                Some(v4) => {
+                    let v4_prefix = prefix.checked_sub(96).ok_or_else(invalid)?;
+                    (IpAddr::V4(v4), v4_prefix)
+                }
+                None => (addr, prefix),
+            },
+            IpAddr::V4(_) => (addr, prefix),
+        };
         // `10.0.0.1/8` のようにホスト部が立っていても、範囲としては `10.0.0.0/8`。
         Ok(Self {
-            network: mask(addr.to_canonical(), prefix),
+            network: mask(addr, prefix),
             prefix,
         })
     }
@@ -92,17 +108,23 @@ impl Cidr {
     }
 }
 
+/// `prefix` ビットの上位だけを残す。接頭辞が幅を超える値が来ても panic せず、
+/// 全ビット一致（最も狭い範囲）として扱う。
 fn mask(ip: IpAddr, prefix: u8) -> IpAddr {
     match ip {
         IpAddr::V4(v4) => {
-            let bits = u32::from(v4);
-            let m = u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0);
-            IpAddr::V4((bits & m).into())
+            let m = match 32u32.checked_sub(u32::from(prefix)) {
+                Some(shift) => u32::MAX.checked_shl(shift).unwrap_or(0),
+                None => u32::MAX,
+            };
+            IpAddr::V4((u32::from(v4) & m).into())
         }
         IpAddr::V6(v6) => {
-            let bits = u128::from(v6);
-            let m = u128::MAX.checked_shl(128 - u32::from(prefix)).unwrap_or(0);
-            IpAddr::V6((bits & m).into())
+            let m = match 128u32.checked_sub(u32::from(prefix)) {
+                Some(shift) => u128::MAX.checked_shl(shift).unwrap_or(0),
+                None => u128::MAX,
+            };
+            IpAddr::V6((u128::from(v6) & m).into())
         }
     }
 }
@@ -127,8 +149,14 @@ pub fn source_of(request: &Request) -> Option<IpAddr> {
 
 #[derive(Debug, Default)]
 struct Entry {
-    /// 窓の中の失敗の時刻（古い順）。件数は `LOCKOUT_THRESHOLD` で頭打ち。
+    /// REQ-0083 の窓: 直近 5 分の失敗の時刻（古い順）。件数は
+    /// `LOCKOUT_THRESHOLD` で頭打ち。**認証の成功では消さない**（成功を
+    /// 挟んで推測を続けても、窓の中の失敗は積み上がる）。
     failures: VecDeque<Instant>,
+    /// REQ-0084 の連続失敗の回数。成功、または最後の失敗から
+    /// `FAILURE_WINDOW` が経った時に数え直す。窓（`failures`）とは別に持つ。
+    consecutive: usize,
+    last_failure: Option<Instant>,
     locked_until: Option<Instant>,
     last_seen: Option<Instant>,
 }
@@ -144,14 +172,20 @@ pub enum Admission {
     },
 }
 
-/// 認証失敗を記録した結果。呼び出し側が `delay` だけ待ってから 401 を返す。
-pub struct FailureOutcome {
-    pub delay: Duration,
+/// 認証失敗を記録した結果。
+pub enum FailureOutcome {
+    /// `delay` だけ待ってから 401 を返す。
+    Delay(Duration),
+    /// 判定の後、記録の前に締め出された（並行する要求）。数えず、待たせず、
+    /// 429 を返す。締め出しの期間は延びない。
+    LockedOut { retry_after_secs: u64 },
 }
 
 pub struct AdminGuard {
     allowed: Vec<Cidr>,
     state: Mutex<State>,
+    /// 許可範囲の外からの要求の記録の間引き用（送信元ごとに直近の記録時刻）。
+    forbidden_log: Mutex<HashMap<Option<IpAddr>, Instant>>,
 }
 
 struct State {
@@ -165,6 +199,11 @@ pub fn delay_for(n: usize) -> Duration {
     BASE_DELAY.saturating_mul(1 << shift).min(MAX_DELAY)
 }
 
+fn retry_after(remaining: Duration) -> u64 {
+    // 切り上げ。0 秒と示して即座に再試行させない。
+    remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0)
+}
+
 impl AdminGuard {
     pub fn new(allowed: Vec<Cidr>) -> Self {
         Self {
@@ -173,7 +212,14 @@ impl AdminGuard {
                 entries: HashMap::new(),
                 last_prune: Instant::now(),
             }),
+            forbidden_log: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// 別のスレッドが panic してロックが汚れても、状態はそのまま使う
+    /// （認証の可否の判断を止めない）。
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// REQ-0086 → REQ-0083 の順に判定する（認証より前）。
@@ -183,42 +229,75 @@ impl AdminGuard {
         if !self.allowed.is_empty() {
             let permitted = source.is_some_and(|ip| self.allowed.iter().any(|c| c.contains(ip)));
             if !permitted {
+                self.log_forbidden(source);
                 return Admission::Forbidden;
             }
         }
         let now = Instant::now();
-        let mut state = self.state.lock().unwrap();
-        state.prune_if_due(now);
-        let Some(entry) = state.entries.get_mut(&source) else {
-            return Admission::Allowed;
-        };
-        entry.last_seen = Some(now);
-        match entry.locked_until {
-            Some(until) if until > now => {
-                let remaining = until - now;
-                Admission::LockedOut {
-                    // 切り上げ。0 秒と示して即座に再試行させない。
-                    retry_after_secs: remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0),
+        let mut ended = Vec::new();
+        let admission = {
+            let mut state = self.lock();
+            state.prune_if_due(now, &mut ended);
+            match state.entries.get_mut(&source) {
+                None => Admission::Allowed,
+                Some(entry) => {
+                    entry.last_seen = Some(now);
+                    match entry.locked_until {
+                        Some(until) if until > now => Admission::LockedOut {
+                            retry_after_secs: retry_after(until - now),
+                        },
+                        Some(_) => {
+                            // 締め出しの終了（REQ-0085）。期限後の最初の要求で記録する。
+                            entry.locked_until = None;
+                            ended.push(source);
+                            Admission::Allowed
+                        }
+                        None => Admission::Allowed,
+                    }
                 }
             }
-            Some(_) => {
-                // 締め出しの終了（REQ-0085）。期限後の最初の要求で記録する。
-                entry.locked_until = None;
-                log_lockout_end(source);
-                Admission::Allowed
-            }
-            None => Admission::Allowed,
-        }
+        };
+        // 記録はロックの外で行う。
+        log_lockout_ends(&ended);
+        admission
     }
 
     /// 認証に失敗した要求を数える（REQ-0083 / 0084 / 0085）。
+    ///
+    /// 締め出し中の送信元の失敗は数えない（`admit` と記録の間に締め出しが
+    /// 始まった並行要求で、締め出しを延ばさないため）。
     pub fn record_failure(&self, source: Option<IpAddr>, path: &str) -> FailureOutcome {
         let now = Instant::now();
-        let (count, locked) = {
-            let mut state = self.state.lock().unwrap();
-            state.make_room(&source, now);
+        let mut ended = Vec::new();
+        let (outcome, locked_now) = {
+            let mut state = self.lock();
+            state.make_room(&source, now, &mut ended);
             let entry = state.entries.entry(source).or_default();
             entry.last_seen = Some(now);
+            match entry.locked_until {
+                Some(until) if until > now => {
+                    drop(state);
+                    log_lockout_ends(&ended);
+                    return FailureOutcome::LockedOut {
+                        retry_after_secs: retry_after(until - now),
+                    };
+                }
+                Some(_) => {
+                    entry.locked_until = None;
+                    ended.push(source);
+                }
+                None => {}
+            }
+            // REQ-0084: 最後の失敗から窓が経っていれば連続失敗を数え直す。
+            if entry
+                .last_failure
+                .is_some_and(|t| now.duration_since(t) >= FAILURE_WINDOW)
+            {
+                entry.consecutive = 0;
+            }
+            entry.consecutive += 1;
+            entry.last_failure = Some(now);
+            // REQ-0083: 窓の中の失敗。
             while entry
                 .failures
                 .front()
@@ -227,76 +306,132 @@ impl AdminGuard {
                 entry.failures.pop_front();
             }
             entry.failures.push_back(now);
-            let count = entry.failures.len();
-            let locked = count >= LOCKOUT_THRESHOLD;
+            let locked = entry.failures.len() >= LOCKOUT_THRESHOLD;
             if locked {
                 entry.locked_until = Some(now + LOCKOUT_DURATION);
                 // 締め出しの後は数え直す。期限後に 1 回の失敗で再び締め出さない。
                 entry.failures.clear();
             }
-            (count, locked)
+            (
+                FailureOutcome::Delay(delay_for(entry.consecutive)),
+                (entry.consecutive, locked),
+            )
         };
-        // トークンの値（示された値を含む）は記録しない（REQ-0085）。
+        // 記録はロックの外で行う。トークンの値（示された値を含む）は
+        // 記録しない（REQ-0085）。
+        log_lockout_ends(&ended);
         tracing::warn!(
             source = %display_source(source),
             path = %path,
-            consecutive_failures = count,
+            consecutive_failures = locked_now.0,
             "管理用待ち受けで認証に失敗しました"
         );
-        if locked {
+        if locked_now.1 {
             tracing::warn!(
                 source = %display_source(source),
                 lockout_secs = LOCKOUT_DURATION.as_secs(),
                 "管理用待ち受けの送信元を締め出しました"
             );
         }
-        FailureOutcome {
-            delay: delay_for(count),
-        }
+        outcome
     }
 
-    /// 認証に成功したら連続失敗を数え直す（REQ-0084）。
+    /// 認証に成功したら連続失敗（REQ-0084）を数え直す。締め出しの窓
+    /// （REQ-0083）の失敗は消さない。
     pub fn record_success(&self, source: Option<IpAddr>) {
-        let mut state = self.state.lock().unwrap();
+        let now = Instant::now();
+        let mut state = self.lock();
         if let Some(entry) = state.entries.get_mut(&source) {
-            entry.failures.clear();
-            if entry.locked_until.is_none() {
+            entry.consecutive = 0;
+            entry.last_failure = None;
+            if !entry.is_live(now) {
                 state.entries.remove(&source);
             }
         }
     }
+
+    /// REQ-0086 の拒否を、送信元ごとに 1 分に 1 回まで記録する（走査や
+    /// 誤設定で記録が溢れないように）。トークンやヘッダは記録しない。
+    fn log_forbidden(&self, source: Option<IpAddr>) {
+        let now = Instant::now();
+        let due = {
+            let mut seen = self
+                .forbidden_log
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if seen
+                .get(&source)
+                .is_some_and(|t| now.duration_since(*t) < FORBIDDEN_LOG_INTERVAL)
+            {
+                false
+            } else {
+                if seen.len() >= MAX_TRACKED_SOURCES {
+                    seen.retain(|_, t| now.duration_since(*t) < FORBIDDEN_LOG_INTERVAL);
+                }
+                // 満杯のままなら、新しい送信元は記録を諦める（主記憶を有界にする）。
+                if seen.len() < MAX_TRACKED_SOURCES {
+                    seen.insert(source, now);
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        if due {
+            tracing::warn!(
+                source = %display_source(source),
+                "許可範囲の外の送信元から管理用待ち受けへ要求がありました（403 で拒否）"
+            );
+        }
+    }
+}
+
+impl Entry {
+    /// 追跡を続ける必要があるか（締め出し中、または窓・連続失敗が有効）。
+    fn is_live(&self, now: Instant) -> bool {
+        self.locked_until.is_some_and(|until| until > now)
+            || self
+                .failures
+                .back()
+                .is_some_and(|t| now.duration_since(*t) < FAILURE_WINDOW)
+            || self
+                .last_failure
+                .is_some_and(|t| now.duration_since(t) < FAILURE_WINDOW)
+    }
 }
 
 impl State {
-    fn prune_if_due(&mut self, now: Instant) {
+    fn prune_if_due(&mut self, now: Instant, ended: &mut Vec<Option<IpAddr>>) {
         if now.duration_since(self.last_prune) >= PRUNE_INTERVAL {
             self.last_prune = now;
-            self.prune_expired(now);
+            self.prune_expired(now, ended);
         }
     }
 
     /// 窓も締め出しも終わった項目を捨てる。締め出しが終わっていた項目は
-    /// ここで終了を記録する（要求が来ないまま期限が過ぎた場合）。
-    fn prune_expired(&mut self, now: Instant) {
+    /// `ended` へ積む（呼び出し側がロックの外で終了を記録する。要求が来ない
+    /// まま期限が過ぎた場合）。
+    fn prune_expired(&mut self, now: Instant, ended: &mut Vec<Option<IpAddr>>) {
         self.entries.retain(|source, entry| {
             if entry.locked_until.is_some_and(|until| until <= now) {
                 entry.locked_until = None;
-                log_lockout_end(*source);
+                ended.push(*source);
             }
-            entry.locked_until.is_some()
-                || entry
-                    .failures
-                    .back()
-                    .is_some_and(|t| now.duration_since(*t) < FAILURE_WINDOW)
+            entry.is_live(now)
         });
     }
 
     /// 新しい送信元を足す前に、上限を超えないよう場所を空ける。
-    fn make_room(&mut self, source: &Option<IpAddr>, now: Instant) {
+    fn make_room(
+        &mut self,
+        source: &Option<IpAddr>,
+        now: Instant,
+        ended: &mut Vec<Option<IpAddr>>,
+    ) {
         if self.entries.len() < MAX_TRACKED_SOURCES || self.entries.contains_key(source) {
             return;
         }
-        self.prune_expired(now);
+        self.prune_expired(now, ended);
         if self.entries.len() < MAX_TRACKED_SOURCES {
             return;
         }
@@ -317,11 +452,13 @@ fn display_source(source: Option<IpAddr>) -> String {
     source.map_or_else(|| "不明".to_string(), |ip| ip.to_string())
 }
 
-fn log_lockout_end(source: Option<IpAddr>) {
-    tracing::warn!(
-        source = %display_source(source),
-        "管理用待ち受けの送信元の締め出しを終了しました"
-    );
+fn log_lockout_ends(ended: &[Option<IpAddr>]) {
+    for source in ended {
+        tracing::warn!(
+            source = %display_source(*source),
+            "管理用待ち受けの送信元の締め出しを終了しました"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -343,6 +480,40 @@ mod tests {
         assert!(all.contains("1.2.3.4".parse().unwrap()));
         for bad in ["10.0.0.0", "10.0.0.0/33", "::1/129", "x/8", "10.0.0.0/", ""] {
             assert!(bad.parse::<Cidr>().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn ipv4_mapped_cidr_is_an_ipv4_range_with_prefix_minus_96() {
+        // ::ffff:192.168.1.0/120 は 192.168.1.0/24 と同じ
+        let net: Cidr = "::ffff:192.168.1.0/120".parse().unwrap();
+        assert_eq!(net, "192.168.1.0/24".parse().unwrap());
+        assert!(net.contains("192.168.1.5".parse().unwrap()));
+        assert!(net.contains("::ffff:192.168.1.5".parse().unwrap()));
+        assert!(!net.contains("192.168.2.5".parse().unwrap()));
+        assert!(!net.contains("8.8.8.8".parse().unwrap()));
+        // /96 は IPv4 全体（/0 相当）として受け付ける
+        let all: Cidr = "::ffff:0.0.0.0/96".parse().unwrap();
+        assert!(all.contains("8.8.8.8".parse().unwrap()));
+        // /128 は 1 アドレス
+        let one: Cidr = "::ffff:10.0.0.1/128".parse().unwrap();
+        assert!(one.contains("10.0.0.1".parse().unwrap()));
+        assert!(!one.contains("10.0.0.2".parse().unwrap()));
+        // 96 ビットより短い接頭辞は IPv4 の範囲として表せないので拒否する
+        for bad in [
+            "::ffff:10.0.0.0/8",
+            "::ffff:10.0.0.0/95",
+            "::ffff:10.0.0.0/0",
+        ] {
+            assert!(bad.parse::<Cidr>().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn mask_never_panics_on_any_prefix() {
+        for prefix in 0..=u8::MAX {
+            let _ = mask("192.168.1.0".parse().unwrap(), prefix);
+            let _ = mask("::1".parse().unwrap(), prefix);
         }
     }
 

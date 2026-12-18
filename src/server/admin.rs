@@ -24,7 +24,7 @@ use axum::{Json, Router as AxumRouter};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use super::admin_guard::{source_of, AdminGuard, Admission, Cidr};
+use super::admin_guard::{source_of, AdminGuard, Admission, Cidr, FailureOutcome};
 use super::AppState;
 use crate::storage::{validate_value, DenyError, DenyKind};
 
@@ -88,12 +88,7 @@ async fn admit_source(
             ),
         )
             .into_response(),
-        Admission::LockedOut { retry_after_secs } => (
-            StatusCode::TOO_MANY_REQUESTS,
-            [(header::RETRY_AFTER, retry_after_secs.to_string())],
-            Json(serde_json::json!({"error": "認証の失敗が続いたため、しばらく受け付けません"})),
-        )
-            .into_response(),
+        Admission::LockedOut { retry_after_secs } => locked_out_response(retry_after_secs),
     }
 }
 
@@ -123,15 +118,29 @@ async fn require_token(
     } else {
         // 失敗を数えて記録し（REQ-0083 / 0085。トークンの値は記録しない）、
         // 連続失敗に応じて待ってから返す（REQ-0084）。待つ間はロックを持たない。
-        let outcome = admin.guard.record_failure(source, request.uri().path());
-        tokio::time::sleep(outcome.delay).await;
-        (
-            StatusCode::UNAUTHORIZED,
-            [(header::WWW_AUTHENTICATE, "Bearer realm=\"oci-cache-admin\"")],
-            Json(serde_json::json!({"error": "管理用トークンが必要です"})),
-        )
-            .into_response()
+        match admin.guard.record_failure(source, request.uri().path()) {
+            FailureOutcome::Delay(delay) => {
+                tokio::time::sleep(delay).await;
+                (
+                    StatusCode::UNAUTHORIZED,
+                    [(header::WWW_AUTHENTICATE, "Bearer realm=\"oci-cache-admin\"")],
+                    Json(serde_json::json!({"error": "管理用トークンが必要です"})),
+                )
+                    .into_response()
+            }
+            // 判定の後に締め出された並行要求。待たせず 429 で返す。
+            FailureOutcome::LockedOut { retry_after_secs } => locked_out_response(retry_after_secs),
+        }
     }
+}
+
+fn locked_out_response(retry_after_secs: u64) -> Response {
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        [(header::RETRY_AFTER, retry_after_secs.to_string())],
+        Json(serde_json::json!({"error": "認証の失敗が続いたため、しばらく受け付けません"})),
+    )
+        .into_response()
 }
 
 /// 同じ長さの 2 つのバイト列を、先頭からの不一致の位置に実行時間が

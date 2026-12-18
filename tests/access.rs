@@ -2458,3 +2458,106 @@ fn admin_invalid_allowed_source_fails_startup() {
     .unwrap();
     assert_eq!(ok.admin.unwrap().allowed_sources.len(), 2);
 }
+
+/// REQ-0083: 認証の成功は、締め出しの窓（5 分で 10 回）の失敗を消さない。
+/// 成功を挟んでも、窓の中の失敗は積み上がる。
+#[tokio::test(start_paused = true)]
+async fn admin_success_does_not_clear_lockout_window() {
+    let (admin, _dir) = admin_with_sources(&[]);
+    let client = from(&admin, "198.51.100.5");
+
+    fail_times(&client, 9).await;
+    let (status, _) = list_with(&client, Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::OK, "成功は通る");
+    // 10 回目の失敗（窓の中では 9 回 + 1 回）で締め出される
+    fail_times(&client, 1).await;
+    let (status, _) = list_with(&client, Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+}
+
+/// REQ-0084: 連続失敗の回数は「最後の失敗から 5 分」で数え直す。失敗が
+/// 0 分・4 分・8 分に起きた時、3 回目は窓（5 分）から 0 分の失敗が外れていても
+/// 連続しているので 2 秒。最後の失敗から 5 分が経てば 0.5 秒へ戻る。
+#[tokio::test(start_paused = true)]
+async fn admin_failure_delay_counts_from_last_failure_not_from_window() {
+    let (admin, _dir) = admin_with_sources(&[]);
+    let client = from(&admin, "198.51.100.5");
+    let start = Instant::now();
+
+    assert_delay(timed_failure(&client).await, 500); // 0 分
+    tokio::time::advance(Duration::from_secs(4 * 60) - start.elapsed()).await;
+    assert_delay(timed_failure(&client).await, 1000); // 4 分
+    tokio::time::advance(Duration::from_secs(8 * 60) - start.elapsed()).await;
+    assert_delay(timed_failure(&client).await, 2000); // 8 分
+
+    // 最後の失敗（8 分）の記録の 5 分後。ちょうどで数え直す
+    let last_failure = start + Duration::from_secs(8 * 60);
+    tokio::time::advance(Duration::from_secs(5 * 60) - last_failure.elapsed()).await;
+    assert_delay(timed_failure(&client).await, 500);
+}
+
+/// REQ-0083: 締め出し中の失敗は数えず、締め出しの期間を延ばさない
+/// （判定の後に締め出された並行要求は 429 になり、待たされない）。
+#[tokio::test(start_paused = true)]
+async fn admin_failure_during_lockout_does_not_extend_it() {
+    use oci_cache::server::admin_guard::{AdminGuard, Admission, FailureOutcome};
+    let guard = AdminGuard::new(Vec::new());
+    let ip = Some("198.51.100.5".parse().unwrap());
+    for _ in 0..10 {
+        assert!(matches!(
+            guard.record_failure(ip, "/admin/api/denylist"),
+            FailureOutcome::Delay(_)
+        ));
+    }
+    tokio::time::advance(Duration::from_secs(14 * 60)).await;
+    // 締め出し中に記録に来た失敗は 429 側へ回り、期間は変わらない
+    assert!(matches!(
+        guard.record_failure(ip, "/admin/api/denylist"),
+        FailureOutcome::LockedOut { .. }
+    ));
+    tokio::time::advance(Duration::from_secs(61)).await;
+    assert!(matches!(guard.admit(ip), Admission::Allowed));
+}
+
+/// 実際の待ち受け（`serve`。`main` と同じ経路）で、接続の相手アドレスが
+/// 管理用待ち受けへ届くこと（`ConnectInfo` の結線）を確かめる。
+/// 許可範囲（REQ-0086）と締め出し（REQ-0083）が、実接続の送信元 127.0.0.1 で効く。
+///
+/// 実接続では一時停止した時計が接続の待ちの間に進み、窓（5 分）を越えて
+/// しまうので、時計は止めない。失敗への遅延（合計 約 40 秒）は、失敗を並行して
+/// 送って約 5 秒に収める（失敗の記録は待つ前に済むため）。
+#[tokio::test]
+async fn admin_listener_sees_real_peer_address_over_a_socket() {
+    async fn spawn(sources: &[&str]) -> (String, TempDir) {
+        let (router, dir) = admin_with_sources(sources);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(oci_cache::server::serve(listener, None, router));
+        (url, dir)
+    }
+    async fn get(url: String, token: &'static str) -> u16 {
+        reqwest::Client::new()
+            .get(format!("{url}/admin/api/denylist"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16()
+    }
+
+    // 許可範囲の外（10.0.0.0/8）なら、接続元 127.0.0.1 は 403
+    let (outside, _d1) = spawn(&["10.0.0.0/8"]).await;
+    assert_eq!(get(outside, TOKEN).await, 403);
+
+    // 許可範囲の中（127.0.0.0/8）なら認証へ進み、失敗が 127.0.0.1 に数えられる
+    let (inside, _d2) = spawn(&["127.0.0.0/8"]).await;
+    assert_eq!(get(inside.clone(), TOKEN).await, 200);
+    let failures: Vec<_> = (0..10)
+        .map(|_| tokio::spawn(get(inside.clone(), "wrong-token-wrong-token")))
+        .collect();
+    for failure in failures {
+        assert_eq!(failure.await.unwrap(), 401);
+    }
+    assert_eq!(get(inside, TOKEN).await, 429);
+}

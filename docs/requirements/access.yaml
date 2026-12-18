@@ -388,6 +388,12 @@ requirements:
         ref: tests/access.rs::admin_lockout_ends_after_fifteen_minutes
       - kind: server-test
         ref: tests/access.rs::admin_failures_older_than_five_minutes_do_not_count
+      - kind: server-test
+        ref: tests/access.rs::admin_success_does_not_clear_lockout_window
+      - kind: test
+        ref: tests/access.rs::admin_failure_during_lockout_does_not_extend_it
+      - kind: server-test
+        ref: tests/access.rs::admin_listener_sees_real_peer_address_over_a_socket
 
   - id: REQ-0084
     title: 認証失敗への遅延
@@ -412,6 +418,8 @@ requirements:
         ref: tests/access.rs::admin_failure_delay_doubles_up_to_five_seconds
       - kind: server-test
         ref: tests/access.rs::admin_failure_counter_resets_on_success_and_after_window
+      - kind: server-test
+        ref: tests/access.rs::admin_failure_delay_counts_from_last_failure_not_from_window
 
   - id: REQ-0085
     title: 認証失敗と締め出しの記録
@@ -456,5 +464,7 @@ requirements:
         ref: tests/access.rs::admin_source_outside_allowed_range_is_forbidden_before_auth
       - kind: server-test
         ref: tests/access.rs::admin_source_inside_allowed_range_passes_and_unset_allows_all
+      - kind: server-test
+        ref: tests/access.rs::admin_listener_sees_real_peer_address_over_a_socket
       - kind: test
         ref: tests/access.rs::admin_invalid_allowed_source_fails_startup
