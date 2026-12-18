@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use crate::storage::AccessIndex;
+use crate::storage::{AccessIndex, RouteRecords};
 
 /// リポジトリ参照と、その参照を解決した上流レジストリの対応の記録。
 ///
@@ -45,9 +45,19 @@ pub trait RoutingMemoStore: Send + Sync {
     fn is_negative_cached(&self, repository: &str, now: tokio::time::Instant) -> bool;
 }
 
+/// 記録された上流と、その記録の版。整理（REQ-0082）が、判定の後に記録し直された
+/// ものを消さないために使う。
+struct Recorded {
+    upstream_id: String,
+    version: u64,
+}
+
 #[derive(Default)]
 struct Inner {
-    entries: HashMap<String, String>,
+    entries: HashMap<String, Recorded>,
+    /// 記録の版を採る連番。設定順序の変更で記録を消しても戻さない（消した記録と
+    /// 同じ版が、後から記録し直した別の記録に付かないように）。
+    next_version: u64,
     negative_entries: HashMap<String, tokio::time::Instant>,
     order_fingerprint: Option<String>,
     generation: u64,
@@ -73,7 +83,17 @@ impl InMemoryRoutingMemo {
         let mut inner = Inner::default();
         match index.load_routing() {
             Ok(stored) => {
-                inner.entries = stored.entries.into_iter().collect();
+                for (repository, upstream_id) in stored.entries {
+                    let version = inner.next_version;
+                    inner.next_version += 1;
+                    inner.entries.insert(
+                        repository,
+                        Recorded {
+                            upstream_id,
+                            version,
+                        },
+                    );
+                }
                 inner.order_fingerprint = stored.fingerprint;
             }
             Err(err) => {
@@ -87,9 +107,43 @@ impl InMemoryRoutingMemo {
     }
 }
 
+/// REQ-0082: 保存内容が残っていないリポジトリ参照の記録を、定期メンテナンスが整理する。
+impl RouteRecords for InMemoryRoutingMemo {
+    fn routes(&self) -> Vec<(String, u64)> {
+        self.inner
+            .lock()
+            .unwrap()
+            .entries
+            .iter()
+            .map(|(repository, recorded)| (repository.clone(), recorded.version))
+            .collect()
+    }
+
+    fn remove_route_if_unchanged(&self, repository: &str, version: u64) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        if inner
+            .entries
+            .get(repository)
+            .is_none_or(|recorded| recorded.version != version)
+        {
+            return false;
+        }
+        inner.entries.remove(repository);
+        if let Some(index) = &self.persist {
+            index.forget_route(repository);
+        }
+        true
+    }
+}
+
 impl RoutingMemoStore for InMemoryRoutingMemo {
     fn get(&self, repository: &str) -> Option<String> {
-        self.inner.lock().unwrap().entries.get(repository).cloned()
+        self.inner
+            .lock()
+            .unwrap()
+            .entries
+            .get(repository)
+            .map(|recorded| recorded.upstream_id.clone())
     }
 
     fn put(&self, repository: &str, upstream_id: &str, generation: u64) {
@@ -98,9 +152,15 @@ impl RoutingMemoStore for InMemoryRoutingMemo {
             // 古い世代からの書き込みは無視する（設定再読み込みのレース対策）
             return;
         }
-        inner
-            .entries
-            .insert(repository.to_string(), upstream_id.to_string());
+        let version = inner.next_version;
+        inner.next_version += 1;
+        inner.entries.insert(
+            repository.to_string(),
+            Recorded {
+                upstream_id: upstream_id.to_string(),
+                version,
+            },
+        );
         if let Some(index) = &self.persist {
             index.record_route(repository, upstream_id);
         }

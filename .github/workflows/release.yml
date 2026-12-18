@@ -4,6 +4,10 @@
 # 要求（REQ-0053）であり、配布は単一の実行ファイルで完結する（REQ-0050）。
 # 公開リポジトリなので arm64 のランナーがそのまま使え、クロスコンパイルの
 # 仕組みを持ち込まずに実機と同じ組み合わせで組める。
+#
+# タグの実行では、ビルドの前に verify ジョブで「タグと Cargo.toml の版の一致」と
+# 「タグの指すコミットが main にあり CI が成功している」ことを確かめる。
+# 手順は docs/release.md。
 name: release
 
 on:
@@ -19,8 +23,86 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # タグの push の実行だけで検査する。workflow_dispatch は「両アーキテクチャで組める」
+  # ことの確認が目的なので、検査せず成功扱いにしてビルドへ進める
+  verify:
+    name: タグと CI の検査
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # 版を間違えたまま公開すると、同じ版を作り直せない（docs/release.md）。
+      # タグ vX.Y.Z は Cargo.toml の version と一致していなければならない
+      - name: タグと Cargo.toml の版の一致
+        id: version
+        run: |
+          set -euo pipefail
+          version="$(cargo metadata --no-deps --format-version 1 --locked | jq -r '.packages[] | select(.name == "oci-cache") | .version')"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          if [ "${GITHUB_EVENT_NAME}" != "push" ]; then
+            echo "タグの push による実行ではないため、タグと版の照合は行いません。"
+            exit 0
+          fi
+          if [ "${GITHUB_REF_NAME}" != "v${version}" ]; then
+            echo "タグ ${GITHUB_REF_NAME} が Cargo.toml の版 v${version} と一致しません。" >&2
+            echo "版を上げる PR を先に merge し、その merge コミットにタグを付け直してください（docs/release.md）。" >&2
+            exit 1
+          fi
+          echo "タグ ${GITHUB_REF_NAME} は Cargo.toml の版と一致しています。"
+
+      # 緑でないコミットや main に無いコミットを配布しない。
+      # ワークフロー側で CI を待たず、main への push で済んだ結果を条件にする
+      - name: タグのコミットが main にあること
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          status="$(gh api "repos/${GITHUB_REPOSITORY}/compare/main...${GITHUB_SHA}" --jq .status)"
+          case "$status" in
+            identical|behind)
+              echo "タグのコミット ${GITHUB_SHA} は main に含まれています（${status}）。"
+              ;;
+            *)
+              echo "タグのコミット ${GITHUB_SHA} は main に含まれていません（${status}）。" >&2
+              echo "main へ merge したコミットにタグを付けてください。" >&2
+              exit 1
+              ;;
+          esac
+
+      - name: タグのコミットで CI が成功していること
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          failed=0
+          for wf in ci.yml conformance.yml req-lint.yml; do
+            ok="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/${wf}/runs?head_sha=${GITHUB_SHA}&event=push&status=completed&per_page=100" \
+              --jq '[.workflow_runs[] | select(.conclusion == "success")] | length')"
+            if [ "${ok}" -ge 1 ]; then
+              echo "${wf}: 成功した実行があります。"
+            else
+              echo "${wf}: コミット ${GITHUB_SHA} の main への push で成功した実行がありません。" >&2
+              failed=1
+            fi
+          done
+          if [ "${failed}" != 0 ]; then
+            echo "CI が成功するまでリリースしません。CI の完了を待ってから、このワークフローの失敗したジョブを再実行してください（タグの付け直しは不要）。" >&2
+            exit 1
+          fi
+
   build:
     name: ビルド (${{ matrix.arch }})
+    needs: verify
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     strategy:
@@ -39,6 +121,20 @@ jobs:
       - name: リリースビルド
         run: cargo build --release --locked
 
+      # Cargo.toml の版と実行ファイルが名乗る版が食い違う配布物を出さない（タグとの一致は verify で確認済み）
+      - name: 実行ファイルの版の確認
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          expected="oci-cache ${VERSION}"
+          actual="$(./target/release/oci-cache --version)"
+          if [ "${actual}" != "${expected}" ]; then
+            echo "実行ファイルの版が一致しません。期待: ${expected} / 実際: ${actual}" >&2
+            exit 1
+          fi
+          echo "実行ファイルの版 (${actual}) は Cargo.toml の版と一致（タグの push では verify がタグとの一致を確認済み）。"
+
       # 実行ファイル1つと、動かすのに要る最低限の文書だけを固める。
       # 外部データベースも常駐プロセスも同梱しない（REQ-0050）
       - name: 成果物の作成
@@ -53,9 +149,6 @@ jobs:
           ( cd dist && sha256sum "${name}.tar.gz" > "${name}.tar.gz.sha256" )
           echo "name=${name}" >> "$GITHUB_OUTPUT"
 
-      # 起動しない実行ファイルを配布しない。ビルドが通ったことと、配布物として
-      # 使えることは別で、conformance を非阻害にしている間はなおさら、ここで
-      # 止めないと動かない成果物がリリースへ出てしまう（REQ-0050）
       # 起動しない実行ファイルを配布しない。ビルドが通ったことと、配布物として
       # 使えることは別で、conformance を非阻害にしている間はなおさら、ここで
       # 止めないと動かない成果物がリリースへ出てしまう（REQ-0050）
@@ -104,26 +197,147 @@ jobs:
 
   publish:
     name: リリースへの添付
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/')
+    needs: [verify, build]
+    # 公開はタグの push に限る。workflow_dispatch はタグの ref を選んでも公開しない
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    # 同じタグの公開が並行して走ると、下書きの作成・添付が競合する。
+    # 実行中のものは途中で止めず、後続を待たせる
+    concurrency:
+      group: release-${{ github.ref }}
+      cancel-in-progress: false
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
 
-      - name: リリースの作成と添付
+      # 両アーキテクチャを1ファイルで検証できるようにまとめる。
+      # 個別の .sha256 は従来どおり残す
+      - name: SHA256SUMS の作成
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum oci-cache-linux-*.tar.gz > SHA256SUMS
+          sha256sum -c SHA256SUMS
+
+      # 検査したコミットにだけ公開を結びつける。タグが消された・付け替えられた後に
+      # 古い実行が公開すると、検査していないコミットの版が出てしまう。
+      # 来歴の証明や下書きの作成より前に確かめ、不一致なら何も作らない
+      - name: タグが検査したコミットを指していること
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
-          if ! gh release view "$tag" >/dev/null 2>&1; then
-            gh release create "$tag" --title "$tag" --generate-notes
+          if ! ref="$(gh api "repos/${GH_REPO}/git/ref/tags/${tag}" --jq '[.object.type, .object.sha] | @tsv')"; then
+            echo "タグ ${tag} を取得できません（存在しないか、API の失敗）。公開しません。" >&2
+            exit 1
           fi
-          gh release upload "$tag" dist/* --clobber
+          type="${ref%%$'\t'*}"
+          sha="${ref##*$'\t'}"
+          # 注釈付きタグは指す先のコミットまで辿る
+          while [ "${type}" = "tag" ]; do
+            obj="$(gh api "repos/${GH_REPO}/git/tags/${sha}" --jq '[.object.type, .object.sha] | @tsv')"
+            type="${obj%%$'\t'*}"
+            sha="${obj##*$'\t'}"
+          done
+          if [ "${type}" != "commit" ] || [ "${sha}" != "${GITHUB_SHA}" ]; then
+            echo "タグ ${tag} は現在 ${sha}（${type}）を指しており、検査したコミット ${GITHUB_SHA} と一致しません。公開しません。" >&2
+            exit 1
+          fi
+          echo "タグ ${tag} は検査したコミット ${GITHUB_SHA} を指しています。"
+
+      # 既存リリースの状態を見て、続行できるか決める。
+      # 「無い」と確定できたときだけ新規作成へ進み、それ以外の失敗は止める。
+      # 来歴の証明の前に判定するので、再利用できない版には証明も作らない
+      - name: 既存リリースの状態の確認
+        id: state
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          err="$(mktemp)"
+          if info="$(gh release view "$tag" --json isDraft,assets --jq '[.isDraft, (.assets | length)] | @tsv' 2>"${err}")"; then
+            is_draft="${info%%$'\t'*}"
+            count="${info##*$'\t'}"
+            if [ "${is_draft}" = "true" ]; then
+              echo "下書きのリリース ${tag} が残っています。添付物を消して再利用します。"
+              echo "action=reuse-draft" >> "${GITHUB_OUTPUT}"
+            elif [ "${count}" != 0 ]; then
+              echo "リリース ${tag} は既に公開され添付物を持っています（${count} 件）。一度公開した版は再利用しません。" >&2
+              echo "新しいパッチ版を切ってください（docs/release.md）。" >&2
+              exit 1
+            else
+              echo "公開済みのリリース ${tag} に添付物がありません。手動で作られたリリースの可能性があり、自動では添付しません。" >&2
+              echo "そのリリースを削除してから、ワークフローを再実行してください（docs/release.md）。" >&2
+              exit 1
+            fi
+          elif grep -q 'release not found' "${err}"; then
+            echo "リリース ${tag} はまだありません。新規に作成します。"
+            echo "action=create" >> "${GITHUB_OUTPUT}"
+          else
+            echo "リリース ${tag} の状態を取得できません。公開しません。" >&2
+            cat "${err}" >&2
+            exit 1
+          fi
+
+      # 配布物がこのリポジトリのこのワークフローで作られたことを利用者が
+      # `gh attestation verify` で確かめられるようにする
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/*.tar.gz
+
+      # 下書きで作って全ファイルを添付し、揃ったことを確かめてから公開する。
+      # 途中で失敗しても、利用者には欠けた添付物のリリースが見えない
+      - name: 下書きの作成と添付
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          ACTION: ${{ steps.state.outputs.action }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          if [ "${ACTION}" = "reuse-draft" ]; then
+            # 前回の失敗で残った下書き。添付物を消して作り直す
+            gh release view "$tag" --json assets --jq '.assets[].name' | while read -r name; do
+              gh release delete-asset "$tag" "$name" --yes
+            done
+          else
+            gh release create "$tag" --draft --verify-tag --target "${GITHUB_SHA}" --title "$tag" --generate-notes
+          fi
+          gh release upload "$tag" dist/*
+
+      - name: 添付物の確認
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          expected="$(find dist -maxdepth 1 -type f -printf '%f\n' | sort)"
+          actual="$(gh release view "$tag" --json assets --jq '.assets[] | select(.state == "uploaded") | .name' | sort)"
+          if [ "${expected}" != "${actual}" ]; then
+            echo "添付物が揃っていません。公開しません。" >&2
+            echo "期待:" >&2; while IFS= read -r f; do echo "  ${f}" >&2; done <<<"${expected}"
+            echo "実際:" >&2; while IFS= read -r f; do echo "  ${f}" >&2; done <<<"${actual}"
+            exit 1
+          fi
+
+      - name: 公開
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          gh release edit "$tag" --draft=false
+          echo "リリース ${tag} を公開しました。"

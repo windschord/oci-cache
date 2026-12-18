@@ -366,6 +366,14 @@ impl AccessIndex {
         );
     }
 
+    /// タグの再検証状態の 1 件の削除を、次の `flush` で永続化する（REQ-0082）。
+    pub fn forget_tag_state(&self, upstream: &str, repository: &str, tag: &str) {
+        self.lock()
+            .tags
+            .ops
+            .insert(tag_key(upstream, repository, tag), None);
+    }
+
     /// 永続化されていない変更があるか。
     pub fn has_unflushed_changes(&self) -> bool {
         let state = self.lock();

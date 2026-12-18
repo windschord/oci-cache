@@ -6,7 +6,7 @@
 //! |---|---|
 //! | アクセス記録の永続化 | 短い（`flush_interval`） |
 //! | 容量超過の blob の退避（起動直後は索引の再構成も） | 短い（`evict_interval`）。容量超過の通知でも起動 |
-//! | タグから外れたマニフェストの回収、残骸の削除、索引の最適化 | 長い（`housekeeping_interval`）。回収はタグの置換・削除の通知でも起動 |
+//! | タグから外れたマニフェストの回収、残骸の削除、記録の整理（REQ-0082）、索引の最適化 | 長い（`housekeeping_interval`）。回収はタグの置換・削除の通知でも起動 |
 //!
 //! マニフェストの回収を blob の退避と別の周期にしているのは、前者がタグ索引の
 //! 排他とマニフェストの読み込みを伴い、後者より急がないため。
@@ -218,6 +218,8 @@ async fn run_housekeeping(layout: &Layout) {
         Ok(report) => tracing::info!(
             collected = report.collected.len(),
             temp_files_removed = report.temp_files_removed,
+            pruned_tag_states = report.pruned_tag_states,
+            pruned_routes = report.pruned_routes,
             index_compacted = report.index_compacted,
             "保存領域の定期メンテナンスを行いました"
         ),
