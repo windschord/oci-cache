@@ -119,6 +119,8 @@ requirements:
         ref: tests/access.rs::admin_operation_without_token_is_unauthorized
       - kind: server-test
         ref: tests/access.rs::admin_operation_with_wrong_token_is_unauthorized
+      - kind: e2e
+        ref: e2e/tests/admin.spec.js::誤ったトークンでは一覧を読めず、理由が画面に出る
 
   - id: REQ-0065
     title: 管理用トークン未設定時の管理用待ち受けの無効化
@@ -195,6 +197,8 @@ requirements:
     verification:
       - kind: server-test
         ref: tests/access.rs::admin_ui_offers_denylist_controls
+      - kind: e2e
+        ref: e2e/tests/admin.spec.js::直接登録だけのダイジェストの解除には、タグ由来の注記が付かない
 
   - id: REQ-0069
     title: タグを指定した拒否
@@ -227,6 +231,8 @@ requirements:
         ref: tests/access.rs::tag_denied_while_a_fetch_is_in_flight_denies_what_it_resolved
       - kind: server-test
         ref: tests/access.rs::single_element_tag_is_denied_as_library_path
+      - kind: e2e
+        ref: e2e/tests/admin.spec.js::タグを選んで止める（既定では config と層は止めない）
 
   - id: REQ-0070
     title: タグの拒否に伴うマニフェストの拒否
@@ -266,6 +272,10 @@ requirements:
         ref: tests/access.rs::tag_denial_covers_every_upstream_that_holds_the_tag
       - kind: server-test
         ref: tests/access.rs::tag_denial_covers_single_element_name_stored_on_other_upstream
+      - kind: e2e
+        ref: e2e/tests/admin.spec.js::タグを選んで止める（既定では config と層は止めない）
+      - kind: e2e
+        ref: e2e/tests/admin.spec.js::登録中に理由欄が空になっても、2 タグ目に理由が引き継がれる
 
   - id: REQ-0071
     title: config と層の拒否は運用者が選んだ時だけ
@@ -287,6 +297,10 @@ requirements:
         ref: tests/access.rs::layers_are_denied_only_when_requested
       - kind: server-test
         ref: tests/access.rs::layer_denial_follows_image_index_children
+      - kind: e2e
+        ref: e2e/tests/admin.spec.js::タグを選んで止める（既定では config と層は止めない）
+      - kind: e2e
+        ref: e2e/tests/admin.spec.js::「config と層も止める」を選ぶと層の取得も 403 になる
 
   - id: REQ-0072
     title: タグの拒否の解除
@@ -310,6 +324,12 @@ requirements:
         ref: tests/access.rs::derived_digest_cannot_be_lifted_on_its_own
       - kind: server-test
         ref: tests/access.rs::lifting_a_direct_digest_denial_keeps_the_tag_derived_denial
+      - kind: e2e
+        ref: e2e/tests/admin.spec.js::タグを解除すると、導出したダイジェストもまとめて取得できるようになる
+      - kind: e2e
+        ref: e2e/tests/admin.spec.js::タグに由来するだけのダイジェストは一覧に出ない
+      - kind: e2e
+        ref: e2e/tests/admin.spec.js::直接登録したダイジェストの解除では、タグ由来の拒否が続くことを確認文で知らせる
 
   - id: REQ-0073
     title: イメージとタグを選んで拒否する管理画面
@@ -331,6 +351,14 @@ requirements:
         ref: tests/access.rs::admin_images_lists_cached_tags
       - kind: server-test
         ref: tests/access.rs::admin_ui_offers_tag_selection
+      - kind: e2e
+        ref: e2e/tests/admin.spec.js::タグを選んで止める（既定では config と層は止めない）
+      - kind: e2e
+        ref: e2e/tests/admin.spec.js::タグを解除すると、導出したダイジェストもまとめて取得できるようになる
+      - kind: e2e
+        ref: e2e/tests/admin.spec.js::直接登録したダイジェストの解除では、タグ由来の拒否が続くことを確認文で知らせる
+      - kind: e2e
+        ref: e2e/tests/admin.spec.js::直接登録だけのダイジェストの解除には、タグ由来の注記が付かない
 
   - id: REQ-0083
     title: 認証失敗が続いた送信元の締め出し
