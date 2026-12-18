@@ -73,6 +73,7 @@ push 系のテストは REQ-0031 により意図的に未実装なので skip �
 | `ci.yml` | `fmt` / `clippy` / `test`、宣言した最小 Rust 版での `check`、amd64・arm64 双方のビルド（REQ-0050 / 0053） |
 | `conformance.yml` | 取得系の仕様準拠（REQ-0030）。Green |
 | `e2e.yml` | 管理画面のブラウザテスト（`e2e/`、Playwright）。管理画面・管理 API に関わる変更のときだけ実行。Node の依存は `e2e/` に閉じる |
+| `client-compat.yml` | 実クライアントとの互換確認（Docker の containerd image store と containerd の hosts.toml 経由、amd64 / arm64 の起動確認）。手動と週 1 回だけ実行し、一般の PR では走らせない（この検査自身を変える PR を除く）（上流の実レジストリに依存するため） |
 | `release.yml` | タグを起点に両アーキテクチャの配布物を作る（REQ-0053） |
 
 検証手段が `review` の要求（REQ-0050 / 0053 / 0055）の確認手順は `docs/verification/review.md` にある。設計書ではないので、この文書は作ってよい。
