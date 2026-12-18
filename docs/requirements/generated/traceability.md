@@ -64,6 +64,7 @@
 | US-005 | REQ-0028 | 退避によって削除された blob が以降の要求で必要になった時、システムは記録された上流レジストリからその blob を再取得しなければならない | test:tests/storage.rs::evicted_blob_is_refetched_on_demand, server-test:tests/cache.rs::evicted_blob_is_refetched_by_the_server | ○ |
 | US-005 | REQ-0074 | システムは容量超過の blob の退避、参照されなくなったマニフェストと blob の回収、取得途中の残骸の削除、アクセス記録の永続化を、クライアントからの要求の処理とは別に定期的に実行しなければならない | test:tests/storage.rs::maintenance_default_schedule_matches_the_requirement, test:tests/storage.rs::eviction_stops_exactly_at_ninety_percent_of_capacity, test:tests/storage.rs::temp_files_become_stale_after_one_hour, test:tests/storage.rs::eviction_continues_past_a_candidate_that_cannot_be_removed, test:tests/storage.rs::housekeeping_runs_the_other_steps_when_collection_fails, test:tests/storage.rs::failed_eviction_keeps_the_reference_order, test:tests/storage.rs::background_maintenance_evicts_when_capacity_is_exceeded, test:tests/storage.rs::background_maintenance_evicts_periodically_without_notification, test:tests/storage.rs::background_maintenance_flushes_access_records_periodically, test:tests/storage.rs::background_maintenance_runs_housekeeping_periodically, test:tests/storage.rs::maintenance_task_is_restarted_after_a_panic, test:tests/storage.rs::background_maintenance_collects_released_content_after_tag_replacement, test:tests/storage.rs::tag_replacement_does_not_collect_inside_the_request, test:tests/storage.rs::housekeeping_removes_only_old_temp_files, test:tests/storage.rs::maintenance_reconciles_the_index_with_the_disk, test:tests/storage.rs::exceeding_capacity_wakes_the_maintenance_waiter, test:tests/storage.rs::within_capacity_does_not_wake_the_maintenance_waiter | - |
 | US-005 | REQ-0081 | システムはアクセス記録・ルーティングメモ・タグの再検証状態を保持する索引ファイル（index.redb）の肥大化を抑える最適化を、定期的に実行しなければならない | test:tests/storage.rs::maintenance_compacts_the_access_index, test:tests/storage.rs::housekeeping_runs_the_index_compaction, test:tests/storage.rs::index_compaction_keeps_routing_memo_and_tag_state | - |
+| US-005 | REQ-0082 | システムは定期メンテナンスにおいて、保存済みのマニフェストを指さなくなったタグの再検証状態と、保存内容が残っていないリポジトリ参照のルーティングメモの記録を削除しなければならない | server-test:tests/storage.rs::housekeeping_prunes_tag_state_of_a_manifest_that_is_no_longer_stored, server-test:tests/storage.rs::housekeeping_prunes_the_routing_memo_of_a_repository_without_stored_content, server-test:tests/storage.rs::pruning_keeps_a_tag_state_refreshed_to_a_new_digest_after_the_judgement, server-test:tests/storage.rs::pruning_keeps_a_tag_state_whose_manifest_was_stored_again_after_the_judgement, server-test:tests/storage.rs::pruning_keeps_a_routing_memo_recorded_again_after_the_judgement | ○ |
 | US-006 | REQ-0043 | システムは Web UI の静的資産を実行ファイルに埋め込み、追加のファイル配置を伴わずに配信しなければならない | server-test:tests/ui.rs::assets_served_from_embedded_bundle | ○ |
 | US-006 | REQ-0050 | システムは外部のデータベースと追加の常駐プロセスを必要とせず、単一の実行ファイルで動作しなければならない | review:配布物が単一実行ファイルであることの確認手順 | - |
 | US-006 | REQ-0051 | システムは blob を上流レジストリから取得してクライアントへ中継する時、その blob の全体を主記憶上に保持してはならない | test:tests/platform.rs::large_blob_relay_does_not_buffer_whole_body | - |
@@ -98,8 +99,8 @@
 
 ## カバレッジ
 
-- 検証手段が定義された有効要求: 74/74（100%）
-- サーバ経路を通る検証（server-test）がある有効要求: 40/74
+- 検証手段が定義された有効要求: 75/75（100%）
+- サーバ経路を通る検証（server-test）がある有効要求: 41/75
 
 ## サーバ経由の検証がない有効な機能要求
 

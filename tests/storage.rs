@@ -2249,3 +2249,371 @@ fn integrity_sampling_defaults_match_the_requirement() {
         Duration::from_secs(6 * 60 * 60)
     );
 }
+
+// --- REQ-0082: 保存内容と連動した記録の整理 ---
+
+mod prune {
+    use axum::body::Body;
+    use axum::http::Request as HttpRequest;
+    pub use axum::http::StatusCode;
+    use oci_cache::routing::{RoutingConfig, Upstream};
+    pub use oci_cache::server::build_router_shared;
+    use oci_cache::server::AppState;
+    pub use oci_cache::storage::PruneStage;
+    use oci_cache::storage::{AccessIndex, PruneHook};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tower::ServiceExt;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    pub fn manifest(tag: &str) -> Vec<u8> {
+        format!(
+            r#"{{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:0000000000000000000000000000000000000000000000000000000000000000","size":0}},"layers":[],"annotations":{{"tag":"{tag}"}}}}"#
+        )
+        .into_bytes()
+    }
+
+    /// `repository` を `tags` の内容で配信させる。
+    pub async fn serve(server: &MockServer, repository: &str, tags: &[(&str, Vec<u8>)]) {
+        for (route, response) in [
+            ("/v2/".to_string(), ResponseTemplate::new(200)),
+            (
+                format!("/v2/{repository}/tags/list"),
+                ResponseTemplate::new(200).set_body_string("{}"),
+            ),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(route))
+                .respond_with(response)
+                .mount(server)
+                .await;
+        }
+        for (tag, content) in tags {
+            Mock::given(method("GET"))
+                .and(path(format!("/v2/{repository}/manifests/{tag}")))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(content.clone()))
+                .mount(server)
+                .await;
+        }
+    }
+
+    /// `repository` は存在しないと答えさせる。
+    pub async fn hide(server: &MockServer, repository: &str) {
+        Mock::given(method("GET"))
+            .and(path("/v2/"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/v2/{repository}/tags/list")))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(server)
+            .await;
+    }
+
+    pub fn state(
+        upstreams: Vec<Upstream>,
+        root: &std::path::Path,
+        ttl: Option<Duration>,
+        hook: Option<PruneHook>,
+    ) -> Arc<AppState> {
+        let config = RoutingConfig {
+            upstreams,
+            probe_timeout: Duration::from_secs(2),
+            ..Default::default()
+        };
+        let mut state = AppState::new(config, root);
+        if let Some(ttl) = ttl {
+            state = state.with_tag_manifest_ttl(ttl);
+        }
+        if let Some(hook) = hook {
+            state = state.with_prune_hook(hook);
+        }
+        Arc::new(state)
+    }
+
+    pub async fn get(app: &axum::Router, repo: &str, tag: &str) -> (StatusCode, Vec<u8>) {
+        let request = HttpRequest::builder()
+            .uri(format!("/v2/{repo}/manifests/{tag}"))
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec();
+        (status, body)
+    }
+
+    pub async fn requests_to(server: &MockServer, target: &str) -> usize {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| request.url.path() == target)
+            .count()
+    }
+
+    /// 永続化されているタグの再検証状態 `(リポジトリ, タグ, ダイジェスト)` と、
+    /// ルーティングメモのリポジトリ参照（並べ替え済み）。
+    pub fn persisted_of(index: &AccessIndex) -> (Vec<(String, String, String)>, Vec<String>) {
+        let mut tags: Vec<_> = index
+            .load_tag_states()
+            .unwrap()
+            .into_iter()
+            .map(|s| (s.repository, s.tag, s.digest))
+            .collect();
+        tags.sort();
+        let mut routes: Vec<_> = index
+            .load_routing()
+            .unwrap()
+            .entries
+            .into_iter()
+            .map(|(repository, _)| repository)
+            .collect();
+        routes.sort();
+        (tags, routes)
+    }
+
+    /// 起動中の状態を破棄した後で、`index.redb` を開き直して読む（再起動の表現）。
+    pub fn persisted(root: &std::path::Path) -> (Vec<(String, String, String)>, Vec<String>) {
+        persisted_of(&AccessIndex::open(root.join("index.redb")).unwrap())
+    }
+
+    pub fn hook_at<F, Fut>(stage: PruneStage, action: F) -> PruneHook
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        Arc::new(move |current| {
+            if current == stage {
+                Box::pin(action())
+            } else {
+                Box::pin(async {})
+            }
+        })
+    }
+}
+
+/// REQ-0082: 保存されていないマニフェストを指すタグの再検証状態は、主記憶と
+/// index.redb の両方から消え、再起動後にも復活しない。保存内容が残っているタグは残る。
+#[tokio::test]
+async fn housekeeping_prunes_tag_state_of_a_manifest_that_is_no_longer_stored() {
+    use prune::*;
+    let (docker, server) = spawn_upstream("docker.io").await;
+    let (latest, other) = (manifest("latest"), manifest("other"));
+    serve(
+        &server,
+        "library/nginx",
+        &[("latest", latest.clone()), ("other", other.clone())],
+    )
+    .await;
+    let root = tempdir().unwrap();
+    {
+        let state = state(vec![docker.clone()], root.path(), None, None);
+        let app = build_router_shared(Arc::clone(&state));
+        for tag in ["latest", "other"] {
+            assert_eq!(get(&app, "library/nginx", tag).await.0, StatusCode::OK);
+        }
+        state.layout().flush_access().await.unwrap();
+        assert_eq!(persisted_of(&state.layout().access_index()).0.len(), 2);
+
+        // 退避・回収・抜き取り検査のいずれでも起きる「実体が無くなった」状態。
+        std::fs::remove_file(state.layout().blob_path(&digest_of(&latest)).unwrap()).unwrap();
+        let report = state.layout().run_housekeeping_once().await.unwrap();
+        assert_eq!(report.pruned_tag_states, 1, "実体の無い状態が整理されない");
+        let again = state.layout().run_housekeeping_once().await.unwrap();
+        assert_eq!(again.pruned_tag_states, 0, "主記憶に残っていた");
+    }
+    // 再起動（索引を開き直す）後にも、削除が反映されていて復活しない。
+    let expected = vec![(
+        "library/nginx".to_string(),
+        "other".to_string(),
+        digest_of(&other),
+    )];
+    assert_eq!(persisted(root.path()).0, expected);
+    let state = state(vec![docker], root.path(), None, None);
+    assert_eq!(persisted_of(&state.layout().access_index()).0, expected);
+}
+
+/// REQ-0082: 保存内容が残っていないリポジトリのルーティングメモは消え、次の要求は
+/// 順序フォールバックから解決し直す。保存内容が残っているリポジトリのメモとタグの
+/// 再検証状態は消えない。
+#[tokio::test]
+async fn housekeeping_prunes_the_routing_memo_of_a_repository_without_stored_content() {
+    use prune::*;
+    let (docker, docker_server) = spawn_upstream("docker.io").await;
+    let (ghcr, ghcr_server) = spawn_upstream("ghcr.io").await;
+    for repo in ["acme/gone", "acme/kept"] {
+        hide(&docker_server, repo).await;
+        serve(
+            &ghcr_server,
+            repo,
+            &[("latest", manifest(repo)), ("v2", manifest("v2"))],
+        )
+        .await;
+    }
+    let root = tempdir().unwrap();
+    let state = state(vec![docker, ghcr], root.path(), None, None);
+    let app = build_router_shared(Arc::clone(&state));
+    for repo in ["acme/gone", "acme/kept"] {
+        assert_eq!(get(&app, repo, "latest").await.0, StatusCode::OK);
+    }
+    state.layout().flush_access().await.unwrap();
+    let index = state.layout().access_index();
+    assert_eq!(persisted_of(&index).1, ["acme/gone", "acme/kept"]);
+
+    state
+        .layout()
+        .remove_tag("ghcr.io", "acme/gone", "latest")
+        .await
+        .unwrap();
+    let report = state.layout().run_housekeeping_once().await.unwrap();
+    assert_eq!(report.pruned_tag_states, 1);
+    assert_eq!(report.pruned_routes, 1, "メモが整理されていない");
+    let (tags, routes) = persisted_of(&index);
+    assert_eq!(routes, ["acme/kept"], "index.redb のメモが整理されていない");
+    assert_eq!(
+        tags.iter().map(|t| t.0.as_str()).collect::<Vec<_>>(),
+        ["acme/kept"],
+        "保存内容が残っているタグの状態まで消した、または消えていない"
+    );
+
+    // 残した方は、他の上流を探索せずに記録された上流へ向かう。
+    let probes = requests_to(&docker_server, "/v2/acme/kept/tags/list").await;
+    assert_eq!(get(&app, "acme/kept", "v2").await.0, StatusCode::OK);
+    assert_eq!(
+        requests_to(&docker_server, "/v2/acme/kept/tags/list").await,
+        probes,
+        "保存内容が残っているリポジトリのメモを消した"
+    );
+    // 消した方は、順序フォールバックの先頭（docker.io）から問い合わせ直す。
+    let probes = requests_to(&docker_server, "/v2/acme/gone/tags/list").await;
+    assert_eq!(get(&app, "acme/gone", "v2").await.0, StatusCode::OK);
+    assert!(
+        requests_to(&docker_server, "/v2/acme/gone/tags/list").await > probes,
+        "メモを消したのに、順序フォールバックから解決し直していない"
+    );
+}
+
+/// REQ-0082: 判定の後に再取得されて別のダイジェストへ更新された状態は消さない。
+#[tokio::test]
+async fn pruning_keeps_a_tag_state_refreshed_to_a_new_digest_after_the_judgement() {
+    refreshed_after_judgement(true).await;
+}
+
+/// REQ-0082: 判定の後に同じダイジェストの実体が再取得されて状態も記録し直された場合も、
+/// 実体が戻っているので消さない。
+#[tokio::test]
+async fn pruning_keeps_a_tag_state_whose_manifest_was_stored_again_after_the_judgement() {
+    refreshed_after_judgement(false).await;
+}
+
+async fn refreshed_after_judgement(digest_changes: bool) {
+    use prune::*;
+    use std::sync::OnceLock;
+    let (docker, server) = spawn_upstream("docker.io").await;
+    let server = Arc::new(server);
+    let before = manifest("before");
+    serve(&server, "library/nginx", &[("latest", before.clone())]).await;
+    let root = tempdir().unwrap();
+    let slot: Arc<OnceLock<axum::Router>> = Arc::new(OnceLock::new());
+    let hook = {
+        let (slot, server) = (Arc::clone(&slot), Arc::clone(&server));
+        hook_at(PruneStage::TagStatesJudged, move || {
+            let (slot, server) = (Arc::clone(&slot), Arc::clone(&server));
+            async move {
+                // 判定の後に、同じタグが上流から取り直される。
+                if digest_changes {
+                    server.reset().await;
+                    serve(&server, "library/nginx", &[("latest", manifest("after"))]).await;
+                }
+                let app = slot.get().unwrap();
+                assert_eq!(get(app, "library/nginx", "latest").await.0, StatusCode::OK);
+            }
+        })
+    };
+    // 有効期間 0: 状態があっても毎回上流へ確かめる。
+    let state = state(vec![docker], root.path(), Some(Duration::ZERO), Some(hook));
+    let app = build_router_shared(Arc::clone(&state));
+    slot.set(app.clone()).unwrap();
+    assert_eq!(get(&app, "library/nginx", "latest").await.0, StatusCode::OK);
+    std::fs::remove_file(state.layout().blob_path(&digest_of(&before)).unwrap()).unwrap();
+
+    let report = state.layout().run_housekeeping_once().await.unwrap();
+
+    assert_eq!(report.pruned_tag_states, 0, "再取得された状態を消した");
+    state.layout().flush_access().await.unwrap();
+    let expected = if digest_changes {
+        digest_of(&manifest("after"))
+    } else {
+        digest_of(&before)
+    };
+    assert_eq!(
+        persisted_of(&state.layout().access_index()).0,
+        vec![("library/nginx".to_string(), "latest".to_string(), expected)]
+    );
+}
+
+/// REQ-0082: 判定の後に解決し直されて記録された（版が進んだ）メモは消さない。
+#[tokio::test]
+async fn pruning_keeps_a_routing_memo_recorded_again_after_the_judgement() {
+    use prune::*;
+    use std::sync::OnceLock;
+    let (docker, docker_server) = spawn_upstream("docker.io").await;
+    let (ghcr, ghcr_server) = spawn_upstream("ghcr.io").await;
+    let (docker_server, ghcr_server) = (Arc::new(docker_server), Arc::new(ghcr_server));
+    let repo = "acme/tool";
+    hide(&docker_server, repo).await;
+    serve(&ghcr_server, repo, &[("latest", manifest("a"))]).await;
+    let root = tempdir().unwrap();
+    let slot: Arc<OnceLock<axum::Router>> = Arc::new(OnceLock::new());
+    let hook = {
+        let (slot, docker_server, ghcr_server) = (
+            Arc::clone(&slot),
+            Arc::clone(&docker_server),
+            Arc::clone(&ghcr_server),
+        );
+        hook_at(PruneStage::RoutesJudged, move || {
+            let (slot, docker_server, ghcr_server) = (
+                Arc::clone(&slot),
+                Arc::clone(&docker_server),
+                Arc::clone(&ghcr_server),
+            );
+            async move {
+                // 判定の後に、リポジトリが ghcr.io から消えて docker.io に現れ、
+                // メモが破棄（REQ-0056）されたうえで docker.io に記録し直される。
+                ghcr_server.reset().await;
+                hide(&ghcr_server, repo).await;
+                docker_server.reset().await;
+                serve(&docker_server, repo, &[("latest", manifest("b"))]).await;
+                let app = slot.get().unwrap();
+                assert_eq!(get(app, repo, "latest").await.0, StatusCode::OK);
+            }
+        })
+    };
+    let state = state(vec![docker, ghcr], root.path(), None, Some(hook));
+    let app = build_router_shared(Arc::clone(&state));
+    slot.set(app.clone()).unwrap();
+    assert_eq!(get(&app, repo, "latest").await.0, StatusCode::OK);
+    state
+        .layout()
+        .remove_tag("ghcr.io", repo, "latest")
+        .await
+        .unwrap();
+
+    let report = state.layout().run_housekeeping_once().await.unwrap();
+
+    assert_eq!(report.pruned_routes, 0, "記録し直されたメモを消した");
+    state.layout().flush_access().await.unwrap();
+    let routes = state
+        .layout()
+        .access_index()
+        .load_routing()
+        .unwrap()
+        .entries;
+    assert_eq!(routes, vec![(repo.to_string(), "docker.io".to_string())]);
+}

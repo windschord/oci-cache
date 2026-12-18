@@ -100,7 +100,7 @@ impl AppState {
         let probe = HttpUpstreamProbe::new(reqwest::Client::new());
         // 上流ごとの認証状態は取得元が持つため、3つの取得経路で1つを共有する。
         let source = Arc::new(OciBlobSource::new());
-        let layout =
+        let mut layout =
             crate::ui::new_layout(root.clone(), Arc::clone(&source)).map_err(|source| {
                 StartupError::Storage {
                     path: root.clone(),
@@ -112,8 +112,10 @@ impl AppState {
         // `Layout` が開いた索引を共有する。
         let index = layout.access_index();
         let memo = Arc::new(InMemoryRoutingMemo::persistent(Arc::clone(&index)));
-        let router = UpstreamRouter::new(config.clone(), probe, memo);
+        let router = UpstreamRouter::new(config.clone(), probe, Arc::clone(&memo));
         let manifest_cache = ManifestCache::new(root.clone(), source).with_persistence(index);
+        // REQ-0082: 定期メンテナンスが、保存内容の残っていない記録を整理できるようにする。
+        layout.set_record_stores(manifest_cache.tag_state_records(), memo);
         let deny_path = root.join("denylist.redb");
         let deny = DenyIndex::open(&deny_path).map_err(|source| StartupError::DenyList {
             path: deny_path,
@@ -197,6 +199,15 @@ impl AppState {
     /// 失わないようにする（REQ-0079 / REQ-0080）。
     pub async fn flush_pending(&self) -> Result<(), crate::cache::BlobFetchError> {
         self.layout.flush_access().await
+    }
+
+    /// 記録の整理（REQ-0082）の節目で呼ぶ関数を差し込む（テスト用）。
+    /// 組み立ての途中（保存領域を共有する操作より前）で呼ぶこと。
+    pub fn with_prune_hook(mut self, hook: crate::storage::PruneHook) -> Self {
+        Arc::get_mut(&mut self.layout)
+            .expect("組み立ての途中で保存領域が共有されている")
+            .set_prune_hook(hook);
+        self
     }
 
     pub fn layout(&self) -> &Layout {

@@ -288,6 +288,59 @@ struct TagState {
     fetched_at: Option<tokio::time::Instant>,
 }
 
+/// `(upstream.id, repository, tag)` ごとの再検証状態。
+type SharedTagStates = Arc<Mutex<HashMap<(String, String, String), TagState>>>;
+
+/// 再検証状態を、定期メンテナンスの整理（REQ-0082）へ渡す窓口。
+struct TagStateRecordsHandle {
+    tag_state: SharedTagStates,
+    persist: Option<Arc<AccessIndex>>,
+}
+
+impl crate::storage::TagStateRecords for TagStateRecordsHandle {
+    fn tag_states(&self) -> Vec<crate::storage::TagStateKey> {
+        self.tag_state
+            .lock()
+            .unwrap()
+            .iter()
+            .map(
+                |((upstream, repository, tag), state)| crate::storage::TagStateKey {
+                    upstream: upstream.clone(),
+                    repository: repository.clone(),
+                    tag: tag.clone(),
+                    digest: state.digest.clone(),
+                },
+            )
+            .collect()
+    }
+
+    fn remove_tag_state_if(
+        &self,
+        key: &crate::storage::TagStateKey,
+        still_prunable: &dyn Fn() -> bool,
+    ) -> bool {
+        // `put_tag_state` と同じ排他の中で、確認・主記憶の削除・永続側の削除を行う。
+        let mut tag_state = self.tag_state.lock().unwrap();
+        let map_key = (
+            key.upstream.clone(),
+            key.repository.clone(),
+            key.tag.clone(),
+        );
+        if !tag_state
+            .get(&map_key)
+            .is_some_and(|current| current.digest == key.digest)
+            || !still_prunable()
+        {
+            return false;
+        }
+        tag_state.remove(&map_key);
+        if let Some(index) = &self.persist {
+            index.forget_tag_state(&key.upstream, &key.repository, &key.tag);
+        }
+        true
+    }
+}
+
 /// マニフェストのキャッシュ。
 pub struct ManifestCache {
     digest_store: BlobCache<ManifestByDigestSource>,
@@ -298,7 +351,7 @@ pub struct ManifestCache {
     /// 明示的な上流指定により、同じ `(repository, tag)` が複数の上流を
     /// 指しうるため（CodeRabbit レビュー指摘: 含めないと、ある上流から
     /// 保存した内容を別の上流への要求にも誤って使い回す）。
-    tag_state: Mutex<HashMap<(String, String, String), TagState>>,
+    tag_state: SharedTagStates,
     tag_ttl: Duration,
     /// 再検証状態の永続化先（REQ-0080）。`None` なら主記憶だけ。
     persist: Option<Arc<AccessIndex>>,
@@ -323,7 +376,7 @@ impl ManifestCache {
         Self {
             digest_store,
             source,
-            tag_state: Mutex::new(HashMap::new()),
+            tag_state: Arc::new(Mutex::new(HashMap::new())),
             tag_ttl,
             persist: None,
         }
@@ -404,6 +457,14 @@ impl ManifestCache {
         }
         tag_state.insert(key, state);
         true
+    }
+
+    /// 再検証状態の整理（REQ-0082）の窓口。`with_persistence` の後に取る。
+    pub fn tag_state_records(&self) -> Arc<dyn crate::storage::TagStateRecords> {
+        Arc::new(TagStateRecordsHandle {
+            tag_state: Arc::clone(&self.tag_state),
+            persist: self.persist.clone(),
+        })
     }
 
     /// REQ-0018: 組み立て済みの `ManifestCache` の有効期間だけを差し替える。
