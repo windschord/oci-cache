@@ -207,14 +207,36 @@ pub enum FailureOutcome {
     LockedOut { retry_after_secs: u64 },
 }
 
+/// 認証に成功した要求を記録した結果。
+#[derive(Debug, PartialEq, Eq)]
+pub enum SuccessOutcome {
+    /// 通してよい。
+    Ok,
+    /// `admit` を通った後、成功の記録の前に締め出しが始まった（並行する
+    /// 要求）。正しいトークンでも通さず 429 を返す。通すと、締め出しの前後で
+    /// 応答が変わり、推測の成否が分かってしまう。
+    LockedOut { retry_after_secs: u64 },
+}
+
 pub struct AdminGuard {
     allowed: Vec<Cidr>,
     /// IPv6 の送信元をまとめる接頭辞長（`source_key`）。
     ipv6_prefix: u8,
     state: Mutex<State>,
-    /// 許可範囲の外からの要求の記録の間引き用（送信元ごとに直近の記録時刻）。
-    forbidden_log: Mutex<HashMap<Option<IpAddr>, Instant>>,
+    /// 許可範囲の外からの要求の記録の間引き用（グループ化した送信元ごとに
+    /// 直近の記録時刻）。
+    forbidden_log: Mutex<ForbiddenLog>,
+    /// 追跡する送信元の件数の上限（本番は [`MAX_TRACKED_SOURCES`]）。
+    max_tracked: usize,
 }
+
+struct ForbiddenLog {
+    seen: HashMap<Option<IpAddr>, Instant>,
+    last_prune: Instant,
+}
+
+/// 締め出しが終わった送信元と、その終了時刻（記録用）。
+type Ended = Vec<(Option<IpAddr>, Instant)>;
 
 struct State {
     entries: HashMap<Option<IpAddr>, Entry>,
@@ -234,14 +256,25 @@ fn retry_after(remaining: Duration) -> u64 {
 
 impl AdminGuard {
     pub fn new(allowed: Vec<Cidr>, ipv6_prefix: u8) -> Self {
+        Self::with_capacity(allowed, ipv6_prefix, MAX_TRACKED_SOURCES)
+    }
+
+    /// 追跡件数の上限を指定して作る（上限の振る舞いを少ない件数で試すため）。
+    #[doc(hidden)]
+    pub fn with_capacity(allowed: Vec<Cidr>, ipv6_prefix: u8, max_tracked: usize) -> Self {
+        let now = Instant::now();
         Self {
             allowed,
             ipv6_prefix,
             state: Mutex::new(State {
                 entries: HashMap::new(),
-                last_prune: Instant::now(),
+                last_prune: now,
             }),
-            forbidden_log: Mutex::new(HashMap::new()),
+            forbidden_log: Mutex::new(ForbiddenLog {
+                seen: HashMap::new(),
+                last_prune: now,
+            }),
+            max_tracked,
         }
     }
 
@@ -269,7 +302,7 @@ impl AdminGuard {
         }
         let key = self.key(source);
         let now = Instant::now();
-        let mut ended = Vec::new();
+        let mut ended = Ended::new();
         let admission = {
             let mut state = self.lock();
             state.prune_if_due(now, &mut ended);
@@ -281,10 +314,10 @@ impl AdminGuard {
                         Some(until) if until > now => Admission::LockedOut {
                             retry_after_secs: retry_after(until - now),
                         },
-                        Some(_) => {
+                        Some(until) => {
                             // 締め出しの終了（REQ-0085）。期限後の最初の要求で記録する。
                             entry.locked_until = None;
-                            ended.push(key);
+                            ended.push((key, until));
                             Admission::Allowed
                         }
                         None => Admission::Allowed,
@@ -293,7 +326,7 @@ impl AdminGuard {
             }
         };
         // 記録はロックの外で行う。
-        log_lockout_ends(&ended, self.ipv6_prefix);
+        log_lockout_ends(&ended, now, self.ipv6_prefix);
         admission
     }
 
@@ -304,23 +337,23 @@ impl AdminGuard {
     pub fn record_failure(&self, source: Option<IpAddr>, path: &str) -> FailureOutcome {
         let key = self.key(source);
         let now = Instant::now();
-        let mut ended = Vec::new();
+        let mut ended = Ended::new();
         let (outcome, locked_now) = {
             let mut state = self.lock();
-            state.make_room(&key, now, &mut ended);
+            state.make_room(&key, now, self.max_tracked, &mut ended);
             let entry = state.entries.entry(key).or_default();
             entry.last_seen = Some(now);
             match entry.locked_until {
                 Some(until) if until > now => {
                     drop(state);
-                    log_lockout_ends(&ended, self.ipv6_prefix);
+                    log_lockout_ends(&ended, now, self.ipv6_prefix);
                     return FailureOutcome::LockedOut {
                         retry_after_secs: retry_after(until - now),
                     };
                 }
-                Some(_) => {
+                Some(until) => {
                     entry.locked_until = None;
-                    ended.push(key);
+                    ended.push((key, until));
                 }
                 None => {}
             }
@@ -355,7 +388,7 @@ impl AdminGuard {
         };
         // 記録はロックの外で行う。トークンの値（示された値を含む）は
         // 記録しない（REQ-0085）。
-        log_lockout_ends(&ended, self.ipv6_prefix);
+        log_lockout_ends(&ended, now, self.ipv6_prefix);
         tracing::warn!(
             source = %display_source(source),
             group = %display_group(key, self.ipv6_prefix),
@@ -376,52 +409,74 @@ impl AdminGuard {
 
     /// 認証に成功したら連続失敗（REQ-0084）を数え直す。締め出しの窓
     /// （REQ-0083）の失敗は消さない。
-    pub fn record_success(&self, source: Option<IpAddr>) {
+    ///
+    /// `admit` を通った後に別の要求の失敗で締め出しが始まっていたら、同じ
+    /// ロックの下で検出して [`SuccessOutcome::LockedOut`] を返す（正しい
+    /// トークンの要求が締め出しの後に通ると、応答の差から推測の成否が分かる）。
+    pub fn record_success(&self, source: Option<IpAddr>) -> SuccessOutcome {
         let key = self.key(source);
         let now = Instant::now();
         let mut state = self.lock();
         if let Some(entry) = state.entries.get_mut(&key) {
+            if let Some(until) = entry.locked_until.filter(|until| *until > now) {
+                entry.last_seen = Some(now);
+                return SuccessOutcome::LockedOut {
+                    retry_after_secs: retry_after(until - now),
+                };
+            }
             entry.consecutive = 0;
             entry.last_failure = None;
             if !entry.is_live(now) {
                 state.entries.remove(&key);
             }
         }
+        SuccessOutcome::Ok
     }
 
-    /// REQ-0086 の拒否を、送信元ごとに 1 分に 1 回まで記録する（走査や
-    /// 誤設定で記録が溢れないように）。トークンやヘッダは記録しない。
+    /// REQ-0086 の拒否を、同じ送信元（REQ-0083 と同じ単位）につき 1 分に
+    /// 1 回まで記録する（走査や誤設定で記録が溢れないように）。トークンや
+    /// ヘッダは記録しない。
     fn log_forbidden(&self, source: Option<IpAddr>) {
-        let now = Instant::now();
-        let due = {
-            let mut seen = self
-                .forbidden_log
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if seen
-                .get(&source)
-                .is_some_and(|t| now.duration_since(*t) < FORBIDDEN_LOG_INTERVAL)
-            {
-                false
-            } else {
-                if seen.len() >= MAX_TRACKED_SOURCES {
-                    seen.retain(|_, t| now.duration_since(*t) < FORBIDDEN_LOG_INTERVAL);
-                }
-                // 満杯のままなら、新しい送信元は記録を諦める（主記憶を有界にする）。
-                if seen.len() < MAX_TRACKED_SOURCES {
-                    seen.insert(source, now);
-                    true
-                } else {
-                    false
-                }
-            }
-        };
-        if due {
+        if self.forbidden_log_due(source, Instant::now()) {
             tracing::warn!(
                 source = %display_source(source),
+                group = %display_group(self.key(source), self.ipv6_prefix),
                 "許可範囲の外の送信元から管理用待ち受けへ要求がありました（403 で拒否）"
             );
         }
+    }
+
+    /// 403 の記録を今出すべきか。出すなら間引きの記録に残す。
+    fn forbidden_log_due(&self, source: Option<IpAddr>, now: Instant) -> bool {
+        // 範囲外のアドレスを /128 で数えると、攻撃者がアドレスを替えて
+        // 間引きと主記憶の上限の両方を避けられる。
+        let key = self.key(source);
+        let mut log = self
+            .forbidden_log
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if log
+            .seen
+            .get(&key)
+            .is_some_and(|t| now.duration_since(*t) < FORBIDDEN_LOG_INTERVAL)
+        {
+            return false;
+        }
+        if log.seen.len() >= self.max_tracked && !log.seen.contains_key(&key) {
+            // 満杯の時の全走査は、掃除の間隔につき 1 回まで。そうでないと、
+            // 満杯のまま新しい送信元が来るたびに全件を走査してしまう。
+            if now.duration_since(log.last_prune) >= PRUNE_INTERVAL {
+                log.last_prune = now;
+                log.seen
+                    .retain(|_, t| now.duration_since(*t) < FORBIDDEN_LOG_INTERVAL);
+            }
+            // 満杯のままなら、新しい送信元は記録を諦める（主記憶を有界にする）。
+            if log.seen.len() >= self.max_tracked {
+                return false;
+            }
+        }
+        log.seen.insert(key, now);
+        true
     }
 }
 
@@ -440,7 +495,7 @@ impl Entry {
 }
 
 impl State {
-    fn prune_if_due(&mut self, now: Instant, ended: &mut Vec<Option<IpAddr>>) {
+    fn prune_if_due(&mut self, now: Instant, ended: &mut Ended) {
         if now.duration_since(self.last_prune) >= PRUNE_INTERVAL {
             self.last_prune = now;
             self.prune_expired(now, ended);
@@ -450,28 +505,23 @@ impl State {
     /// 窓も締め出しも終わった項目を捨てる。締め出しが終わっていた項目は
     /// `ended` へ積む（呼び出し側がロックの外で終了を記録する。要求が来ない
     /// まま期限が過ぎた場合）。
-    fn prune_expired(&mut self, now: Instant, ended: &mut Vec<Option<IpAddr>>) {
+    fn prune_expired(&mut self, now: Instant, ended: &mut Ended) {
         self.entries.retain(|source, entry| {
-            if entry.locked_until.is_some_and(|until| until <= now) {
+            if let Some(until) = entry.locked_until.filter(|until| *until <= now) {
                 entry.locked_until = None;
-                ended.push(*source);
+                ended.push((*source, until));
             }
             entry.is_live(now)
         });
     }
 
     /// 新しい送信元を足す前に、上限を超えないよう場所を空ける。
-    fn make_room(
-        &mut self,
-        source: &Option<IpAddr>,
-        now: Instant,
-        ended: &mut Vec<Option<IpAddr>>,
-    ) {
-        if self.entries.len() < MAX_TRACKED_SOURCES || self.entries.contains_key(source) {
+    fn make_room(&mut self, source: &Option<IpAddr>, now: Instant, cap: usize, ended: &mut Ended) {
+        if self.entries.len() < cap || self.entries.contains_key(source) {
             return;
         }
         self.prune_expired(now, ended);
-        if self.entries.len() < MAX_TRACKED_SOURCES {
+        if self.entries.len() < cap {
             return;
         }
         // 締め出し中でないもののうち、最後の活動が最も古いものを捨てる。
@@ -499,10 +549,13 @@ fn display_group(key: Option<IpAddr>, ipv6_prefix: u8) -> String {
     }
 }
 
-fn log_lockout_ends(ended: &[Option<IpAddr>], ipv6_prefix: u8) {
-    for key in ended {
+fn log_lockout_ends(ended: &Ended, now: Instant, ipv6_prefix: u8) {
+    for (key, until) in ended {
+        // 終了は期限後の最初の要求か掃除で気づくので、実際の終了時刻は
+        // 記録の時刻より前になる。何秒前に終わっていたかを添える。
         tracing::warn!(
             group = %display_group(*key, ipv6_prefix),
+            ended_secs_ago = now.saturating_duration_since(*until).as_secs(),
             "管理用待ち受けの送信元の締め出しを終了しました"
         );
     }
@@ -568,5 +621,162 @@ mod tests {
     fn delay_doubles_up_to_the_cap() {
         let secs: Vec<f64> = (1..=7).map(|n| delay_for(n).as_secs_f64()).collect();
         assert_eq!(secs, [0.5, 1.0, 2.0, 4.0, 5.0, 5.0, 5.0]);
+    }
+
+    fn ip(text: &str) -> Option<IpAddr> {
+        Some(text.parse().unwrap())
+    }
+
+    /// 表の項目を作る。`locked`: 締め出し中か、`age`: 最後の活動からの経過。
+    fn entry(now: Instant, locked: bool, age_secs: u64) -> Entry {
+        let seen = now - Duration::from_secs(age_secs);
+        Entry {
+            failures: VecDeque::from([seen]),
+            consecutive: 1,
+            last_failure: Some(seen),
+            locked_until: locked.then(|| now + LOCKOUT_DURATION),
+            last_seen: Some(seen),
+        }
+    }
+
+    fn state_with(entries: Vec<(&str, Entry)>, now: Instant) -> State {
+        State {
+            entries: entries.into_iter().map(|(k, e)| (ip(k), e)).collect(),
+            last_prune: now,
+        }
+    }
+
+    /// 上限に達した時、期限切れの項目を先に捨てる（生きている項目は残す）。
+    #[tokio::test(start_paused = true)]
+    async fn make_room_drops_expired_entries_first() {
+        let now = Instant::now();
+        tokio::time::advance(FAILURE_WINDOW + Duration::from_secs(10)).await;
+        let later = Instant::now();
+        // 期限切れの項目は、窓の記録は古いが最後の活動は最も新しい（最後の活動で
+        // 選ぶと、生きている項目の方が先に捨てられてしまう配置）。
+        let mut expired = entry(now, false, 0);
+        expired.last_seen = Some(later);
+        let mut state = state_with(
+            vec![
+                ("10.0.0.1", expired),
+                ("10.0.0.2", entry(later, false, 50)), // 生きている
+                ("10.0.0.3", entry(later, true, 100)), // 締め出し中
+            ],
+            later,
+        );
+        let mut ended = Ended::new();
+        state.make_room(&ip("10.0.0.9"), later, 3, &mut ended);
+        assert!(!state.entries.contains_key(&ip("10.0.0.1")));
+        assert!(state.entries.contains_key(&ip("10.0.0.2")));
+        assert!(state.entries.contains_key(&ip("10.0.0.3")));
+    }
+
+    /// 期限切れが無ければ、締め出し中でないもののうち最後の活動が最も古い項目を
+    /// 捨てる。締め出し中の項目は、より古くても残す。
+    #[tokio::test(start_paused = true)]
+    async fn make_room_evicts_oldest_non_locked_and_keeps_locked() {
+        let now = Instant::now();
+        let mut state = state_with(
+            vec![
+                ("10.0.0.1", entry(now, true, 200)), // 締め出し中で最も古い
+                ("10.0.0.2", entry(now, false, 50)), // 捨てる対象（非締め出しで最古）
+                ("10.0.0.3", entry(now, false, 10)),
+            ],
+            now,
+        );
+        let mut ended = Ended::new();
+        state.make_room(&ip("10.0.0.9"), now, 3, &mut ended);
+        assert_eq!(state.entries.len(), 2);
+        assert!(
+            state.entries.contains_key(&ip("10.0.0.1")),
+            "締め出し中は残す"
+        );
+        assert!(!state.entries.contains_key(&ip("10.0.0.2")));
+        assert!(state.entries.contains_key(&ip("10.0.0.3")));
+    }
+
+    /// 全てが締め出し中の時だけ、最後の活動が最も古い締め出し中の項目を捨てる。
+    #[tokio::test(start_paused = true)]
+    async fn make_room_evicts_locked_entries_last() {
+        let now = Instant::now();
+        let mut state = state_with(
+            vec![
+                ("10.0.0.1", entry(now, true, 30)),
+                ("10.0.0.2", entry(now, true, 90)),
+                ("10.0.0.3", entry(now, true, 60)),
+            ],
+            now,
+        );
+        let mut ended = Ended::new();
+        state.make_room(&ip("10.0.0.9"), now, 3, &mut ended);
+        assert_eq!(state.entries.len(), 2);
+        assert!(!state.entries.contains_key(&ip("10.0.0.2")));
+        // 既に追跡中の送信元の更新では何も捨てない
+        state.make_room(&ip("10.0.0.1"), now, 2, &mut ended);
+        assert_eq!(state.entries.len(), 2);
+    }
+
+    /// 守り全体でも上限を超えず、締め出し中の送信元は押し出されない。
+    #[tokio::test(start_paused = true)]
+    async fn guard_keeps_locked_source_when_table_is_full() {
+        let guard = AdminGuard::with_capacity(Vec::new(), 64, 3);
+        let victim = ip("198.51.100.5");
+        for _ in 0..LOCKOUT_THRESHOLD {
+            guard.record_failure(victim, "/x");
+        }
+        for i in 1..=10 {
+            guard.record_failure(ip(&format!("203.0.113.{i}")), "/x");
+        }
+        assert!(guard.lock().entries.len() <= 3);
+        assert!(matches!(guard.admit(victim), Admission::LockedOut { .. }));
+    }
+
+    /// 403 の記録の間引きは、IPv6 では同じ /64 を 1 つの送信元として行う
+    /// （アドレスを替えても記録の頻度と主記憶の使用量を増やせない）。
+    #[tokio::test(start_paused = true)]
+    async fn forbidden_log_throttle_groups_by_source_key() {
+        let guard = AdminGuard::new(Vec::new(), 64);
+        let now = Instant::now();
+        assert!(guard.forbidden_log_due(ip("2001:db8:1:2::1"), now));
+        assert!(
+            !guard.forbidden_log_due(ip("2001:db8:1:2::2"), now),
+            "同じ /64"
+        );
+        assert!(
+            guard.forbidden_log_due(ip("2001:db8:1:3::1"), now),
+            "別の /64"
+        );
+        assert_eq!(guard.forbidden_log.lock().unwrap().seen.len(), 2);
+        // 間隔が過ぎれば同じ /64 でも再び記録する
+        tokio::time::advance(FORBIDDEN_LOG_INTERVAL).await;
+        assert!(guard.forbidden_log_due(ip("2001:db8:1:2::3"), Instant::now()));
+        // /128 ならアドレスごと
+        let exact = AdminGuard::new(Vec::new(), 128);
+        let now = Instant::now();
+        assert!(exact.forbidden_log_due(ip("2001:db8:1:2::1"), now));
+        assert!(exact.forbidden_log_due(ip("2001:db8:1:2::2"), now));
+    }
+
+    /// 403 の記録の表が満杯の時は、新しい送信元の記録を諦める。期限切れの項目を
+    /// 掃除して場所を空けるのは、掃除の間隔が過ぎた後だけ。
+    #[tokio::test(start_paused = true)]
+    async fn forbidden_log_when_full_skips_new_keys_until_prune_is_due() {
+        let guard = AdminGuard::with_capacity(Vec::new(), 64, 2);
+        let t0 = Instant::now();
+        assert!(guard.forbidden_log_due(ip("10.0.0.1"), t0));
+        assert!(guard.forbidden_log_due(ip("10.0.0.2"), t0));
+        assert!(!guard.forbidden_log_due(ip("10.0.0.3"), t0), "満杯");
+        tokio::time::advance(Duration::from_secs(30)).await;
+        assert!(
+            !guard.forbidden_log_due(ip("10.0.0.3"), Instant::now()),
+            "項目は有効で、掃除の間隔も経っていない"
+        );
+        assert_eq!(guard.forbidden_log.lock().unwrap().seen.len(), 2);
+        tokio::time::advance(PRUNE_INTERVAL).await;
+        assert!(
+            guard.forbidden_log_due(ip("10.0.0.3"), Instant::now()),
+            "掃除の間隔が過ぎて、期限切れの項目が捨てられた"
+        );
+        assert_eq!(guard.forbidden_log.lock().unwrap().seen.len(), 1);
     }
 }

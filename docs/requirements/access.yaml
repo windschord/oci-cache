@@ -403,6 +403,22 @@ requirements:
         ref: tests/access.rs::admin_ipv4_addresses_are_not_grouped
       - kind: test
         ref: tests/access.rs::admin_ipv6_prefix_config_is_validated
+      - kind: server-test
+        ref: tests/access.rs::admin_ipv4_mapped_ipv6_is_counted_with_the_ipv4_address
+      - kind: test
+        ref: tests/access.rs::admin_success_after_lockout_began_is_rejected
+      - kind: test
+        ref: src/server/admin_guard.rs::make_room_drops_expired_entries_first
+      - kind: test
+        ref: src/server/admin_guard.rs::make_room_evicts_oldest_non_locked_and_keeps_locked
+      - kind: test
+        ref: src/server/admin_guard.rs::make_room_evicts_locked_entries_last
+      - kind: test
+        ref: src/server/admin_guard.rs::guard_keeps_locked_source_when_table_is_full
+      - kind: test
+        ref: src/server/admin_guard.rs::forbidden_log_throttle_groups_by_source_key
+      - kind: test
+        ref: src/server/admin_guard.rs::forbidden_log_when_full_skips_new_keys_until_prune_is_due
 
   - id: REQ-0084
     title: 認証失敗への遅延
@@ -450,6 +466,8 @@ requirements:
     verification:
       - kind: server-test
         ref: tests/access.rs::admin_failures_and_lockout_are_logged_with_source_but_not_token
+      - kind: server-test
+        ref: tests/access.rs::admin_lockout_end_log_includes_actual_end_time
 
   - id: REQ-0086
     title: 管理用待ち受けの送信元の制限

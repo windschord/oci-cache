@@ -25,7 +25,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use super::admin_guard::{
-    source_of, AdminGuard, Admission, Cidr, FailureOutcome, DEFAULT_IPV6_PREFIX,
+    source_of, AdminGuard, Admission, Cidr, FailureOutcome, SuccessOutcome, DEFAULT_IPV6_PREFIX,
 };
 use super::AppState;
 use crate::storage::{validate_value, DenyError, DenyKind};
@@ -118,8 +118,12 @@ async fn require_token(
     });
     let source = source_of(&request);
     if authorized {
-        admin.guard.record_success(source);
-        next.run(request).await
+        // `admit` の後に別の要求の失敗で締め出しが始まっていたら、正しい
+        // トークンでも通さない（REQ-0083。応答の差から推測の成否が分かるため）。
+        match admin.guard.record_success(source) {
+            SuccessOutcome::Ok => next.run(request).await,
+            SuccessOutcome::LockedOut { retry_after_secs } => locked_out_response(retry_after_secs),
+        }
     } else {
         // 失敗を数えて記録し（REQ-0083 / 0085。トークンの値は記録しない）、
         // 連続失敗に応じて待ってから返す（REQ-0084）。待つ間はロックを持たない。

@@ -2394,6 +2394,28 @@ async fn admin_failures_and_lockout_are_logged_with_source_but_not_token() {
     assert!(!log.contains(TOKEN), "{log}");
 }
 
+/// REQ-0085: 締め出しの終了の記録に、実際の終了時刻（何秒前に終わったか）を
+/// 添える。終了は期限後の最初の要求で気づくので、記録の時刻とは異なる。
+#[tokio::test(start_paused = true)]
+async fn admin_lockout_end_log_includes_actual_end_time() {
+    let capture = captured_log();
+    let (admin, _dir) = admin_with_sources(&[]);
+    let client = from(&admin, "203.0.113.77");
+    fail_times(&client, 10).await;
+    // 10 回目の失敗の記録（= 締め出しの開始）の 5 秒の遅延の後。期限の 3 分後に来る
+    tokio::time::advance(Duration::from_secs(15 * 60 - 5 + 180)).await;
+    let (status, _) = list_with(&client, Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    let end: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains("203.0.113.77") && l.contains("締め出しを終了しました"))
+        .collect();
+    assert_eq!(end.len(), 1, "{log}");
+    assert!(end[0].contains("ended_secs_ago=180"), "{}", end[0]);
+}
+
 /// REQ-0086: 許可範囲の外の送信元は、認証より前に HTTP 403 で拒否する
 /// （正しいトークンでも、静的資産でも、送信元が分からない要求でも）。
 #[tokio::test(start_paused = true)]
@@ -2612,6 +2634,64 @@ async fn admin_ipv4_addresses_are_not_grouped() {
     }
     let (status, _) = list_with(&from(&admin, "198.51.100.200"), Some(TOKEN)).await;
     assert_eq!(status, StatusCode::OK);
+}
+
+/// REQ-0083: IPv4 射影の IPv6 アドレス（`::ffff:10.0.0.1`）は IPv4 の
+/// `10.0.0.1` と同じ送信元として数える（両方のアドレス族で待ち受ける環境で
+/// 同じ利用者が 2 つの形で見える。形を替えて締め出しを避けられない）。
+#[tokio::test(start_paused = true)]
+async fn admin_ipv4_mapped_ipv6_is_counted_with_the_ipv4_address() {
+    let (admin, _dir) = admin_with_prefix(&[], 64);
+    let mapped = from(&admin, "::ffff:10.0.0.1");
+    let plain = from(&admin, "10.0.0.1");
+    for _ in 0..5 {
+        fail_times(&mapped, 1).await;
+        fail_times(&plain, 1).await;
+    }
+    // 合わせて 10 回。どちらの形でも、正しいトークンで 429
+    let (status, _) = list_with(&mapped, Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    let (status, _) = list_with(&plain, Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    // 別の IPv4 アドレスは巻き込まない
+    let (status, _) = list_with(&from(&admin, "10.0.0.2"), Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+/// REQ-0083: `admit` を通った後、成功の記録の前に別の要求の失敗で締め出しが
+/// 始まった並行要求は、正しいトークンでも通さない（通すと、締め出しの後に
+/// 応答の差から推測の成否が分かる）。ミドルウェアが使う守りの API を、
+/// その順序（admit → 10 回目の失敗 → record_success）で呼んで確かめる。
+#[tokio::test(start_paused = true)]
+async fn admin_success_after_lockout_began_is_rejected() {
+    use oci_cache::server::admin_guard::{AdminGuard, Admission, FailureOutcome, SuccessOutcome};
+    let guard = AdminGuard::new(Vec::new(), 64);
+    let ip = Some("198.51.100.5".parse().unwrap());
+    // 並行要求 A は締め出しの前に admit を通る
+    assert!(matches!(guard.admit(ip), Admission::Allowed));
+    for _ in 0..10 {
+        assert!(matches!(
+            guard.record_failure(ip, "/admin/api/denylist"),
+            FailureOutcome::Delay(_)
+        ));
+    }
+    // A が正しいトークンで成功を記録しに来た時は、締め出し中として拒否する
+    match guard.record_success(ip) {
+        SuccessOutcome::LockedOut { retry_after_secs } => {
+            assert!(
+                (899..=900).contains(&retry_after_secs),
+                "{retry_after_secs}"
+            );
+        }
+        SuccessOutcome::Ok => panic!("締め出しの後の成功を通した"),
+    }
+    // 別の送信元は影響を受けない。締め出しが明ければ通る
+    assert_eq!(
+        guard.record_success(Some("198.51.100.6".parse().unwrap())),
+        SuccessOutcome::Ok
+    );
+    tokio::time::advance(Duration::from_secs(15 * 60 + 1)).await;
+    assert_eq!(guard.record_success(ip), SuccessOutcome::Ok);
 }
 
 /// REQ-0084: 連続失敗の遅延も同じ /64 で共有する。別アドレスの 2 回目の失敗は 1 秒。
