@@ -754,7 +754,7 @@ def check_duplicates(reg: Registry) -> list[dict]:
 _RUST_FN_RE = re.compile(
     r"^[ \t]*(?:pub(?:\([^)]*\))?\s+)?(?:(?:async|const|unsafe)\s+)*fn\s+([A-Za-z0-9_]+)", re.M)
 # 呼び出しの形で照合する（コメントや識別子の一部には当たらない）。管理用の待ち受けも通る経路に数える
-_SERVER_ENTRY_CALL_RE = re.compile(r"\bbuild_(?:admin_)?router(?:_shared)?\s*\(")
+_SERVER_ENTRY_CALL_RE = re.compile(r"\bbuild_(?:admin_)?router(?:_shared|_with_sources)?\s*\(")
 
 
 def _mask_rust(text: str) -> str:
@@ -846,7 +846,7 @@ def _rust_fn_bodies(text: str) -> dict[str, str]:
 def server_routed_tests(path: Path) -> dict[str, bool]:
     """テストファイル内の各関数が、サーバ経路を通るかを返す.
 
-    関数本体が build_router 系（build_router / build_router_shared / build_admin_router）を
+    関数本体が build_router 系（build_router / build_router_shared / build_admin_router / build_admin_router_with_sources）を
     呼ぶか、同じファイルの補助関数（それ自身が到達するもの）を呼ぶ場合に真とする。
     補助関数は固定点まで辿る。これは「ルータを組み立てて呼んでいる」ことの文字列検査で、
     そのルータへ実際に要求を送ることまでは確認しない（CLAUDE.md を参照）。

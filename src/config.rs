@@ -13,6 +13,7 @@ use figment::Figment;
 use serde::Deserialize;
 
 use crate::routing::{RoutingConfig, UpstreamCredentials};
+use crate::server::admin_guard::{Cidr, InvalidCidr};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -41,6 +42,8 @@ pub enum ConfigError {
     NotFound(PathBuf),
     #[error("[admin] token は {MIN_ADMIN_TOKEN_CHARS} 文字以上の、空白を含まない可視 ASCII 文字だけにしてください（REQ-0067）")]
     AdminTokenTooShort,
+    #[error("[admin] allowed_sources の {0}（REQ-0086）")]
+    InvalidAllowedSource(InvalidCidr),
 }
 
 /// REQ-0067: 管理用トークンの最小の文字数。
@@ -55,6 +58,8 @@ pub const DEFAULT_ADMIN_LISTEN: &str = "127.0.0.1:5001";
 pub struct AdminConfig {
     pub listen: String,
     pub token: String,
+    /// REQ-0086: 許可する送信元アドレスの範囲。空なら送信元で制限しない。
+    pub allowed_sources: Vec<Cidr>,
 }
 
 /// 起動に使う、読み込み済みの設定一式。
@@ -105,6 +110,15 @@ impl Config {
             _ => return Err(ConfigError::IncompleteTls),
         };
 
+        // 不正な CIDR は、トークンの有無によらず起動を失敗させる（REQ-0086）。
+        let allowed_sources = raw
+            .admin
+            .allowed_sources
+            .iter()
+            .map(|text| text.parse::<Cidr>())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(ConfigError::InvalidAllowedSource)?;
+
         let admin = match raw.admin.token.as_deref() {
             None => None,
             Some(token) => {
@@ -120,6 +134,7 @@ impl Config {
                 Some(AdminConfig {
                     listen: raw.admin.listen.clone(),
                     token: token.to_string(),
+                    allowed_sources,
                 })
             }
         };
@@ -262,6 +277,8 @@ impl Default for RawUi {
 struct RawAdmin {
     listen: String,
     token: Option<String>,
+    /// REQ-0086。環境変数では `OCI_CACHE_ADMIN__ALLOWED_SOURCES='["10.0.0.0/8"]'`。
+    allowed_sources: Vec<String>,
 }
 
 impl Default for RawAdmin {
@@ -269,6 +286,7 @@ impl Default for RawAdmin {
         Self {
             listen: DEFAULT_ADMIN_LISTEN.to_string(),
             token: None,
+            allowed_sources: Vec::new(),
         }
     }
 }

@@ -18,7 +18,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use oci_cache::config::Config;
-use oci_cache::server::{build_admin_router, build_router_shared, serve_tls_on, AppState};
+use oci_cache::server::{
+    build_admin_router_with_sources, build_router_shared, serve_tls_on, AppState,
+};
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -124,7 +126,11 @@ async fn run(config: Config) -> std::io::Result<()> {
                 listen = %admin_config.listen,
                 "oci-cache: 管理用待ち受けを開始します"
             );
-            let admin_app = build_admin_router(state.clone(), &admin_config.token);
+            let admin_app = build_admin_router_with_sources(
+                state.clone(),
+                &admin_config.token,
+                admin_config.allowed_sources.clone(),
+            );
             Some((admin_listener, admin_app))
         }
         None => {
@@ -200,7 +206,13 @@ async fn serve(
         None => {
             listener.set_nonblocking(true)?;
             let listener = tokio::net::TcpListener::from_std(listener)?;
-            axum::serve(listener, app.into_make_service()).await
+            // 管理用待ち受けが送信元アドレスで制限・締め出しするため、接続の
+            // 相手アドレスを要求へ載せる（REQ-0083 / 0086）。
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
         }
     }
 }

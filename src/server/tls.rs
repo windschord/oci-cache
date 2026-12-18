@@ -24,6 +24,6 @@ pub async fn serve_tls_on(
     listener.set_nonblocking(true)?;
     let config = RustlsConfig::from_pem_file(cert_path, key_path).await?;
     axum_server::tls_rustls::from_tcp_rustls(listener, config)?
-        .serve(app.into_make_service())
+        .serve(app.into_make_service_with_connect_info::<std::net::SocketAddr>())
         .await
 }

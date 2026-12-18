@@ -2140,3 +2140,321 @@ async fn dot_segments_are_rejected_when_registering() {
         serde_json::json!([])
     );
 }
+
+// ---------------------------------------------------------------------------
+// 管理用待ち受けの認証の強化（REQ-0083 〜 0086）
+//
+// 時間は `start_paused = true` で止めてあり、`sleep` と `advance` は実時間を
+// 使わずに進む。送信元アドレスは `MockConnectInfo` で与える（実際の待ち受けでは
+// `into_make_service_with_connect_info` が接続の相手アドレスを載せる）。
+// ---------------------------------------------------------------------------
+
+use axum::extract::connect_info::MockConnectInfo;
+use oci_cache::server::admin_guard::Cidr;
+use oci_cache::server::build_admin_router_with_sources;
+use std::net::SocketAddr;
+use tokio::time::Instant;
+
+fn admin_with_sources(sources: &[&str]) -> (axum::Router, TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    // 管理用待ち受けしか使わないので、上流には届かない宛先でよい
+    let state = new_state(dir.path(), "http://127.0.0.1:9");
+    let allowed = sources.iter().map(|s| s.parse::<Cidr>().unwrap()).collect();
+    (build_admin_router_with_sources(state, TOKEN, allowed), dir)
+}
+
+/// `router` を、接続元が `ip` であるものとして呼べるようにする。状態は共有される。
+fn from(router: &axum::Router, ip: &str) -> axum::Router {
+    let addr = SocketAddr::new(ip.parse().unwrap(), 40000);
+    router.clone().layer(MockConnectInfo(addr))
+}
+
+async fn list_with(
+    router: &axum::Router,
+    token: Option<&str>,
+) -> (StatusCode, axum::http::HeaderMap) {
+    let (status, headers, _) = send(router, "GET", "/admin/api/denylist", token, None).await;
+    (status, headers)
+}
+
+async fn fail_times(router: &axum::Router, times: usize) {
+    for _ in 0..times {
+        let (status, _) = list_with(router, Some("wrong-token-wrong-token")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+}
+
+/// REQ-0083: 同じ送信元からの失敗が 5 分以内に 10 回に達すると、正しい
+/// トークンでも HTTP 429 で拒否し、Retry-After で残りの秒数を示す。
+#[tokio::test(start_paused = true)]
+async fn admin_source_is_locked_out_after_ten_failures_even_with_correct_token() {
+    let (admin, _dir) = admin_with_sources(&[]);
+    let client = from(&admin, "198.51.100.5");
+
+    // 9 回目までは 401 のまま。まだ締め出されていないので正しいトークンは通る
+    fail_times(&client, 9).await;
+    // 10 回目の失敗で締め出しが始まる（この応答自体は 401）
+    fail_times(&client, 1).await;
+
+    let (status, headers) = list_with(&client, Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    let retry_after: u64 = headers["retry-after"].to_str().unwrap().parse().unwrap();
+    // 10 回目の応答は 5 秒の遅延を挟むため、残りは 900 秒より少し短い
+    assert!((890..=900).contains(&retry_after), "{retry_after}");
+
+    // 間違ったトークンでも 429（認証を確かめない）
+    let (status, _) = list_with(&client, Some("wrong-token-wrong-token")).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+}
+
+/// REQ-0083: 締め出しは送信元ごと。ほかの送信元には及ばず、管理画面の
+/// 静的資産を含む待ち受け全体で効く。
+#[tokio::test(start_paused = true)]
+async fn admin_lockout_is_per_source_and_covers_static_assets() {
+    let (admin, _dir) = admin_with_sources(&[]);
+    let attacker = from(&admin, "198.51.100.5");
+    let operator = from(&admin, "198.51.100.6");
+    fail_times(&attacker, 10).await;
+
+    let (status, _, _) = send(&attacker, "GET", "/", None, None).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+
+    let (status, _) = list_with(&operator, Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = send(&operator, "GET", "/", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+/// REQ-0083: 締め出しは 15 分で終わる。
+#[tokio::test(start_paused = true)]
+async fn admin_lockout_ends_after_fifteen_minutes() {
+    let (admin, _dir) = admin_with_sources(&[]);
+    let client = from(&admin, "198.51.100.5");
+    fail_times(&client, 10).await;
+    // 10 回目の応答は 5 秒の遅延を挟むので、締め出しの開始から 5 秒経っている
+    tokio::time::advance(Duration::from_secs(14 * 60 + 54)).await;
+    let (status, _) = list_with(&client, Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "15 分の手前");
+
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let (status, _) = list_with(&client, Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::OK, "15 分を過ぎた");
+
+    // 締め出しが明けた後は数え直し。1 回の失敗で再び締め出さない
+    fail_times(&client, 1).await;
+    let (status, _) = list_with(&client, Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+/// REQ-0083: 5 分より前の失敗は数えない。5 分以内なら積み上がる。
+#[tokio::test(start_paused = true)]
+async fn admin_failures_older_than_five_minutes_do_not_count() {
+    let (admin, _dir) = admin_with_sources(&[]);
+
+    // 5 分より前の 9 回は数えない。続く 9 回を足しても締め出されない
+    let old = from(&admin, "198.51.100.5");
+    fail_times(&old, 9).await;
+    tokio::time::advance(Duration::from_secs(5 * 60)).await;
+    fail_times(&old, 9).await;
+    let (status, _) = list_with(&old, Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // 5 分以内（窓の内側）に分けた 5 回と 5 回は合わせて 10 回になる
+    let recent = from(&admin, "198.51.100.6");
+    fail_times(&recent, 5).await;
+    tokio::time::advance(Duration::from_secs(2 * 60)).await;
+    fail_times(&recent, 5).await;
+    let (status, _) = list_with(&recent, Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+}
+
+async fn timed_failure(router: &axum::Router) -> Duration {
+    let started = Instant::now();
+    let (status, _) = list_with(router, Some("wrong-token-wrong-token")).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    started.elapsed()
+}
+
+fn assert_delay(actual: Duration, expected_ms: u64) {
+    let expected = Duration::from_millis(expected_ms);
+    assert!(
+        actual >= expected && actual < expected + Duration::from_millis(5),
+        "{actual:?} != {expected:?}"
+    );
+}
+
+/// REQ-0084: 失敗への遅延は 0.5 → 1 → 2 → 4 → 5 秒（上限）。
+#[tokio::test(start_paused = true)]
+async fn admin_failure_delay_doubles_up_to_five_seconds() {
+    let (admin, _dir) = admin_with_sources(&[]);
+    let client = from(&admin, "198.51.100.5");
+    for expected_ms in [500, 1000, 2000, 4000, 5000, 5000, 5000, 5000, 5000] {
+        assert_delay(timed_failure(&client).await, expected_ms);
+    }
+}
+
+/// REQ-0084: 連続失敗の回数は、成功した時と、窓（5 分）が過ぎた時に数え直す。
+/// 遅延はほかの送信元の失敗に影響されない。
+#[tokio::test(start_paused = true)]
+async fn admin_failure_counter_resets_on_success_and_after_window() {
+    let (admin, _dir) = admin_with_sources(&[]);
+    let client = from(&admin, "198.51.100.5");
+    let other = from(&admin, "198.51.100.6");
+
+    for expected_ms in [500, 1000, 2000] {
+        assert_delay(timed_failure(&client).await, expected_ms);
+    }
+    // ほかの送信元の失敗は数えない
+    assert_delay(timed_failure(&other).await, 500);
+    // 成功で数え直す
+    let (status, _) = list_with(&client, Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_delay(timed_failure(&client).await, 500);
+    assert_delay(timed_failure(&client).await, 1000);
+
+    // 窓が過ぎても数え直す
+    tokio::time::advance(Duration::from_secs(5 * 60)).await;
+    assert_delay(timed_failure(&client).await, 500);
+}
+
+/// `tracing` の出力を取り込む書き込み先。
+#[derive(Clone, Default)]
+struct LogCapture(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogCapture {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogCapture {
+    type Writer = LogCapture;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// このテストバイナリ全体の記録を 1 か所へ集める。スレッドごとの購読者は、
+/// 並列に動く他のテストの呼び出し箇所の登録と競合して取りこぼすことがある
+/// ため、全体で 1 つだけ入れる。他のテストの記録も混ざるので、使う側は
+/// 自分の送信元アドレスで行を絞ること。
+fn captured_log() -> &'static LogCapture {
+    static CAPTURE: std::sync::OnceLock<LogCapture> = std::sync::OnceLock::new();
+    CAPTURE.get_or_init(|| {
+        let capture = LogCapture::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(capture.clone())
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::set_global_default(subscriber).unwrap();
+        capture
+    })
+}
+
+/// REQ-0085: 認証失敗・締め出しの開始と終了が送信元アドレス付きで記録され、
+/// トークン（示された値を含む）は記録に含まれない。
+#[tokio::test(start_paused = true)]
+async fn admin_failures_and_lockout_are_logged_with_source_but_not_token() {
+    let capture = captured_log();
+
+    let leaked = "leaky-wrong-token-12345";
+    let (admin, _dir) = admin_with_sources(&[]);
+    let client = from(&admin, "203.0.113.7");
+    for _ in 0..10 {
+        let (status, _) = list_with(&client, Some(leaked)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    // 締め出し中は、正しいトークンを示しても記録にその値を残さない
+    let (status, _) = list_with(&client, Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    tokio::time::advance(Duration::from_secs(15 * 60)).await;
+    let (status, _) = list_with(&client, Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    let mine: Vec<&str> = log.lines().filter(|l| l.contains("203.0.113.7")).collect();
+    let has = |text: &str| mine.iter().any(|l| l.contains(text));
+    assert!(has("認証に失敗しました"), "{mine:#?}");
+    assert!(has("締め出しました"), "{mine:#?}");
+    assert!(has("締め出しを終了しました"), "{mine:#?}");
+    // 失敗 10 回分と、開始・終了の記録
+    assert_eq!(mine.len(), 12, "{mine:#?}");
+    assert!(!log.contains(leaked), "{log}");
+    assert!(!log.contains(TOKEN), "{log}");
+}
+
+/// REQ-0086: 許可範囲の外の送信元は、認証より前に HTTP 403 で拒否する
+/// （正しいトークンでも、静的資産でも、送信元が分からない要求でも）。
+#[tokio::test(start_paused = true)]
+async fn admin_source_outside_allowed_range_is_forbidden_before_auth() {
+    let (admin, _dir) = admin_with_sources(&["10.0.0.0/8", "::1/128"]);
+    let outside = from(&admin, "192.0.2.1");
+
+    let (status, _) = list_with(&outside, Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // トークンが無くても 401 ではなく 403（認証の成否を見せない）
+    let (status, _) = list_with(&outside, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = send(&outside, "GET", "/", None, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // 範囲の外は IPv6 でも
+    let (status, _) = list_with(&from(&admin, "::2"), Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // 送信元が分からない要求は、範囲内と確かめられないので通さない
+    let (status, _) = list_with(&admin, Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+/// REQ-0086: 範囲の中の送信元は認証へ進む。範囲が未設定なら、どの送信元も
+/// 制限しない。
+#[tokio::test(start_paused = true)]
+async fn admin_source_inside_allowed_range_passes_and_unset_allows_all() {
+    let (admin, _dir) = admin_with_sources(&["10.0.0.0/8", "::1/128"]);
+    let (status, _) = list_with(&from(&admin, "10.1.2.3"), Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = list_with(&from(&admin, "10.1.2.3"), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = list_with(&from(&admin, "::1"), Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (open, _dir) = admin_with_sources(&[]);
+    for ip in ["192.0.2.1", "10.1.2.3", "2001:db8::1"] {
+        let (status, _) = list_with(&from(&open, ip), Some(TOKEN)).await;
+        assert_eq!(status, StatusCode::OK, "{ip}");
+    }
+}
+
+/// REQ-0086: CIDR として解釈できない値は、起動（設定の読み込み）を失敗させる。
+/// トークンが無くても同じ。
+#[test]
+fn admin_invalid_allowed_source_fails_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    for bad in ["10.0.0.0/33", "10.0.0.0", "not-an-address/8", ""] {
+        let result = Config::load(&write_config(
+            dir.path(),
+            &format!(
+                "[admin]\ntoken = \"{TOKEN}\"\nallowed_sources = [\"10.0.0.0/8\", \"{bad}\"]\n"
+            ),
+        ));
+        assert!(
+            matches!(result, Err(ConfigError::InvalidAllowedSource(_))),
+            "{bad}"
+        );
+    }
+    let result = Config::load(&write_config(
+        dir.path(),
+        "[admin]\nallowed_sources = [\"10.0.0.0/33\"]\n",
+    ));
+    assert!(matches!(result, Err(ConfigError::InvalidAllowedSource(_))));
+
+    let ok = Config::load(&write_config(
+        dir.path(),
+        &format!("[admin]\ntoken = \"{TOKEN}\"\nallowed_sources = [\"10.0.0.0/8\", \"::1/128\"]\n"),
+    ))
+    .unwrap();
+    assert_eq!(ok.admin.unwrap().allowed_sources.len(), 2);
+}

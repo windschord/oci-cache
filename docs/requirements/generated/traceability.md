@@ -86,6 +86,10 @@
 | US-007 | REQ-0071 | システムはタグの拒否で、そのタグが指す config と層（layer）のダイジェストを、運用者が指定した場合に限って拒否しなければならない。指定しない場合、他のイメージと共有されている層の取得を妨げてはならない | server-test:tests/access.rs::layers_are_denied_only_when_requested, server-test:tests/access.rs::layer_denial_follows_image_index_children | ○ |
 | US-007 | REQ-0072 | 運用者がタグの拒否を解除した時、システムはそのタグだけに由来する拒否もまとめて解除しなければならない。他のタグの拒否や運用者の直接登録でも拒否されているダイジェストは、拒否を続けなければならない。タグに由来するだけのダイジェストを、タグを解除せずに単独で解除する操作は受け付けてはならない | server-test:tests/access.rs::lifting_a_tag_denial_keeps_digests_denied_by_other_entries, server-test:tests/access.rs::derived_digest_cannot_be_lifted_on_its_own, server-test:tests/access.rs::lifting_a_direct_digest_denial_keeps_the_tag_derived_denial | ○ |
 | US-007 | REQ-0073 | 運用者が管理用待ち受けで Web UI を開いた時、システムはキャッシュ済みのイメージとタグの一覧を提示し、選んだタグの拒否と、その解除の操作を提供しなければならない。タグ以外の対象は、運用者が選ぶ操作と分けて提供しなければならない | server-test:tests/access.rs::admin_images_lists_cached_tags, server-test:tests/access.rs::admin_ui_offers_tag_selection | ○ |
+| US-007 | REQ-0083 | 管理用待ち受けで、同じ送信元アドレスからの認証失敗が 5 分以内に 10 回に達した時、システムはその送信元からの管理用待ち受けへの要求を 15 分間、認証を確かめずに HTTP 429 Too Many Requests で拒否し、Retry-After ヘッダで残りの秒数を示さなければならない | server-test:tests/access.rs::admin_source_is_locked_out_after_ten_failures_even_with_correct_token, server-test:tests/access.rs::admin_lockout_is_per_source_and_covers_static_assets, server-test:tests/access.rs::admin_lockout_ends_after_fifteen_minutes, server-test:tests/access.rs::admin_failures_older_than_five_minutes_do_not_count | ○ |
+| US-007 | REQ-0084 | 認証に失敗した要求に対し、システムはその送信元の連続失敗の回数に応じて 0.5 秒から倍々に延ばし、上限を 5 秒として待ってから HTTP 401 Unauthorized を返さなければならない（1 回目 0.5 秒、2 回目 1 秒、3 回目 2 秒、4 回目 4 秒、5 回目以降 5 秒）。連続失敗の回数は、認証に成功した時、または最後の失敗から 5 分が経った時に数え直す | server-test:tests/access.rs::admin_failure_delay_doubles_up_to_five_seconds, server-test:tests/access.rs::admin_failure_counter_resets_on_success_and_after_window | ○ |
+| US-007 | REQ-0085 | システムは管理用待ち受けでの認証失敗、締め出しの開始と終了を、送信元アドレスを含めて記録しなければならない。記録にトークンの値（要求が示した値を含む）を含めてはならない | server-test:tests/access.rs::admin_failures_and_lockout_are_logged_with_source_but_not_token | ○ |
+| US-007 | REQ-0086 | 管理用の許可する送信元アドレスの範囲（CIDR）が設定されている時、システムは範囲の外の送信元からの管理用待ち受けへの要求を、認証より前に HTTP 403 Forbidden で拒否しなければならない。設定されていない時は、送信元で制限してはならない。CIDR として解釈できない値が設定されている時は、起動を失敗させなければならない | server-test:tests/access.rs::admin_source_outside_allowed_range_is_forbidden_before_auth, server-test:tests/access.rs::admin_source_inside_allowed_range_passes_and_unset_allows_all, test:tests/access.rs::admin_invalid_allowed_source_fails_startup | ○ |
 | US-008 | REQ-0024 | 上流レジストリから blob を取得した時、システムは受信した内容から計算したダイジェストが要求したダイジェストと一致しない場合、その内容を保存せず誤りを返さなければならない | test:tests/storage.rs::digest_mismatch_rejects_and_does_not_store | - |
 | US-008 | REQ-0029 | ダイジェストを指定してマニフェストを上流レジストリから取得した時、システムは受信した内容から計算したダイジェストが要求したダイジェストと一致しない場合、その内容を保存せず誤りを返さなければならない | test:tests/storage.rs::manifest_digest_mismatch_rejects_and_does_not_store | - |
 | US-008 | REQ-0076 | タグを指定してマニフェストを上流から取得した時、上流が返した Docker-Content-Digest と、受信内容から計算したダイジェストが一致しない場合、システムはその内容を保存せず誤りを返さなければならない | server-test:tests/cache.rs::tag_manifest_with_mismatched_digest_header_is_rejected_and_not_stored, server-test:tests/cache.rs::tag_manifest_digest_mismatch_is_not_masked_by_stale_content, server-test:tests/cache.rs::tag_manifest_with_malformed_digest_header_is_not_treated_as_mismatch, server-test:tests/cache.rs::tag_manifest_with_matching_digest_header_is_stored_and_served | ○ |
@@ -98,8 +102,8 @@
 
 ## カバレッジ
 
-- 検証手段が定義された有効要求: 74/74（100%）
-- サーバ経路を通る検証（server-test）がある有効要求: 40/74
+- 検証手段が定義された有効要求: 78/78（100%）
+- サーバ経路を通る検証（server-test）がある有効要求: 44/78
 
 ## サーバ経由の検証がない有効な機能要求
 
