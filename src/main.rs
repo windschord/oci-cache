@@ -22,11 +22,20 @@ use oci_cache::server::{build_admin_router, build_router_shared, serve_tls_on, A
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    // 配布物の版をタグと突き合わせるため（docs/release.md）、設定の読み込みや
+    // ログの初期化より前に答えて終わる。引数が `--version` 単独のときだけ扱い、
+    // 他の引数との組み合わせは従来どおり `parse_args` が拒否する
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if matches!(args.as_slice(), [flag] if flag == "--version" || flag == "-V") {
+        println!("oci-cache {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
 
-    let config_path = match parse_args(std::env::args().skip(1)) {
+    let config_path = match parse_args(args.into_iter()) {
         Ok(path) => path,
         Err(message) => {
             eprintln!("{message}");
@@ -60,7 +69,7 @@ async fn main() -> ExitCode {
     }
 }
 
-/// `--config <path>` だけを受け付ける。待ち受け先やログの詳細といった他の
+/// `--config <path>` だけを受け付ける（`--version` は `main` が先に処理する）。待ち受け先やログの詳細といった他の
 /// 項目に CLI オプションを設けていないのは、それらが設定ファイル
 /// （figment 経由）の役割であり、CLI 引数と設定ファイルで同じ内容を
 /// 二重に扱わないようにするため。

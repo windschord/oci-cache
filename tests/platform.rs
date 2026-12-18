@@ -176,3 +176,18 @@ async fn tls_listener_accepts_configured_certificate() {
 
     server.abort();
 }
+
+/// 配布物の版をタグと突き合わせられるよう、`--version` が版を表示して正常終了する
+/// （リリースワークフローの検査が依存する。REQ-0053）。
+#[test]
+fn version_flag_prints_package_version() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_oci-cache"))
+        .arg("--version")
+        .output()
+        .expect("実行ファイルを起動できること");
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        format!("oci-cache {}", env!("CARGO_PKG_VERSION"))
+    );
+}

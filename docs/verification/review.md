@@ -53,6 +53,7 @@ ldd target/release/oci-cache
 
 `release.yml` はタグを起点に、amd64 と arm64 のそれぞれのランナーで
 ビルドする。手元で先に確かめたいときは workflow_dispatch から実行する。
+リリースの作り方は `docs/release.md` による。
 
 1. release ワークフローの `build` ジョブが両アーキテクチャで成功していること。
    片方が落ちた状態で `publish` へ進んでいないこと。`build` には成果物を

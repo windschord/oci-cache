@@ -4,6 +4,10 @@
 # 要求（REQ-0053）であり、配布は単一の実行ファイルで完結する（REQ-0050）。
 # 公開リポジトリなので arm64 のランナーがそのまま使え、クロスコンパイルの
 # 仕組みを持ち込まずに実機と同じ組み合わせで組める。
+#
+# タグの実行では、ビルドの前に verify ジョブで「タグと Cargo.toml の版の一致」と
+# 「タグの指すコミットが main にあり CI が成功している」ことを確かめる。
+# 手順は docs/release.md。
 name: release
 
 on:
@@ -19,8 +23,86 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # タグの実行だけで検査する。workflow_dispatch は「両アーキテクチャで組める」
+  # ことの確認が目的なので、検査せず成功扱いにしてビルドへ進める
+  verify:
+    name: タグと CI の検査
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # 版を間違えたまま公開すると、同じ版を作り直せない（docs/release.md）。
+      # タグ vX.Y.Z は Cargo.toml の version と一致していなければならない
+      - name: タグと Cargo.toml の版の一致
+        id: version
+        run: |
+          set -euo pipefail
+          version="$(cargo metadata --no-deps --format-version 1 --locked | jq -r '.packages[] | select(.name == "oci-cache") | .version')"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          if [ "${GITHUB_REF_TYPE}" != "tag" ]; then
+            echo "タグの実行ではないため、タグと版の照合は行いません。"
+            exit 0
+          fi
+          if [ "${GITHUB_REF_NAME}" != "v${version}" ]; then
+            echo "タグ ${GITHUB_REF_NAME} が Cargo.toml の版 v${version} と一致しません。" >&2
+            echo "版を上げる PR を先に merge し、その merge コミットにタグを付け直してください（docs/release.md）。" >&2
+            exit 1
+          fi
+          echo "タグ ${GITHUB_REF_NAME} は Cargo.toml の版と一致しています。"
+
+      # 緑でないコミットや main に無いコミットを配布しない。
+      # ワークフロー側で CI を待たず、main への push で済んだ結果を条件にする
+      - name: タグのコミットが main にあること
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          status="$(gh api "repos/${GITHUB_REPOSITORY}/compare/main...${GITHUB_SHA}" --jq .status)"
+          case "$status" in
+            identical|behind)
+              echo "タグのコミット ${GITHUB_SHA} は main に含まれています（${status}）。"
+              ;;
+            *)
+              echo "タグのコミット ${GITHUB_SHA} は main に含まれていません（${status}）。" >&2
+              echo "main へ merge したコミットにタグを付けてください。" >&2
+              exit 1
+              ;;
+          esac
+
+      - name: タグのコミットで CI が成功していること
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          failed=0
+          for wf in ci.yml conformance.yml req-lint.yml; do
+            ok="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/${wf}/runs?head_sha=${GITHUB_SHA}&event=push&status=completed&per_page=100" \
+              --jq '[.workflow_runs[] | select(.conclusion == "success")] | length')"
+            if [ "${ok}" -ge 1 ]; then
+              echo "${wf}: 成功した実行があります。"
+            else
+              echo "${wf}: コミット ${GITHUB_SHA} の main への push で成功した実行がありません。" >&2
+              failed=1
+            fi
+          done
+          if [ "${failed}" != 0 ]; then
+            echo "CI が成功するまでリリースしません。完了を待つか、失敗を直してからタグを付け直してください。" >&2
+            exit 1
+          fi
+
   build:
     name: ビルド (${{ matrix.arch }})
+    needs: verify
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     strategy:
@@ -39,6 +121,19 @@ jobs:
       - name: リリースビルド
         run: cargo build --release --locked
 
+      # タグの版と実行ファイルが名乗る版が食い違う配布物を出さない
+      - name: 実行ファイルの版の確認
+        if: github.ref_type == 'tag'
+        run: |
+          set -euo pipefail
+          expected="oci-cache ${GITHUB_REF_NAME#v}"
+          actual="$(./target/release/oci-cache --version)"
+          if [ "${actual}" != "${expected}" ]; then
+            echo "実行ファイルの版が一致しません。期待: ${expected} / 実際: ${actual}" >&2
+            exit 1
+          fi
+          echo "実行ファイルの版 (${actual}) はタグと一致しています。"
+
       # 実行ファイル1つと、動かすのに要る最低限の文書だけを固める。
       # 外部データベースも常駐プロセスも同梱しない（REQ-0050）
       - name: 成果物の作成
@@ -53,9 +148,6 @@ jobs:
           ( cd dist && sha256sum "${name}.tar.gz" > "${name}.tar.gz.sha256" )
           echo "name=${name}" >> "$GITHUB_OUTPUT"
 
-      # 起動しない実行ファイルを配布しない。ビルドが通ったことと、配布物として
-      # 使えることは別で、conformance を非阻害にしている間はなおさら、ここで
-      # 止めないと動かない成果物がリリースへ出てしまう（REQ-0050）
       # 起動しない実行ファイルを配布しない。ビルドが通ったことと、配布物として
       # 使えることは別で、conformance を非阻害にしている間はなおさら、ここで
       # 止めないと動かない成果物がリリースへ出てしまう（REQ-0050）
@@ -104,17 +196,34 @@ jobs:
 
   publish:
     name: リリースへの添付
-    needs: build
+    needs: [verify, build]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
+
+      # 両アーキテクチャを1ファイルで検証できるようにまとめる。
+      # 個別の .sha256 は従来どおり残す
+      - name: SHA256SUMS の作成
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum oci-cache-linux-*.tar.gz > SHA256SUMS
+          sha256sum -c SHA256SUMS
+
+      # 配布物がこのリポジトリのこのワークフローで作られたことを利用者が
+      # `gh attestation verify` で確かめられるようにする
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/*.tar.gz
 
       - name: リリースの作成と添付
         env:
