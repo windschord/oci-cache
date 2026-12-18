@@ -1,4 +1,4 @@
-"""reqctl.py の server-test 判定（server_routed_tests）の回帰テスト（Issue #20）.
+"""reqctl.py の server-test 判定（server_routed_tests）と e2e 検証の回帰テスト（Issue #20）.
 
 実行: python3 scripts/test_reqctl.py
 """
@@ -58,6 +58,68 @@ class ServerRoutedTests(unittest.TestCase):
         for name, expected in EXPECTED.items():
             with self.subTest(fn=name):
                 self.assertEqual(routed.get(name), expected)
+
+
+E2E_SAMPLE = r'''
+const { test, expect } = require("@playwright/test");
+test("日本語の題名", async ({ page }) => {});
+test.describe("まとまり", () => {
+  test('単引用符の題名', async () => {});
+  test.only(`バッククォートの題名`, async () => {});
+});
+// test("コメント内の題名", ...)
+'''
+
+
+def _registry(verification: list[dict], rtype: str = "functional"):
+    reg = reqctl.Registry()
+    reg.stories["US-001"] = {"id": "US-001", "status": "active"}
+    reg.requirements["REQ-0001"] = {
+        "id": "REQ-0001", "status": "active", "type": rtype,
+        "title": "t", "statement": "s", "priority": "must",
+        "verification": verification, "stories": ["US-001"],
+    }
+    return reg
+
+
+class E2eKindTests(unittest.TestCase):
+    def _validate(self, ref: str, kind: str = "e2e") -> list[dict]:
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "e2e" / "tests").mkdir(parents=True)
+            (root / "e2e" / "tests" / "a.spec.js").write_text(E2E_SAMPLE, encoding="utf-8")
+            reg = _registry([{"kind": kind, "ref": ref}])
+            return reqctl.check_coverage(reg, True, root)
+
+    def _codes(self, ref: str) -> list[str]:
+        return [f["code"] for f in self._validate(ref)]
+
+    def test_valid_refs_pass(self) -> None:
+        for title in ("日本語の題名", "単引用符の題名", "バッククォートの題名"):
+            with self.subTest(title=title):
+                self.assertEqual(self._codes(f"e2e/tests/a.spec.js::{title}"), [])
+
+    def test_missing_file_is_an_error(self) -> None:
+        self.assertEqual(self._codes("e2e/tests/none.spec.js::日本語の題名"), ["E-E2E-NOT-FOUND"])
+
+    def test_missing_title_is_an_error(self) -> None:
+        for ref in ("e2e/tests/a.spec.js::存在しない題名",
+                    "e2e/tests/a.spec.js::まとまり",          # describe の題名は指せない
+                    "e2e/tests/a.spec.js::コメント内の題名",  # コメントは数えない
+                    "e2e/tests/a.spec.js"):                  # 題名の無い ref
+            with self.subTest(ref=ref):
+                self.assertEqual(self._codes(ref), ["E-E2E-NOT-FOUND"])
+
+    def test_e2e_counts_as_server_routed_in_traceability(self) -> None:
+        self.assertTrue(reqctl._has_server_test(_registry([{"kind": "e2e", "ref": "x::y"}]).requirements["REQ-0001"]))
+        self.assertFalse(reqctl._has_server_test(_registry([{"kind": "test", "ref": "x::y"}]).requirements["REQ-0001"]))
+        reg = _registry([{"kind": "e2e", "ref": "e2e/tests/a.spec.js::日本語の題名"}])
+        md = reqctl.gen_traceability(reg)
+        self.assertIn("ブラウザ操作の検証（e2e）がある有効要求: 1/1", md)
+        self.assertNotIn("REQ-0001: t", md)  # サーバ経由の検証がない一覧に載らない
+
+    def test_e2e_is_an_accepted_kind(self) -> None:
+        self.assertIn("e2e", reqctl.VERIFY_KINDS)
 
 
 if __name__ == "__main__":

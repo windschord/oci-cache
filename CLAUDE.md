@@ -106,6 +106,7 @@ tests/access.rs       REQ-0060 〜 0073
 - 要求がクライアントから見える振る舞いなら、`verification` に **`kind: server-test`** でサーバ経由のテストを登録する。部品の単体テストは従来どおり `kind: test`
 - `server-test` が指すテストは、関数本体（または同じファイルの補助関数経由）で `build_router` / `build_router_shared` / `build_admin_router` を呼んでいなければならない。`validate --check-tests` が `E-NOT-SERVER-ROUTED` で検査する
 - **自動判定の限界**: 検査はコメントと文字列を除いた関数本体の文字列照合で、組み立てたルータへ実際に要求を送ることまでは見ない。`traceability.md` の「サーバ経由」列も `kind` の宣言で決まる。○ が付いても、その `ref` が**要求の振る舞いそのもの**（例: 期限切れ後の再問い合わせ）を対象ルータへの要求で確かめているかは、レビューで確認する
+- 管理画面のように Playwright（`e2e/`）のブラウザテストで確かめる要求は **`kind: e2e`** で登録する。`ref` は `e2e/tests/<file>.js::<test() の第1引数と同じ題名>`。`validate --check-tests` がファイルと題名の存在を `E-E2E-NOT-FOUND` で検査する（`test.describe` の題名は指せない）。本物の実行ファイルの待ち受けへ実際に要求を送るため、`traceability.md` の「サーバ経由」列と上記の一覧では `server-test` と同じに数える。検査は題名の文字列照合で、そのテストが要求の振る舞いを確かめているかはレビューで確認する。`e2e.yml` は管理画面・管理 API に関わる変更のときだけ走る点に注意
 - `traceability.md` の「サーバ経由の検証がない有効な機能要求」で、結線が未確認の要求を一覧できる。新しい機能要求を足したら、この一覧に載せない。設定の既定値など、サーバを通す意味がない要求は一覧に残してよいが、理由を PR 本文に書く
 - 判定ロジックの回帰テストは `scripts/test_reqctl.py`（`python3 scripts/test_reqctl.py`）
 
