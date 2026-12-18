@@ -2156,11 +2156,18 @@ use std::net::SocketAddr;
 use tokio::time::Instant;
 
 fn admin_with_sources(sources: &[&str]) -> (axum::Router, TempDir) {
+    admin_with_prefix(sources, 64)
+}
+
+fn admin_with_prefix(sources: &[&str], ipv6_prefix: u8) -> (axum::Router, TempDir) {
     let dir = tempfile::tempdir().unwrap();
     // 管理用待ち受けしか使わないので、上流には届かない宛先でよい
     let state = new_state(dir.path(), "http://127.0.0.1:9");
     let allowed = sources.iter().map(|s| s.parse::<Cidr>().unwrap()).collect();
-    (build_admin_router_with_sources(state, TOKEN, allowed), dir)
+    (
+        build_admin_router_with_sources(state, TOKEN, allowed, ipv6_prefix),
+        dir,
+    )
 }
 
 /// `router` を、接続元が `ip` であるものとして呼べるようにする。状態は共有される。
@@ -2501,7 +2508,7 @@ async fn admin_failure_delay_counts_from_last_failure_not_from_window() {
 #[tokio::test(start_paused = true)]
 async fn admin_failure_during_lockout_does_not_extend_it() {
     use oci_cache::server::admin_guard::{AdminGuard, Admission, FailureOutcome};
-    let guard = AdminGuard::new(Vec::new());
+    let guard = AdminGuard::new(Vec::new(), 64);
     let ip = Some("198.51.100.5".parse().unwrap());
     for _ in 0..10 {
         assert!(matches!(
@@ -2560,4 +2567,85 @@ async fn admin_listener_sees_real_peer_address_over_a_socket() {
         assert_eq!(failure.await.unwrap(), 401);
     }
     assert_eq!(get(inside, TOKEN).await, 429);
+}
+
+/// REQ-0083: IPv6 は既定で上位 64 ビットが同じ送信元をまとめて数える。同じ /64 の
+/// 10 個の別アドレスで失敗を分散しても、その /64 の別のアドレスは締め出される。
+/// 別の /64 は巻き込まない。
+#[tokio::test(start_paused = true)]
+async fn admin_ipv6_failures_are_grouped_by_prefix() {
+    let (admin, _dir) = admin_with_prefix(&[], 64);
+    for i in 1..=10 {
+        let client = from(&admin, &format!("2001:db8:1:2::{i:x}"));
+        let (status, _) = list_with(&client, Some("wrong-token-wrong-token")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{i} 回目");
+    }
+    // 11 個目の別アドレス（正しいトークンでも）は同じ /64 なので 429
+    let (status, _) = list_with(&from(&admin, "2001:db8:1:2:ffff::1"), Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    // 別の /64 は影響を受けない
+    let (status, _) = list_with(&from(&admin, "2001:db8:1:3::1"), Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+/// REQ-0083: `ipv6_prefix = 128` ならアドレスごとに数える。同じ回転で締め出されない。
+#[tokio::test(start_paused = true)]
+async fn admin_ipv6_prefix_128_does_not_group_addresses() {
+    let (admin, _dir) = admin_with_prefix(&[], 128);
+    for i in 1..=10 {
+        let client = from(&admin, &format!("2001:db8:1:2::{i:x}"));
+        let (status, _) = list_with(&client, Some("wrong-token-wrong-token")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{i} 回目");
+    }
+    let (status, _) = list_with(&from(&admin, "2001:db8:1:2::ff"), Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+/// REQ-0083: IPv4 はアドレスごと。同じ /24 の別アドレスはまとめない。
+#[tokio::test(start_paused = true)]
+async fn admin_ipv4_addresses_are_not_grouped() {
+    let (admin, _dir) = admin_with_prefix(&[], 64);
+    for i in 1..=10 {
+        let client = from(&admin, &format!("198.51.100.{i}"));
+        let (status, _) = list_with(&client, Some("wrong-token-wrong-token")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{i} 回目");
+    }
+    let (status, _) = list_with(&from(&admin, "198.51.100.200"), Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+/// REQ-0084: 連続失敗の遅延も同じ /64 で共有する。別アドレスの 2 回目の失敗は 1 秒。
+#[tokio::test(start_paused = true)]
+async fn admin_failure_delay_is_shared_within_an_ipv6_prefix() {
+    let (admin, _dir) = admin_with_prefix(&[], 64);
+    assert_delay(timed_failure(&from(&admin, "2001:db8:1:2::1")).await, 500);
+    assert_delay(timed_failure(&from(&admin, "2001:db8:1:2::2")).await, 1000);
+    // 別の /64 は 1 回目から数える
+    assert_delay(timed_failure(&from(&admin, "2001:db8:1:3::1")).await, 500);
+}
+
+/// REQ-0083: `[admin] ipv6_prefix` は 48〜128（既定 64）。範囲外は起動を失敗させる。
+#[test]
+fn admin_ipv6_prefix_config_is_validated() {
+    let dir = tempfile::tempdir().unwrap();
+    let load = |extra: &str| {
+        Config::load(&write_config(
+            dir.path(),
+            &format!("[admin]\ntoken = \"{TOKEN}\"\n{extra}\n"),
+        ))
+    };
+    assert_eq!(load("").unwrap().admin.unwrap().ipv6_prefix, 64);
+    for ok in [48u8, 64, 128] {
+        let config = load(&format!("ipv6_prefix = {ok}")).unwrap();
+        assert_eq!(config.admin.unwrap().ipv6_prefix, ok);
+    }
+    for bad in ["47", "129", "0", "-1", "256"] {
+        assert!(
+            matches!(
+                load(&format!("ipv6_prefix = {bad}")),
+                Err(ConfigError::InvalidIpv6Prefix(_))
+            ),
+            "{bad}"
+        );
+    }
 }

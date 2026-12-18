@@ -24,7 +24,9 @@ use axum::{Json, Router as AxumRouter};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use super::admin_guard::{source_of, AdminGuard, Admission, Cidr, FailureOutcome};
+use super::admin_guard::{
+    source_of, AdminGuard, Admission, Cidr, FailureOutcome, DEFAULT_IPV6_PREFIX,
+};
 use super::AppState;
 use crate::storage::{validate_value, DenyError, DenyKind};
 
@@ -40,22 +42,25 @@ struct AdminState {
 /// 管理用待ち受けのルーターを作る。`token` は呼び出し側（`Config::load`）が
 /// 最小長を検証済みであること（REQ-0067）。送信元は制限しない。
 pub fn build_admin_router(state: Arc<AppState>, token: &str) -> AxumRouter {
-    build_admin_router_with_sources(state, token, Vec::new())
+    build_admin_router_with_sources(state, token, Vec::new(), DEFAULT_IPV6_PREFIX)
 }
 
 /// `build_admin_router` に、許可する送信元の範囲（REQ-0086）を足したもの。
 /// `allowed_sources` が空なら送信元で制限しない。送信元は接続の相手アドレス
 /// （`ConnectInfo<SocketAddr>`）で判定するため、待ち受けは
 /// `into_make_service_with_connect_info::<SocketAddr>()` で動かすこと。
+/// `ipv6_prefix` は、失敗の計数と締め出しで IPv6 の送信元をまとめる接頭辞長
+/// （REQ-0083 / 0084。既定 [`DEFAULT_IPV6_PREFIX`]）。
 pub fn build_admin_router_with_sources(
     state: Arc<AppState>,
     token: &str,
     allowed_sources: Vec<Cidr>,
+    ipv6_prefix: u8,
 ) -> AxumRouter {
     let admin = Arc::new(AdminState {
         app: state,
         token_hash: Sha256::digest(token.as_bytes()).into(),
-        guard: AdminGuard::new(allowed_sources),
+        guard: AdminGuard::new(allowed_sources, ipv6_prefix),
     });
     let api = AxumRouter::new()
         .route(

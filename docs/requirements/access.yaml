@@ -362,7 +362,7 @@ requirements:
 
   - id: REQ-0083
     title: 認証失敗が続いた送信元の締め出し
-    statement: 管理用待ち受けで、同じ送信元アドレスからの認証失敗が 5 分以内に 10 回に達した時、システムはその送信元からの管理用待ち受けへの要求を 15 分間、認証を確かめずに HTTP 429 Too Many Requests で拒否し、Retry-After ヘッダで残りの秒数を示さなければならない
+    statement: 管理用待ち受けで、同じ送信元（IPv4 はアドレスごと、IPv6 は既定で上位 64 ビットが同じものを同じ送信元とし、設定で 48〜128 ビットに変えられる）からの認証失敗が 5 分以内に 10 回に達した時、システムはその送信元からの管理用待ち受けへの要求を 15 分間、認証を確かめずに HTTP 429 Too Many Requests で拒否し、Retry-After ヘッダで残りの秒数を示さなければならない
     type: functional
     status: active
     priority: should
@@ -373,12 +373,13 @@ requirements:
     design_refs: [https://github.com/windschord/oci-cache/pull/46]
     rationale:
       why: トークンの最小長（REQ-0067）だけでは、到達できる送信元が時間をかけて推測を続けることを止められない。失敗が続いた送信元を一定期間止めれば、試行の回数に上限が付き、推測による突破が現実的でなくなる。締め出し中は認証を確かめないので、正しいトークンを持つ要求でも通らない。確かめると、締め出し中の応答の差から推測の成否が分かるため
-      source: 2026-12-18 運用者の指示（Issue 23 L6。5 分で 10 回なら 15 分、で承認）
+      source: 2026-12-18 運用者の指示（Issue 23 L6。5 分で 10 回なら 15 分、で承認）、2026-12-18 運用者の指示（IPv6 は /64 を既定に設定で変更可）
       decided_at: 2026-12-18
       alternatives_rejected:
         - 失敗のたびに待たせるだけで締め出さない方式（並列の要求で試行の回数を稼げる）
         - 締め出しの期間を失敗の回数に応じて延ばす方式（運用者が状態を把握しにくい）
         - ヘッダの転送元（X-Forwarded-For）で送信元を判定する方式（要求の送り手が書き換えられる）
+        - IPv6 をアドレス全体（/128）で区別する方式（/64 を持つ攻撃者がアドレスを替えて締め出しを避けられる）
     verification:
       - kind: server-test
         ref: tests/access.rs::admin_source_is_locked_out_after_ten_failures_even_with_correct_token
@@ -394,10 +395,18 @@ requirements:
         ref: tests/access.rs::admin_failure_during_lockout_does_not_extend_it
       - kind: server-test
         ref: tests/access.rs::admin_listener_sees_real_peer_address_over_a_socket
+      - kind: server-test
+        ref: tests/access.rs::admin_ipv6_failures_are_grouped_by_prefix
+      - kind: server-test
+        ref: tests/access.rs::admin_ipv6_prefix_128_does_not_group_addresses
+      - kind: server-test
+        ref: tests/access.rs::admin_ipv4_addresses_are_not_grouped
+      - kind: test
+        ref: tests/access.rs::admin_ipv6_prefix_config_is_validated
 
   - id: REQ-0084
     title: 認証失敗への遅延
-    statement: 認証に失敗した要求に対し、システムはその送信元の連続失敗の回数に応じて 0.5 秒から倍々に延ばし、上限を 5 秒として待ってから HTTP 401 Unauthorized を返さなければならない（1 回目 0.5 秒、2 回目 1 秒、3 回目 2 秒、4 回目 4 秒、5 回目以降 5 秒）。連続失敗の回数は、認証に成功した時、または最後の失敗から 5 分が経った時に数え直す
+    statement: 認証に失敗した要求に対し、システムはその送信元（REQ-0083 と同じ単位）の連続失敗の回数に応じて 0.5 秒から倍々に延ばし、上限を 5 秒として待ってから HTTP 401 Unauthorized を返さなければならない（1 回目 0.5 秒、2 回目 1 秒、3 回目 2 秒、4 回目 4 秒、5 回目以降 5 秒）。連続失敗の回数は、認証に成功した時、または最後の失敗から 5 分が経った時に数え直す
     type: quality
     status: active
     priority: should
@@ -420,6 +429,8 @@ requirements:
         ref: tests/access.rs::admin_failure_counter_resets_on_success_and_after_window
       - kind: server-test
         ref: tests/access.rs::admin_failure_delay_counts_from_last_failure_not_from_window
+      - kind: server-test
+        ref: tests/access.rs::admin_failure_delay_is_shared_within_an_ipv6_prefix
 
   - id: REQ-0085
     title: 認証失敗と締め出しの記録

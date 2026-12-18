@@ -12,10 +12,20 @@
 //! 回数を他人に付け替えられる。リバースプロキシの背後に置く構成は対象外
 //! （プロキシの宛先が送信元に見えるので、その場合は制限が実質効かない）。
 //!
-//! IPv6 は完全なアドレス（/128）を鍵にする。/64 でまとめると 1 つの利用者
-//! 回線が締め出しに巻き込まれる範囲が広がる一方、攻撃者は /64 内の別
-//! アドレスを使えるので、まとめない案も比較したが、運用者の想定は
-//! ホームラボの小さな範囲であり、単純さを優先して完全一致とした。
+//! # 送信元の単位（グループ化）
+//!
+//! 失敗の回数・遅延・締め出し（REQ-0083 / 0084）は「同じ送信元」ごとに数える。
+//! IPv4（IPv4 射影の IPv6 は `to_canonical` で IPv4 にしてから）はアドレスごと。
+//! IPv6 は上位 `ipv6_prefix` ビットが同じものを 1 つの送信元とし、既定は
+//! [`DEFAULT_IPV6_PREFIX`]（/64）にする。/64 は IPv6 の末端利用者（家庭・
+//! 拠点）に配る典型的な最小の割り当てで、その利用者は /64 内の約 2^64 個の
+//! アドレスを自由に使える。アドレス全体（/128）で数えると、攻撃者がアドレスを
+//! 替えるだけで失敗の計数と締め出しを避けられる。設定 `[admin] ipv6_prefix`
+//! で [`MIN_IPV6_PREFIX`]（48）〜[`MAX_IPV6_PREFIX`]（128）に変えられる。
+//! 小さくするほど（/48 など）広い範囲をまとめて締め出し、攻撃者の回避は難しく
+//! なるが、同じ範囲の正当な利用者が巻き込まれる。128 にすると従来どおり
+//! アドレスごと。許可範囲（REQ-0086）の判定は、グループ化せず正確な
+//! アドレスで行う。
 //!
 //! # 状態と主記憶
 //!
@@ -45,6 +55,12 @@ pub const LOCKOUT_DURATION: Duration = Duration::from_secs(15 * 60);
 pub const BASE_DELAY: Duration = Duration::from_millis(500);
 /// REQ-0084: 遅延の上限。
 pub const MAX_DELAY: Duration = Duration::from_secs(5);
+/// REQ-0083 / 0084: IPv6 の送信元をまとめる接頭辞長の既定。
+pub const DEFAULT_IPV6_PREFIX: u8 = 64;
+/// 設定できる IPv6 の接頭辞長の下限（これより短いと無関係な利用者を巻き込みすぎる）。
+pub const MIN_IPV6_PREFIX: u8 = 48;
+/// 設定できる IPv6 の接頭辞長の上限（アドレスごと）。
+pub const MAX_IPV6_PREFIX: u8 = 128;
 /// 追跡する送信元の件数の上限（主記憶を有界にする）。
 pub const MAX_TRACKED_SOURCES: usize = 10_000;
 /// 期限切れの項目を定期的に掃除する間隔。
@@ -129,6 +145,16 @@ fn mask(ip: IpAddr, prefix: u8) -> IpAddr {
     }
 }
 
+/// REQ-0083 / 0084: 失敗の計数・遅延・締め出しの鍵になる「同じ送信元」の代表
+/// アドレス。IPv4（IPv4 射影の IPv6 を含む）はそのまま、IPv6 は上位
+/// `ipv6_prefix` ビットだけを残す。
+pub fn source_key(ip: IpAddr, ipv6_prefix: u8) -> IpAddr {
+    match ip.to_canonical() {
+        v4 @ IpAddr::V4(_) => v4,
+        v6 => mask(v6, ipv6_prefix),
+    }
+}
+
 /// 要求の送信元アドレス。接続情報が無い（テストで組み立てたルーターを直接
 /// 呼ぶ場合など）時は `None`。
 ///
@@ -183,6 +209,8 @@ pub enum FailureOutcome {
 
 pub struct AdminGuard {
     allowed: Vec<Cidr>,
+    /// IPv6 の送信元をまとめる接頭辞長（`source_key`）。
+    ipv6_prefix: u8,
     state: Mutex<State>,
     /// 許可範囲の外からの要求の記録の間引き用（送信元ごとに直近の記録時刻）。
     forbidden_log: Mutex<HashMap<Option<IpAddr>, Instant>>,
@@ -205,9 +233,10 @@ fn retry_after(remaining: Duration) -> u64 {
 }
 
 impl AdminGuard {
-    pub fn new(allowed: Vec<Cidr>) -> Self {
+    pub fn new(allowed: Vec<Cidr>, ipv6_prefix: u8) -> Self {
         Self {
             allowed,
+            ipv6_prefix,
             state: Mutex::new(State {
                 entries: HashMap::new(),
                 last_prune: Instant::now(),
@@ -222,6 +251,11 @@ impl AdminGuard {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// 計数用の鍵（グループ化した送信元）。送信元が不明なら `None`。
+    fn key(&self, source: Option<IpAddr>) -> Option<IpAddr> {
+        source.map(|ip| source_key(ip, self.ipv6_prefix))
+    }
+
     /// REQ-0086 → REQ-0083 の順に判定する（認証より前）。
     pub fn admit(&self, source: Option<IpAddr>) -> Admission {
         // 許可範囲が設定されている時、送信元が分からない要求は通さない
@@ -233,12 +267,13 @@ impl AdminGuard {
                 return Admission::Forbidden;
             }
         }
+        let key = self.key(source);
         let now = Instant::now();
         let mut ended = Vec::new();
         let admission = {
             let mut state = self.lock();
             state.prune_if_due(now, &mut ended);
-            match state.entries.get_mut(&source) {
+            match state.entries.get_mut(&key) {
                 None => Admission::Allowed,
                 Some(entry) => {
                     entry.last_seen = Some(now);
@@ -249,7 +284,7 @@ impl AdminGuard {
                         Some(_) => {
                             // 締め出しの終了（REQ-0085）。期限後の最初の要求で記録する。
                             entry.locked_until = None;
-                            ended.push(source);
+                            ended.push(key);
                             Admission::Allowed
                         }
                         None => Admission::Allowed,
@@ -258,7 +293,7 @@ impl AdminGuard {
             }
         };
         // 記録はロックの外で行う。
-        log_lockout_ends(&ended);
+        log_lockout_ends(&ended, self.ipv6_prefix);
         admission
     }
 
@@ -267,24 +302,25 @@ impl AdminGuard {
     /// 締め出し中の送信元の失敗は数えない（`admit` と記録の間に締め出しが
     /// 始まった並行要求で、締め出しを延ばさないため）。
     pub fn record_failure(&self, source: Option<IpAddr>, path: &str) -> FailureOutcome {
+        let key = self.key(source);
         let now = Instant::now();
         let mut ended = Vec::new();
         let (outcome, locked_now) = {
             let mut state = self.lock();
-            state.make_room(&source, now, &mut ended);
-            let entry = state.entries.entry(source).or_default();
+            state.make_room(&key, now, &mut ended);
+            let entry = state.entries.entry(key).or_default();
             entry.last_seen = Some(now);
             match entry.locked_until {
                 Some(until) if until > now => {
                     drop(state);
-                    log_lockout_ends(&ended);
+                    log_lockout_ends(&ended, self.ipv6_prefix);
                     return FailureOutcome::LockedOut {
                         retry_after_secs: retry_after(until - now),
                     };
                 }
                 Some(_) => {
                     entry.locked_until = None;
-                    ended.push(source);
+                    ended.push(key);
                 }
                 None => {}
             }
@@ -319,9 +355,10 @@ impl AdminGuard {
         };
         // 記録はロックの外で行う。トークンの値（示された値を含む）は
         // 記録しない（REQ-0085）。
-        log_lockout_ends(&ended);
+        log_lockout_ends(&ended, self.ipv6_prefix);
         tracing::warn!(
             source = %display_source(source),
+            group = %display_group(key, self.ipv6_prefix),
             path = %path,
             consecutive_failures = locked_now.0,
             "管理用待ち受けで認証に失敗しました"
@@ -329,6 +366,7 @@ impl AdminGuard {
         if locked_now.1 {
             tracing::warn!(
                 source = %display_source(source),
+                group = %display_group(key, self.ipv6_prefix),
                 lockout_secs = LOCKOUT_DURATION.as_secs(),
                 "管理用待ち受けの送信元を締め出しました"
             );
@@ -339,13 +377,14 @@ impl AdminGuard {
     /// 認証に成功したら連続失敗（REQ-0084）を数え直す。締め出しの窓
     /// （REQ-0083）の失敗は消さない。
     pub fn record_success(&self, source: Option<IpAddr>) {
+        let key = self.key(source);
         let now = Instant::now();
         let mut state = self.lock();
-        if let Some(entry) = state.entries.get_mut(&source) {
+        if let Some(entry) = state.entries.get_mut(&key) {
             entry.consecutive = 0;
             entry.last_failure = None;
             if !entry.is_live(now) {
-                state.entries.remove(&source);
+                state.entries.remove(&key);
             }
         }
     }
@@ -452,10 +491,18 @@ fn display_source(source: Option<IpAddr>) -> String {
     source.map_or_else(|| "不明".to_string(), |ip| ip.to_string())
 }
 
-fn log_lockout_ends(ended: &[Option<IpAddr>]) {
-    for source in ended {
+/// 計数の鍵の表示。IPv6 は `2001:db8:1:2::/64` の形、IPv4 はアドレスのまま。
+fn display_group(key: Option<IpAddr>, ipv6_prefix: u8) -> String {
+    match key {
+        Some(IpAddr::V6(v6)) => format!("{v6}/{ipv6_prefix}"),
+        other => display_source(other),
+    }
+}
+
+fn log_lockout_ends(ended: &[Option<IpAddr>], ipv6_prefix: u8) {
+    for key in ended {
         tracing::warn!(
-            source = %display_source(*source),
+            group = %display_group(*key, ipv6_prefix),
             "管理用待ち受けの送信元の締め出しを終了しました"
         );
     }

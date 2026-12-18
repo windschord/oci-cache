@@ -13,7 +13,9 @@ use figment::Figment;
 use serde::Deserialize;
 
 use crate::routing::{RoutingConfig, UpstreamCredentials};
-use crate::server::admin_guard::{Cidr, InvalidCidr};
+use crate::server::admin_guard::{
+    Cidr, InvalidCidr, DEFAULT_IPV6_PREFIX, MAX_IPV6_PREFIX, MIN_IPV6_PREFIX,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -44,6 +46,8 @@ pub enum ConfigError {
     AdminTokenTooShort,
     #[error("[admin] allowed_sources の {0}（REQ-0086）")]
     InvalidAllowedSource(InvalidCidr),
+    #[error("[admin] ipv6_prefix は {MIN_IPV6_PREFIX} 以上 {MAX_IPV6_PREFIX} 以下の整数にしてください（指定: {0}。REQ-0083 / 0084）")]
+    InvalidIpv6Prefix(i64),
 }
 
 /// REQ-0067: 管理用トークンの最小の文字数。
@@ -60,6 +64,8 @@ pub struct AdminConfig {
     pub token: String,
     /// REQ-0086: 許可する送信元アドレスの範囲。空なら送信元で制限しない。
     pub allowed_sources: Vec<Cidr>,
+    /// REQ-0083 / 0084: IPv6 の送信元をまとめる接頭辞長（48〜128、既定 64）。
+    pub ipv6_prefix: u8,
 }
 
 /// 起動に使う、読み込み済みの設定一式。
@@ -119,6 +125,12 @@ impl Config {
             .collect::<Result<Vec<_>, _>>()
             .map_err(ConfigError::InvalidAllowedSource)?;
 
+        // 範囲外の接頭辞長も、トークンの有無によらず起動を失敗させる。
+        let ipv6_prefix = u8::try_from(raw.admin.ipv6_prefix)
+            .ok()
+            .filter(|p| (MIN_IPV6_PREFIX..=MAX_IPV6_PREFIX).contains(p))
+            .ok_or(ConfigError::InvalidIpv6Prefix(raw.admin.ipv6_prefix))?;
+
         let admin = match raw.admin.token.as_deref() {
             None => None,
             Some(token) => {
@@ -135,6 +147,7 @@ impl Config {
                     listen: raw.admin.listen.clone(),
                     token: token.to_string(),
                     allowed_sources,
+                    ipv6_prefix,
                 })
             }
         };
@@ -279,6 +292,8 @@ struct RawAdmin {
     token: Option<String>,
     /// REQ-0086。環境変数では `OCI_CACHE_ADMIN__ALLOWED_SOURCES='["10.0.0.0/8"]'`。
     allowed_sources: Vec<String>,
+    /// REQ-0083 / 0084。環境変数では `OCI_CACHE_ADMIN__IPV6_PREFIX=64`。
+    ipv6_prefix: i64,
 }
 
 impl Default for RawAdmin {
@@ -287,6 +302,7 @@ impl Default for RawAdmin {
             listen: DEFAULT_ADMIN_LISTEN.to_string(),
             token: None,
             allowed_sources: Vec::new(),
+            ipv6_prefix: i64::from(DEFAULT_IPV6_PREFIX),
         }
     }
 }

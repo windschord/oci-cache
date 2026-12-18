@@ -137,6 +137,7 @@ async fn run(config: Config) -> std::io::Result<()> {
                 state.clone(),
                 &admin_config.token,
                 admin_config.allowed_sources.clone(),
+                admin_config.ipv6_prefix,
             );
             Some((admin_listener, admin_app))
         }
