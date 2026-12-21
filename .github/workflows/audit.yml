@@ -1,0 +1,50 @@
+# 依存の既知の脆弱性の検査
+#
+# Cargo.lock に入っている依存が RustSec の勧告に当たっていないかを cargo audit で見る。
+# 依存の更新が止まっても勧告は後から出るため、変更のない週でも週 1 回走らせる。
+# 結果は Issue やチェックへ書き込まず、ジョブの成否だけで返す（権限は読み取りのみ）。
+name: audit
+
+on:
+  pull_request:
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - .cargo/audit.toml
+      - .github/workflows/audit.yml
+  push:
+    branches: [main]
+  schedule:
+    # 月曜 03:17 UTC。毎時 0 分は混みやすいのでずらしてある
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cargo-audit:
+    name: cargo audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      # 版を固定して入れる。固定しないと、検査器側の変更で理由なく落ち始める。
+      # 上げるときはこの値とキャッシュの鍵を同時に変える
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        id: tool
+        with:
+          path: ~/.cargo/bin/cargo-audit
+          key: ${{ runner.os }}-cargo-audit-0.23.0
+
+      - name: cargo-audit の導入
+        if: steps.tool.outputs.cache-hit != 'true'
+        run: cargo install cargo-audit --version 0.23.0 --locked
+
+      # 保守されていない旨の警告や yank も失敗として扱う。許容するものは
+      # .cargo/audit.toml の ignore に理由つきで置く
+      - name: 勧告との照合
+        run: cargo audit --deny warnings

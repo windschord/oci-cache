@@ -19,8 +19,10 @@ cd "$(dirname "$0")/.."
 readonly ROOT_DIR="$PWD"
 
 # 上流スイートは仕様のタグに追随させる。追随先を固定しないと、スイート側の
-# 変更で Red の理由が変わってしまい実装の進捗を測れなくなる
-readonly CONFORMANCE_REF="${CONFORMANCE_REF:-v1.1.1}"
+# 変更で Red の理由が変わってしまい実装の進捗を測れなくなる。
+# タグは付け替えられうるので、v1.1.1 が指すコミットの SHA で固定する
+# （供給元の改変を取り込まないため）。上げるときはタグを確かめて更新する
+readonly CONFORMANCE_REF="${CONFORMANCE_REF:-a139cc423184af6078077b9b7ee336eddbd03f8f}" # v1.1.1
 
 readonly WORK_DIR="${ROOT_DIR}/.conformance"
 readonly REPORT_DIR="${OCI_REPORT_DIR:-${WORK_DIR}/report}"
@@ -58,9 +60,22 @@ mkdir -p "$WORK_DIR" "$REPORT_DIR"
 
 # --- スイートの取得と構築 --------------------------------------------------
 readonly SPEC_DIR="${WORK_DIR}/distribution-spec"
-if [ ! -d "$SPEC_DIR/.git" ]; then
-  git clone --depth 1 --branch "$CONFORMANCE_REF" \
-    https://github.com/opencontainers/distribution-spec.git "$SPEC_DIR"
+if [ ! -d "$SPEC_DIR/conformance" ]; then
+  # --branch はコミット SHA を受け付けないので、SHA を直接 fetch して取得する。
+  # 途中で失敗した取得物を残すと次回以降も取得を飛ばして失敗し続けるので、
+  # 一時ディレクトリで取得と checkout を終えてから置き換える。
+  spec_tmp="$(mktemp -d "${WORK_DIR}/distribution-spec.XXXXXX")"
+  if git init --quiet "$spec_tmp" \
+    && git -C "$spec_tmp" fetch --quiet --depth 1 \
+      https://github.com/opencontainers/distribution-spec.git "$CONFORMANCE_REF" \
+    && git -C "$spec_tmp" checkout --quiet FETCH_HEAD; then
+    rm -rf "$SPEC_DIR"
+    mv "$spec_tmp" "$SPEC_DIR"
+  else
+    rm -rf "$spec_tmp"
+    echo "conformance スイートの取得に失敗しました: $CONFORMANCE_REF" >&2
+    exit 1
+  fi
 fi
 readonly SUITE="${WORK_DIR}/conformance.test"
 if [ ! -x "$SUITE" ]; then
