@@ -195,13 +195,16 @@ PR では `.github/workflows/req-lint.yml` が同じ検査（`validate --strict`
 | `scripts/conformance.sh` | conformance スイートの実行。CI と手元で同じ手順を踏む |
 | `docs/verification/review.md` | 検証手段が `review` の要求（REQ-0050 / 0053 / 0055）の確認手順 |
 
-CI は4本に分けてある。
+CI は次のワークフローに分けてある。
 
 | ワークフロー | 見るもの |
 |---|---|
 | `req-lint.yml` | 要求レジストリの矛盾と `generated/` の再生成漏れ |
+| `audit.yml` | 依存の既知の脆弱性の検査（`cargo audit`）。依存に関わる PR・main への push・週 1 回。更新の取り込みは `.github/dependabot.yml` |
 | `ci.yml` | `cargo fmt` / `cargo clippy` / `cargo test`、`Cargo.toml` が宣言する最小 Rust 版で組めるかの確認、amd64・arm64 双方のビルド（REQ-0050 / 0053） |
 | `conformance.yml` | 取得系の仕様準拠（REQ-0030）。実際の docker.io に対して Green |
+| `e2e.yml` | 管理画面のブラウザテスト（`e2e/`、Playwright）。管理画面・管理 API に関わる変更のときだけ実行 |
+| `client-compat.yml` | 実クライアント（Docker の containerd image store・containerd）との互換と amd64 / arm64 の起動確認。手動と週 1 回 |
 | `release.yml` | タグを起点に両アーキテクチャの配布物を作ってリリースへ添付する（REQ-0053）。手順は [docs/release.md](docs/release.md) |
 
 conformance を手元で回す場合は Go・`curl`・`jq` が要る。
