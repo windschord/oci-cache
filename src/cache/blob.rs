@@ -1072,10 +1072,16 @@ pub type FreeSpaceFn = Arc<dyn Fn(&Path) -> std::io::Result<u64> + Send + Sync>;
 /// 上流から同時に取得する blob の数の上限（REQ-0091。固定値）。
 pub const MAX_CONCURRENT_BLOB_FETCHES: usize = 32;
 
+/// 上流が長さを示さない blob を保存する時に、下限に加えて残す余裕の最小値（REQ-0092）。
+const UNKNOWN_LENGTH_MARGIN_MINIMUM: u64 = 1024 * 1024 * 1024;
+
 /// 中継のみへの切り替えの警告を、これより短い間隔では繰り返さない（REQ-0092）。
 const RELAY_WARNING_INTERVAL: Duration = Duration::from_secs(60);
 
 /// `path` を含むファイルシステムの、特権の無い利用者が使える空き容量（バイト）。
+///
+/// `statvfs` は同期の呼び出しだが、メタデータを読むだけで短時間に終わる（保存を始める前に
+/// 1 回だけ呼ぶ）ため、`spawn_blocking` には移さず、非同期の処理の中で直接呼ぶ。
 pub fn filesystem_free_space(path: &Path) -> std::io::Result<u64> {
     let stat = rustix::fs::statvfs(path).map_err(std::io::Error::from)?;
     Ok(stat.f_bavail.saturating_mul(stat.f_frsize))
@@ -1093,6 +1099,15 @@ pub enum BlobSupply {
 /// 検証され、一致しなければ最後の要素が `Err` になる。呼び出し側は、その `Err` を
 /// 受けて応答を異常終了させなければならない。ストリームを破棄すると上流からの
 /// 取得も止まり、取得の枠が空く。
+///
+/// このストリームは、最後のチャンクを保留しない。範囲指定（REQ-0035）で切り出す場合に
+/// 上流の最後のチャンクを保留しても、範囲が手前に収まれば検証の前に送り切ってしまうため、
+/// 保留は呼び出し側が、送り出す側（切り出しの後）で [`withhold_last_chunk`] によって行う。
+///
+/// 中継の間、取得の枠（REQ-0091）は、このストリームが破棄される（クライアントが
+/// 受信を終える、または接続を閉じる）まで持ち続ける。本文を読まない接続が枠を占める
+/// 長さは、書き込みが止まった接続を打ち切る期限（REQ-0096）と、送信元ごとの接続数の
+/// 上限（REQ-0097）で抑える（この層には、独自の期限は無い）。
 pub struct RelayedBlob {
     pub content_length: Option<u64>,
     pub stream: futures_util::stream::BoxStream<'static, std::io::Result<bytes::Bytes>>,
@@ -1128,7 +1143,12 @@ impl Drop for SpaceReservation {
 /// 流すと、クライアントは `Content-Length` 分の本文を受け取ってから異常を知ることになり、
 /// 応答が完結したように見える。最後のチャンクを検証の後まで送らなければ、不一致の時に
 /// 本文が必ず足りないまま終わる（応答が成功として完結しない）。
-fn withhold_last_chunk(
+///
+/// 保留するのは、クライアントへ送り出す側の最後の 1 チャンクだけである（REQ-0051。
+/// 溜めるのは 1 チャンクで、全体は載せない）。範囲指定の応答では、範囲で切り出した後の
+/// ストリームにかける。上流のストリームにかけると、範囲が末尾より手前なら、検証の前に
+/// 範囲の全体を送り切ってしまう。
+pub(crate) fn withhold_last_chunk(
     stream: futures_util::stream::BoxStream<'static, std::io::Result<bytes::Bytes>>,
 ) -> futures_util::stream::BoxStream<'static, std::io::Result<bytes::Bytes>> {
     futures_util::stream::try_unfold(
@@ -1172,6 +1192,9 @@ impl TmpFileGuard {
 }
 
 impl Drop for TmpFileGuard {
+    /// 同期の `remove_file` を直接呼ぶ。`Drop` からは非同期の処理を待てず、unlink は
+    /// 短時間で終わる。`spawn_blocking` に移すと、ランタイムの終了時や、破棄の直後に
+    /// 一時ファイルの有無を確かめる処理（REQ-0074）に対して後始末が遅れるため、そのままにしている。
     fn drop(&mut self) {
         if let Some(path) = self.0.take() {
             let _ = std::fs::remove_file(path);
@@ -1290,6 +1313,10 @@ where
     ///
     /// 同じダイジェストへの並行な要求は、最初の1件だけが実際に取得を行い、
     /// 残りはその完了を待ってから保存済みの内容を返す。
+    ///
+    /// 注意: これは保存領域の空き容量の下限（REQ-0092）を判定しない。空きが下限を割って
+    /// いても保存する。クライアントへ配信する経路では使わず、[`BlobCache::get_or_relay`]
+    /// を使うこと（このメソッドは、部品の単体テストと、空きの判定が要らない内部の用途のため）。
     pub async fn get(
         &self,
         upstream: &Upstream,
@@ -1383,9 +1410,13 @@ where
             // 中継。保存しないので、同じダイジェストの待ち（取得の予約）を手放してから返す。
             drop(guard);
             drop(reservation);
-            let relayed = withhold_last_chunk(stream)
+            // 枠は、中継が終わる（クライアントが受信を終えるか、接続を閉じて
+            // ストリームが破棄される）まで持つ（REQ-0091）。本文を読まない接続が枠を
+            // 占める長さは、書き込み停止の期限（REQ-0096）と送信元ごとの接続数の上限
+            // （REQ-0097）で抑える。最後のチャンクの保留は、範囲の切り出しの後に
+            // 呼び出し側が行う（`RelayedBlob` を参照）。
+            let relayed = stream
                 .map(move |item| {
-                    // 枠は、中継が終わる（ストリームが破棄される）まで持つ。
                     let _held = &slot;
                     item
                 })
@@ -1424,9 +1455,20 @@ where
     /// `None` は、空きが下限を割りそうなので保存せず中継する、という意味。
     ///
     /// 空き（利用者が使える量）から、取得中の他の保存がこれから書く見込みの量と、
-    /// この blob の大きさ（示されなければ 0）を引いた残りが下限に満たなければ中継する。
+    /// この blob の大きさを引いた残りが下限に満たなければ中継する。
     /// 空きを調べられない時は、従来どおり保存する。
+    ///
+    /// 上流が長さを示さない時は、大きさが分からないので、保守的に見る。取得の途中で
+    /// 保存から中継へは切り替えられない（すでに書いた内容を捨てて取り直すことになる）ため、
+    /// 保存を始める前に、下限に加えて `max(下限, 1 GiB)` の余裕（長さの分からない blob が
+    /// 書く量の見込み）が残らなければ中継にする。余裕を見込んでも書く量は予約しない
+    /// （長さが分からず、予約する値が無い）。
     fn reserve_space(&self, size: Option<u64>, floor: u64) -> Option<SpaceReservation> {
+        let margin = if size.is_none() {
+            floor.max(UNKNOWN_LENGTH_MARGIN_MINIMUM)
+        } else {
+            0
+        };
         let size = size.unwrap_or(0);
         let free = match (self.free_space)(&self.root) {
             Ok(free) => free,
@@ -1439,7 +1481,10 @@ where
             }
         };
         let others = self.reserved_bytes.fetch_add(size, Ordering::SeqCst);
-        let needed = floor.saturating_add(others).saturating_add(size);
+        let needed = floor
+            .saturating_add(others)
+            .saturating_add(size)
+            .saturating_add(margin);
         if free < needed {
             self.reserved_bytes.fetch_sub(size, Ordering::SeqCst);
             self.warn_relay_only(free, floor);

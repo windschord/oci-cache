@@ -159,6 +159,10 @@ impl Layout {
     /// [`Layout::wait_for_maintenance_request`] を待つ側に知らせる。退避済み
     /// でも `BlobCache::get` が上流から再取得するため（REQ-0028）、ここでの
     /// 特別な処理は不要。
+    ///
+    /// 注意: これは保存領域の空き容量の下限（REQ-0092）を判定しない。クライアントへ
+    /// 配信する経路では使わず、[`Layout::serve_blob`] を使うこと（空きが下限を割って
+    /// いても保存してしまう）。
     pub async fn get_blob(
         &self,
         upstream: &Upstream,

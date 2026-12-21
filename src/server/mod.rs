@@ -852,6 +852,15 @@ async fn serve_file(file: tokio::fs::File, range: Option<&str>) -> Response {
 /// 要素の `Err` として届き、本文がそこで異常終了する（クライアントは成功として受け取らない）。
 /// 範囲指定（REQ-0035）は、全体の長さが分かる時だけ受け付け、全体を受信して検証しながら
 /// 指定された範囲だけを返す。長さが分からない時は、範囲指定を無視して全体を返す。
+///
+/// 検証は上流を最後まで読み終えた時に行われる。そのため、送り出す側（範囲で切り出した後）の
+/// 最後の 1 チャンクを、上流が `Ok` で終わるまで保留する。上流のストリームの末尾を保留する
+/// だけでは、範囲が手前に収まる時に、検証の前に範囲の全体を送り切ってしまう。不一致なら
+/// 保留した分は送らず、本文が足りないまま異常終了する（REQ-0092）。保留は 1 チャンクだけで、
+/// blob 全体は主記憶に載せない（REQ-0051）。
+///
+/// 中継の間は、クライアントが受信を終えるまで取得の枠（REQ-0091）を持つ。本文を読まない
+/// 接続は、書き込み停止の期限（REQ-0096）と送信元ごとの接続数の上限（REQ-0097）で抑える。
 fn relay_response(relayed: crate::cache::RelayedBlob, range: Option<&str>) -> Response {
     let crate::cache::RelayedBlob {
         content_length,
@@ -860,6 +869,7 @@ fn relay_response(relayed: crate::cache::RelayedBlob, range: Option<&str>) -> Re
     let ranged = content_length.zip(range.and_then(parse_range_header));
     match ranged {
         None => {
+            let stream = crate::cache::withhold_last_chunk(stream);
             let mut response = axum::body::Body::from_stream(stream).into_response();
             let headers = response.headers_mut();
             headers.insert(CONTENT_TYPE_HEADER, UNKNOWN_CONTENT_TYPE.parse().unwrap());
@@ -896,6 +906,7 @@ fn relay_response(relayed: crate::cache::RelayedBlob, range: Option<&str>) -> Re
                     };
                     std::future::ready(out)
                 });
+                let window = crate::cache::withhold_last_chunk(window.boxed());
                 (
                     StatusCode::PARTIAL_CONTENT,
                     [

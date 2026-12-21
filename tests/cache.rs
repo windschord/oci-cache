@@ -3919,13 +3919,20 @@ fn temp_files(root: &std::path::Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// 記録した警告の内容を取り出すための書き込み先。
-#[derive(Clone, Default)]
-struct LogBuffer(Arc<std::sync::Mutex<Vec<u8>>>);
+thread_local! {
+    /// このスレッドで記録された警告以上の内容（`capture_warnings` が空にする）。
+    static WARNINGS: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
 
-impl std::io::Write for LogBuffer {
+/// 記録した警告の内容を取り出すための書き込み先（実体はスレッドごとの `WARNINGS`）。
+#[derive(Default)]
+struct LogBuffer;
+
+struct ThreadWriter;
+
+impl std::io::Write for ThreadWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
+        WARNINGS.with(|w| w.borrow_mut().extend_from_slice(buf));
         Ok(buf.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
@@ -3935,28 +3942,39 @@ impl std::io::Write for LogBuffer {
 
 impl LogBuffer {
     fn text(&self) -> String {
-        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        WARNINGS.with(|w| String::from_utf8_lossy(&w.borrow()).into_owned())
     }
 }
 
-/// このスレッドの警告以上の記録を `buffer` へ集める。守っている間だけ有効。
-fn capture_warnings(buffer: &LogBuffer) -> tracing::subscriber::DefaultGuard {
-    let writer = buffer.clone();
-    tracing::subscriber::set_default(
-        tracing_subscriber::fmt()
+/// このスレッドの警告以上の記録を `buffer` へ集める（以前の内容は捨てる）。
+///
+/// 購読者はこのテストの実行ファイルで 1 回だけ、全体の既定として入れる。テストごとに
+/// `set_default`（スレッドごとの購読者）を入れると、並行して走る別のテストが、購読者の
+/// 居ない状態で同じ警告の発生箇所を先に通した時に「記録しない」という判定が使い回され、
+/// 記録が届かないことがあるため。書き込み先はスレッドごとなので、並行するテストの記録とは混ざらない。
+///
+/// 前提: `#[tokio::test]` の既定（current_thread のランタイム）では、テストの本体も、
+/// そこから呼ぶ非同期の処理も同じスレッドで動くため集められる。`flavor = "multi_thread"` にしたり、
+/// `tokio::spawn` した先で記録したりすると、別のスレッドの記録は集まらない。
+fn capture_warnings(_buffer: &LogBuffer) {
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        let subscriber = tracing_subscriber::fmt()
             .with_max_level(tracing::Level::WARN)
             .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish(),
-    )
+            .with_writer(|| ThreadWriter)
+            .finish();
+        tracing::subscriber::set_global_default(subscriber).expect("購読者は 1 回だけ入れる");
+    });
+    WARNINGS.with(|w| w.borrow_mut().clear());
 }
 
 /// REQ-0092: 空きが下限を割る時、blob は保存せず、内容と長さをそのまま中継する。
 /// 取得のたびに上流へ問い合わせ、一時ファイルも残さない。警告は間隔を空けて 1 件にまとまる。
 #[tokio::test]
 async fn blob_is_relayed_without_being_stored_when_free_space_is_below_the_floor() {
-    let log = LogBuffer::default();
-    let _guard = capture_warnings(&log);
+    let log = LogBuffer;
+    capture_warnings(&log);
     let blob = b"layer relayed because the disk is nearly full".to_vec();
     let upstream = serving_upstream(&server_manifest(), &blob).await;
     let dir = tempdir().unwrap();
@@ -4244,6 +4262,204 @@ async fn relayed_range_request_returns_only_the_requested_window() {
     assert_eq!(content_range.unwrap(), "bytes 5-9/20");
     assert_eq!(&body[..], b"56789");
     assert!(!stored_blob_file(dir.path(), &blob).exists());
+}
+
+/// 実際の待ち受けでルータを動かし、本文を最後まで読んだ結果を返す（HTTP の完結まで観測する）。
+/// 本文の読み取りが失敗した（応答が異常終了した）時は `Err` で、それまでに受け取った量を返す。
+async fn fetch_over_socket(
+    app: axum::Router,
+    uri: &str,
+    range: Option<&str>,
+) -> (u16, Result<Vec<u8>, usize>) {
+    use futures_util::StreamExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let mut request = client.get(format!("http://{addr}{uri}"));
+    if let Some(range) = range {
+        request = request.header("Range", range);
+    }
+    let response = request.send().await.unwrap();
+    let status = response.status().as_u16();
+    let mut stream = response.bytes_stream();
+    let mut received = Vec::new();
+    let mut failed = false;
+    while let Some(item) = stream.next().await {
+        match item {
+            Ok(chunk) => received.extend_from_slice(&chunk),
+            Err(_) => {
+                failed = true;
+                break;
+            }
+        }
+    }
+    server.abort();
+    if failed {
+        (status, Err(received.len()))
+    } else {
+        (status, Ok(received))
+    }
+}
+
+/// 複数のチャンクに分かれる大きさの内容（範囲が末尾のチャンクにかからない状況を作る）。
+fn multi_chunk_blob() -> Vec<u8> {
+    (0..512 * 1024u32).map(|i| (i % 251) as u8).collect()
+}
+
+/// REQ-0092: 範囲指定つきの中継でも、ダイジェストが一致しなければ、範囲が先頭・中間・末尾の
+/// どこでも、クライアントは完結した 206 を受け取らない（保留は範囲で切り出した後の最後の
+/// 出力片にかける）。実際の待ち受けで、HTTP としての完結まで確かめる。
+#[tokio::test]
+async fn relayed_range_with_a_wrong_digest_never_completes_as_a_success() {
+    let genuine = multi_chunk_blob();
+    let mut tampered = genuine.clone();
+    tampered[0] ^= 0xff;
+    let upstream = serving_upstream(&server_manifest(), b"seed").await;
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/v2/{SERVER_REPO}/blobs/{}",
+            digest_of(&genuine)
+        )))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(tampered))
+        .mount(&upstream)
+        .await;
+    let dir = tempdir().unwrap();
+    let free = free_space(0);
+    let app = build_router_shared(free_space_state(dir.path(), &upstream.uri(), &free));
+    let middle = genuine.len() / 2;
+
+    for (name, range, expected_len) in [
+        ("先頭", "bytes=0-99".to_string(), 100usize),
+        ("中間", format!("bytes={middle}-{}", middle + 99), 100usize),
+        ("末尾", "bytes=-100".to_string(), 100usize),
+    ] {
+        let (status, result) =
+            fetch_over_socket(app.clone(), &blob_uri(&genuine), Some(&range)).await;
+        assert_eq!(status, 206, "{name}: 検証の前に応答の状態が決まる");
+        match result {
+            Err(received) => assert!(
+                received < expected_len,
+                "{name}: 範囲の全体を送り切ってから異常終了している（{received} バイト）"
+            ),
+            Ok(body) => panic!(
+                "{name}: 不一致なのに完結した 206 を返した（{} バイト）",
+                body.len()
+            ),
+        }
+    }
+    assert!(!stored_blob_file(dir.path(), &genuine).exists());
+    assert!(temp_files(dir.path()).is_empty());
+}
+
+/// REQ-0092: ダイジェストが一致する中継では、範囲指定の窓の全体が（先頭・中間・末尾で）届く。
+#[tokio::test]
+async fn relayed_range_with_the_correct_digest_delivers_the_whole_window() {
+    let blob = multi_chunk_blob();
+    let upstream = serving_upstream(&server_manifest(), &blob).await;
+    let dir = tempdir().unwrap();
+    let free = free_space(0);
+    let app = build_router_shared(free_space_state(dir.path(), &upstream.uri(), &free));
+    let middle = blob.len() / 2;
+
+    for (name, range, window) in [
+        ("先頭", "bytes=0-99".to_string(), 0..100usize),
+        (
+            "中間",
+            format!("bytes={middle}-{}", middle + 99),
+            middle..middle + 100,
+        ),
+        (
+            "末尾",
+            "bytes=-100".to_string(),
+            blob.len() - 100..blob.len(),
+        ),
+    ] {
+        let (status, result) = fetch_over_socket(app.clone(), &blob_uri(&blob), Some(&range)).await;
+        assert_eq!(status, 206, "{name}");
+        assert_eq!(
+            result.unwrap_or_else(|got| panic!("{name}: 異常終了した（{got} バイト）")),
+            blob[window],
+            "{name}"
+        );
+    }
+    assert!(!stored_blob_file(dir.path(), &blob).exists());
+}
+
+/// 長さを示さずに内容を返す取得元（REQ-0092 の、長さが分からない時の判定を確かめるための部品）。
+struct UnknownLengthSource(Vec<u8>);
+
+impl BlobSource for UnknownLengthSource {
+    async fn fetch_into<W>(
+        &self,
+        _upstream: &Upstream,
+        _repository: &str,
+        _digest: &str,
+        _writer: W,
+    ) -> Result<(), BlobFetchError>
+    where
+        W: tokio::io::AsyncWrite + Send + Unpin,
+    {
+        unreachable!("この取得元は open だけを使う")
+    }
+}
+
+impl oci_cache::cache::BlobOpener for UnknownLengthSource {
+    async fn open(
+        &self,
+        _upstream: &Upstream,
+        _repository: &str,
+        _digest: &str,
+    ) -> Result<oci_cache::cache::OpenedBlob, BlobFetchError> {
+        use futures_util::StreamExt;
+        let content = self.0.clone();
+        Ok(oci_cache::cache::OpenedBlob {
+            content_length: None,
+            stream: futures_util::stream::once(async move { Ok(bytes::Bytes::from(content)) })
+                .boxed(),
+        })
+    }
+}
+
+/// REQ-0092: 上流が長さを示さない blob は、書く量が分からないので、下限に加えて
+/// max(下限, 1 GiB) の余裕が無ければ中継にする（途中で保存から中継へは切り替えられない）。
+#[tokio::test]
+async fn blob_of_unknown_length_is_relayed_unless_there_is_a_margin_beyond_the_floor() {
+    use oci_cache::cache::BlobSupply;
+    let content = vec![9u8; 64];
+    let dir = tempdir().unwrap();
+    let free = free_space(0);
+    let mut cache = BlobCache::new(dir.path(), UnknownLengthSource(content.clone()));
+    let provider_free = Arc::clone(&free);
+    cache.set_free_space(Arc::new(move |_| {
+        Ok(provider_free.load(std::sync::atomic::Ordering::SeqCst))
+    }));
+    let upstream = Upstream::new("docker.io", "http://127.0.0.1:1".to_string());
+    let floor = 5000;
+
+    // 下限は満たすが、余裕（最低 1 GiB）に 1 バイト足りない。
+    set_free_space(&free, floor + GIB - 1);
+    let supply = cache
+        .get_or_relay(&upstream, "r", &digest_of(&content), floor)
+        .await
+        .unwrap();
+    assert!(
+        matches!(supply, BlobSupply::Relayed(_)),
+        "長さが分からないのに余裕を見ずに保存を始めている"
+    );
+    drop(supply);
+
+    set_free_space(&free, floor + GIB);
+    let supply = cache
+        .get_or_relay(&upstream, "r", &digest_of(&content), floor)
+        .await
+        .unwrap();
+    assert!(
+        matches!(supply, BlobSupply::Stored(_)),
+        "余裕があれば保存する"
+    );
 }
 
 /// REQ-0092: マニフェストはこの要求の対象にせず、空きが下限を割っていても保存する
