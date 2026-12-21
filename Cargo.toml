@@ -38,7 +38,7 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 bytes = "1"
 
 # 保存とインデックス（REQ-0020 / REQ-0050）
-redb = "4"
+redb = "5"
 sha2 = "0.11"
 hex = "0.4"
 
