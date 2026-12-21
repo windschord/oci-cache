@@ -16,6 +16,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use crate::registry_auth::{self, BearerChallenge, UpstreamTimeouts};
 use crate::routing::Upstream;
 
+use super::relay::{RelayFlight, RelayFlights};
+
 #[derive(Debug, thiserror::Error)]
 pub enum BlobFetchError {
     #[error("ダイジェスト '{0}' の形式が不正です")]
@@ -1129,6 +1131,10 @@ pub struct BlobCache<S> {
     space_lock: Arc<std::sync::Mutex<()>>,
     /// 中継のみに切り替えた警告を最後に記録した時刻（頻発しても記録があふれないように）。
     last_relay_warning: Mutex<Option<std::time::Instant>>,
+    /// 実行中の中継の取得（ダイジェストごと）。中継は保存しないので、同じダイジェストへの
+    /// 同時の要求を「保存の完了を待つ」形ではまとめられない。代わりに、1 本の上流の取得を
+    /// 複数のクライアントへ配る（REQ-0091。詳細は `relay` モジュール）。
+    relay_flights: RelayFlights,
 }
 
 /// 保存先ファイルシステムの空き容量（バイト。特権の無い利用者が使える量）を返す関数。
@@ -1162,15 +1168,17 @@ pub enum BlobSupply {
 
 /// 保存せずに上流から中継する blob。ストリームを最後まで読み終えた時にダイジェストが
 /// 検証され、一致しなければ最後の要素が `Err` になる。呼び出し側は、その `Err` を
-/// 受けて応答を異常終了させなければならない。ストリームを破棄すると上流からの
-/// 取得も止まり、取得の枠が空く。
+/// 受けて応答を異常終了させなければならない。同じダイジェストの他のクライアントと
+/// 1 本の上流の取得を共有することがある（`relay` モジュール）。他より大きく遅れると、
+/// 本文がエラーで終わる（切り離される）。全てのクライアントがストリームを破棄すると、
+/// 上流からの取得も止まり、取得の枠が空く。
 ///
 /// このストリームは、最後のチャンクを保留しない。範囲指定（REQ-0035）で切り出す場合に
 /// 上流の最後のチャンクを保留しても、範囲が手前に収まれば検証の前に送り切ってしまうため、
 /// 保留は呼び出し側が、送り出す側（切り出しの後）で [`withhold_last_chunk`] によって行う。
 ///
-/// 中継の間、取得の枠（REQ-0091）は、このストリームが破棄される（クライアントが
-/// 受信を終える、または接続を閉じる）まで持ち続ける。本文を読まない接続が枠を占める
+/// 中継の間、取得の枠（REQ-0091）は、上流の取得が終わる（または全てのクライアントが
+/// 受信を終える・接続を閉じて取得をやめる）まで持ち続ける。本文を読まない接続が枠を占める
 /// 長さは、書き込みが止まった接続を打ち切る期限（REQ-0096）と、送信元ごとの接続数の
 /// 上限（REQ-0097）で抑える（この層には、独自の期限は無い）。
 pub struct RelayedBlob {
@@ -1346,6 +1354,7 @@ impl<S> BlobCache<S> {
             reserved_bytes: Arc::new(AtomicU64::new(0)),
             space_lock: Arc::new(std::sync::Mutex::new(())),
             last_relay_warning: Mutex::new(None),
+            relay_flights: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -1511,8 +1520,13 @@ where
     /// 保存せず、上流から受け取る内容を中継する（REQ-0092）。
     ///
     /// `free_space_floor` は空き容量の下限（バイト）。判定は、保存を始める前に 1 回だけ行い、
-    /// 取得の途中では切り替えない。中継は、同じダイジェストへの要求ごとに上流から取得する
-    /// （保存しないので、まとめる相手がいない）。
+    /// 取得の途中では切り替えない。
+    ///
+    /// 中継の取得は、同じダイジェストへの同時の要求の間で共有する（REQ-0091）。実行中の
+    /// 中継があり、その先頭から受け取れる（最初の約 1 MiB までの内容は、渡し終えた後も
+    /// 残している）なら、その取得へ加わる（上流への取得も枠も増やさない）。それを過ぎた
+    /// 後に来た要求は、渡した分を受け取り直せない（REQ-0051 により全体は持たない）ので、
+    /// 自分の取得を始める（枠の上限に従う）。
     pub async fn get_or_relay(
         &self,
         upstream: &Upstream,
@@ -1531,6 +1545,15 @@ where
             return Ok(BlobSupply::Stored(path));
         }
 
+        // 実行中の中継があれば加わる。枠を取る前に見るのは、加わる要求が枠を使わず、
+        // 枠が埋まっていても待たずに済むようにするため。
+        if let Some((content_length, stream)) = RelayFlight::join(&self.relay_flights, digest) {
+            return Ok(BlobSupply::Relayed(RelayedBlob {
+                content_length,
+                stream,
+            }));
+        }
+
         // 取得の枠。他のダイジェストの取得が 32 件を超えている間はここで待つ。
         let slot = self.acquire_fetch_slot().await;
         let OpenedBlob {
@@ -1539,20 +1562,21 @@ where
         } = self.source.open(upstream, repository, digest).await?;
 
         let Some(mut space) = self.reserve_space(content_length, free_space_floor) else {
-            // 中継。保存しないので、同じダイジェストの待ち（取得の予約）を手放してから返す。
+            // 中継。他の要求が加われるように、取得を登録してから、同じダイジェストの待ち
+            // （取得の予約）を手放す。
+            //
+            // 枠は、取得（上流の読み取り）が終わるか、全てのクライアントがいなくなって
+            // 取得をやめるまで、取得の作業が持つ（REQ-0091）。1 つのクライアントしか
+            // いない時は、クライアントが読み進める速さで上流を読む（背圧）ので、本文を
+            // 読まない接続が枠を占める長さは、書き込み停止の期限（REQ-0096）と送信元ごとの
+            // 接続数の上限（REQ-0097）で抑える。最後のチャンクの保留は、範囲の切り出しの後に
+            // 呼び出し側が行う（`RelayedBlob` を参照）。
+            let (relayed, pump) =
+                RelayFlight::start(&self.relay_flights, digest, content_length, stream, slot);
             drop(guard);
             drop(reservation);
-            // 枠は、中継が終わる（クライアントが受信を終えるか、接続を閉じて
-            // ストリームが破棄される）まで持つ（REQ-0091）。本文を読まない接続が枠を
-            // 占める長さは、書き込み停止の期限（REQ-0096）と送信元ごとの接続数の上限
-            // （REQ-0097）で抑える。最後のチャンクの保留は、範囲の切り出しの後に
-            // 呼び出し側が行う（`RelayedBlob` を参照）。
-            let relayed = stream
-                .map(move |item| {
-                    let _held = &slot;
-                    item
-                })
-                .boxed();
+            // 加わろうと待っていた要求が先に加われるよう、登録と待ちの解放の後に読み始める。
+            pump.run();
             return Ok(BlobSupply::Relayed(RelayedBlob {
                 content_length,
                 stream: relayed,

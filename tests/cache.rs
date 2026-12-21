@@ -4988,12 +4988,14 @@ async fn head_in_relay_mode_is_verified_before_reporting_success() {
     assert!(temp_files(dir.path()).is_empty());
 }
 
-/// REQ-0091 / REQ-0092: 中継の間は、本文を受け取り終えて破棄するまで取得の枠（1 件）を持つ。
-/// 持っている間、別のダイジェストの取得は枠を待ち、手放した後に進む。
+/// REQ-0091 / REQ-0092: 中継の間は、上流の取得が終わるまで取得の枠（1 件）を持つ。リングに
+/// 収まらない大きさの blob では、クライアントが本文を読み進めるまで取得が終わらないので、
+/// 持っている間、別のダイジェストの取得は枠を待ち、読み終えた後に進む。
 #[tokio::test]
 async fn relayed_body_holds_the_fetch_slot_until_it_is_consumed() {
     use futures_util::StreamExt;
-    let first = b"first blob that is relayed to the client".to_vec();
+    // リング（遅れの上限）に収まらない大きさにして、読み進める側が進むまで上流の取得が終わらないようにする。
+    let first: Vec<u8> = (0..4 * 1024 * 1024u32).map(|i| (i % 247) as u8).collect();
     let second = b"second blob that waits for the slot".to_vec();
     let upstream = serving_upstream(&server_manifest(), &first).await;
     mount_blob(&upstream, &second).await;
@@ -5217,4 +5219,570 @@ async fn client_disconnect_removes_the_temp_file_immediately() {
     }
     assert!(removed, "接続を閉じた後も一時ファイルが残っている");
     assert!(!stored_blob_file(dir.path(), &blob).exists());
+}
+
+/// 中継のみの時に、`range`（あれば）つきの `GET` を送り、応答（本文は読む前）を受け取る。
+async fn relay_open(
+    app: &axum::Router,
+    uri: &str,
+    range: Option<&str>,
+) -> axum::response::Response {
+    let mut request = axum::http::Request::builder().uri(uri);
+    if let Some(range) = range {
+        request = request.header("Range", range);
+    }
+    app.clone()
+        .oneshot(request.body(axum::body::Body::empty()).unwrap())
+        .await
+        .unwrap()
+}
+
+/// 応答の本文を最後まで読む。戻り値は、状態・受け取った本文・本文の読み取りが異常終了したか。
+async fn relay_read(response: axum::response::Response) -> (axum::http::StatusCode, Vec<u8>, bool) {
+    use futures_util::StreamExt;
+    let status = response.status();
+    let mut body = Box::pin(response.into_body().into_data_stream());
+    let mut received = Vec::new();
+    let mut failed = false;
+    while let Some(item) = body.next().await {
+        match item {
+            Ok(chunk) => received.extend_from_slice(&chunk),
+            Err(_) => {
+                failed = true;
+                break;
+            }
+        }
+    }
+    (status, received, failed)
+}
+
+/// 同時の要求が先頭から受け取れる（遅れの上限の半分に収まる）大きさの blob。
+fn shared_relay_blob() -> Vec<u8> {
+    (0..200 * 1024u32).map(|i| (i % 249) as u8).collect()
+}
+
+/// REQ-0091 / REQ-0092: 中継のみの間も、同じダイジェストへの同時の要求は 1 本の上流の取得を
+/// 共有する（上流への問い合わせも取得の枠も 1 件分。枠を 1 にしても全て成功する）。範囲指定の
+/// 要求も、同じ取得から自分の範囲だけを受け取り、全てが検証済みの内容を受け取る。
+#[tokio::test]
+async fn concurrent_relay_requests_for_the_same_blob_share_one_upstream_fetch_and_slot() {
+    let upstream = serving_upstream(&server_manifest(), b"seed").await;
+    let starts = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let blob = shared_relay_blob();
+    mount_timed_blob(&upstream, &blob, Duration::from_millis(300), &starts).await;
+    let dir = tempdir().unwrap();
+    let free = free_space(0);
+    let state = Arc::new(
+        AppState::new(routing_to(&upstream.uri()), dir.path())
+            .with_storage_capacity(10 * GIB)
+            .with_free_space_provider_for_test({
+                let free = Arc::clone(&free);
+                Arc::new(move |_| Ok(free.load(std::sync::atomic::Ordering::SeqCst)))
+            })
+            .with_blob_fetch_limit_for_test(1),
+    );
+    let app = build_router_shared(state);
+    let uri = blob_uri(&blob);
+
+    // 全ての要求が応答を受け取った（取得が共有された）後で、本文を読み始める。
+    let (a, b, ranged, c) = tokio::join!(
+        relay_open(&app, &uri, None),
+        relay_open(&app, &uri, None),
+        relay_open(&app, &uri, Some("bytes=1000-1999")),
+        relay_open(&app, &uri, None),
+    );
+    let (a, b, ranged, c) = tokio::join!(
+        relay_read(a),
+        relay_read(b),
+        relay_read(ranged),
+        relay_read(c)
+    );
+
+    for (status, body, failed) in [a, b, c] {
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert!(!failed);
+        assert_eq!(body, blob, "全てのクライアントが完全な内容を受け取る");
+    }
+    let (status, body, failed) = ranged;
+    assert_eq!(status, axum::http::StatusCode::PARTIAL_CONTENT);
+    assert!(!failed);
+    assert_eq!(body, &blob[1000..2000]);
+    assert_eq!(
+        blob_requests_to(&upstream, &blob).await,
+        1,
+        "中継の同時の要求が 1 本の取得を共有していない"
+    );
+    assert!(!stored_blob_file(dir.path(), &blob).exists());
+}
+
+/// REQ-0091 / REQ-0092: 共有した中継の内容がダイジェストと一致しない時は、全ての購読者
+/// （範囲指定を含む）が、完結した成功を受け取らない。取得は 1 本のままで、保存もしない。
+#[tokio::test]
+async fn shared_relay_with_a_wrong_digest_never_completes_for_any_client() {
+    let genuine = shared_relay_blob();
+    let mut tampered = genuine.clone();
+    tampered[0] ^= 0xff;
+    let upstream = serving_upstream(&server_manifest(), b"seed").await;
+    let starts = Arc::new(std::sync::Mutex::new(Vec::new()));
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/v2/{SERVER_REPO}/blobs/{}",
+            digest_of(&genuine)
+        )))
+        .respond_with(TimedBlob {
+            content: tampered,
+            delay: Duration::from_millis(300),
+            starts: Arc::clone(&starts),
+        })
+        .mount(&upstream)
+        .await;
+    let dir = tempdir().unwrap();
+    let free = free_space(0);
+    let app = build_router_shared(free_space_state(dir.path(), &upstream.uri(), &free));
+    let uri = blob_uri(&genuine);
+    let tail = format!("bytes={}-", genuine.len() - 100);
+
+    let responses = tokio::join!(
+        relay_open(&app, &uri, None),
+        relay_open(&app, &uri, Some("bytes=0-99")),
+        relay_open(&app, &uri, Some(&tail)),
+    );
+    let results = tokio::join!(
+        relay_read(responses.0),
+        relay_read(responses.1),
+        relay_read(responses.2),
+    );
+
+    for (name, (_, body, failed), expected_len) in [
+        ("全体", results.0, genuine.len()),
+        ("先頭", results.1, 100),
+        ("末尾", results.2, 100),
+    ] {
+        assert!(failed, "{name}: 不一致なのに本文が異常終了しない");
+        assert!(
+            body.len() < expected_len,
+            "{name}: 検証の前に本文を送り切っている（{} バイト）",
+            body.len()
+        );
+    }
+    assert_eq!(
+        blob_requests_to(&upstream, &genuine).await,
+        1,
+        "取得が共有されていない"
+    );
+    assert!(!stored_blob_file(dir.path(), &genuine).exists());
+}
+
+/// 呼び出しのたびに、用意した送り口から内容を受け取る取得元（中継の購読者の挙動を、
+/// 内容を出す速さを制御して確かめるための部品）。
+struct FeedSource {
+    feeds: std::sync::Mutex<
+        std::collections::VecDeque<
+            tokio::sync::mpsc::UnboundedReceiver<std::io::Result<bytes::Bytes>>,
+        >,
+    >,
+    opens: std::sync::atomic::AtomicUsize,
+}
+
+impl FeedSource {
+    fn new() -> Self {
+        Self {
+            feeds: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            opens: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    /// 次の取得の送り口を用意する。
+    fn feed(&self) -> tokio::sync::mpsc::UnboundedSender<std::io::Result<bytes::Bytes>> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        self.feeds.lock().unwrap().push_back(rx);
+        tx
+    }
+
+    fn opens(&self) -> usize {
+        self.opens.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl BlobSource for FeedSource {
+    async fn fetch_into<W>(
+        &self,
+        _upstream: &Upstream,
+        _repository: &str,
+        _digest: &str,
+        _writer: W,
+    ) -> Result<(), BlobFetchError>
+    where
+        W: tokio::io::AsyncWrite + Send + Unpin,
+    {
+        unreachable!("この取得元は open だけを使う")
+    }
+}
+
+impl oci_cache::cache::BlobOpener for FeedSource {
+    async fn open(
+        &self,
+        _upstream: &Upstream,
+        _repository: &str,
+        _digest: &str,
+    ) -> Result<oci_cache::cache::OpenedBlob, BlobFetchError> {
+        use futures_util::StreamExt;
+        self.opens.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let rx = self
+            .feeds
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("用意した送り口を使い切った");
+        let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        })
+        .boxed();
+        Ok(oci_cache::cache::OpenedBlob {
+            content_length: None,
+            stream,
+        })
+    }
+}
+
+fn relay_only_cache(
+    root: &std::path::Path,
+    source: &Arc<FeedSource>,
+    slots: usize,
+) -> Arc<BlobCache<Arc<FeedSource>>> {
+    let mut cache = BlobCache::new(root, Arc::clone(source)).with_fetch_limit(slots);
+    cache.set_free_space(Arc::new(|_| Ok(0)));
+    Arc::new(cache)
+}
+
+async fn open_relay(
+    cache: &BlobCache<Arc<FeedSource>>,
+    digest: &str,
+) -> futures_util::stream::BoxStream<'static, std::io::Result<bytes::Bytes>> {
+    let upstream = Upstream::new("docker.io", "http://127.0.0.1:1".to_string());
+    match cache.get_or_relay(&upstream, "r", digest, 0).await.unwrap() {
+        oci_cache::cache::BlobSupply::Relayed(relayed) => relayed.stream,
+        oci_cache::cache::BlobSupply::Stored(_) => panic!("中継のはずが保存された"),
+    }
+}
+
+fn chunk(n: u8) -> std::io::Result<bytes::Bytes> {
+    Ok(bytes::Bytes::from(vec![n; 8]))
+}
+
+/// REQ-0091 / REQ-0092: まだどの購読者にも内容を渡していない間に来た同じダイジェストの要求は、
+/// 既存の取得へ加わる（上流を開くのは 1 回、枠は 1 件。枠 1 でも待たない）。全員が全内容を受け取る。
+#[tokio::test]
+async fn relay_subscribers_before_any_data_share_one_upstream_stream() {
+    use futures_util::StreamExt;
+    let dir = tempdir().unwrap();
+    let source = Arc::new(FeedSource::new());
+    let feed = source.feed();
+    let cache = relay_only_cache(dir.path(), &source, 1);
+    let digest = digest_of(b"shared");
+
+    let first = open_relay(&cache, &digest).await;
+    let second = tokio::time::timeout(Duration::from_secs(2), open_relay(&cache, &digest))
+        .await
+        .expect("加わる要求が枠を待っている");
+    for n in 0..5 {
+        feed.send(chunk(n)).unwrap();
+    }
+    drop(feed);
+
+    for stream in [first, second] {
+        let items: Vec<_> = stream.collect().await;
+        assert_eq!(items.len(), 5);
+        assert!(items.iter().all(|item| item.is_ok()));
+    }
+    assert_eq!(source.opens(), 1, "上流を開いた回数");
+}
+
+/// 中継の購読者から、`count` 個のチャンクを読む（`Err` が来たらそこで止める）。
+async fn take_chunks(
+    stream: &mut futures_util::stream::BoxStream<'static, std::io::Result<bytes::Bytes>>,
+    count: usize,
+) -> Vec<std::io::Result<bytes::Bytes>> {
+    use futures_util::StreamExt;
+    let mut items = Vec::new();
+    while items.len() < count {
+        let Some(item) = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("購読者が内容を待ち続けている")
+        else {
+            break;
+        };
+        let failed = item.is_err();
+        items.push(item);
+        if failed {
+            break;
+        }
+    }
+    items
+}
+
+/// REQ-0091 / REQ-0092: 購読者が複数の時、最も速い購読者から上限（16 個）以上遅れた購読者は
+/// 切り離す。その本文は `Err` で終わり（完結した転送に見えない）、速い購読者は最後まで受け取る。
+#[tokio::test]
+async fn lagging_relay_subscriber_is_detached_while_the_others_complete() {
+    use futures_util::StreamExt;
+    let dir = tempdir().unwrap();
+    let source = Arc::new(FeedSource::new());
+    let feed = source.feed();
+    let cache = relay_only_cache(dir.path(), &source, 1);
+    let digest = digest_of(b"lagging");
+    let mut fast = open_relay(&cache, &digest).await;
+    let mut slow = open_relay(&cache, &digest).await;
+
+    let feeder = tokio::spawn(async move {
+        for n in 0..100u8 {
+            feed.send(chunk(n)).unwrap();
+            tokio::task::yield_now().await;
+        }
+    });
+    let received = take_chunks(&mut fast, 100).await;
+    feeder.await.unwrap();
+
+    assert_eq!(received.len(), 100, "速い購読者が止められた");
+    assert!(received.iter().all(|item| item.is_ok()));
+    assert!(fast.next().await.is_none(), "速い購読者が正常に終わる");
+    // 遅い購読者は、切り離されている。すでにリングへ届いた分の後でなく、直ちにエラーで終わる。
+    let slow_items = take_chunks(&mut slow, 1).await;
+    assert!(
+        slow_items[0].is_err(),
+        "遅れた購読者が切り離されず、内容を受け取り続けた"
+    );
+    assert!(slow.next().await.is_none(), "エラーの後は終わる");
+    assert_eq!(source.opens(), 1);
+}
+
+/// REQ-0091 / REQ-0092: 購読者が 1 つだけの時は、遅くても進んでいる限り切らない（上流は、
+/// その購読者が進める速さで読むだけ。REQ-0096 の期限が止まった接続を打ち切る）。
+#[tokio::test]
+async fn a_lone_slow_relay_subscriber_is_never_detached() {
+    use futures_util::StreamExt;
+    let dir = tempdir().unwrap();
+    let source = Arc::new(FeedSource::new());
+    let feed = source.feed();
+    let cache = relay_only_cache(dir.path(), &source, 1);
+    let mut only = open_relay(&cache, &digest_of(b"lone")).await;
+    for n in 0..100u8 {
+        feed.send(chunk(n)).unwrap();
+    }
+    drop(feed);
+
+    let mut count = 0;
+    while let Some(item) = only.next().await {
+        item.expect("1 つだけの購読者を、遅いからと切ってはならない");
+        count += 1;
+        if count % 10 == 0 {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    }
+    assert_eq!(count, 100);
+}
+
+/// REQ-0091 / REQ-0092: 同じ速さで進む購読者は、互いに遅れとみなして切り離し合わない
+/// （上流が速く、どちらも常にリングが満杯に近い状態でも、両方が最後まで受け取る）。
+#[tokio::test]
+async fn equally_paced_relay_subscribers_are_not_detached() {
+    use futures_util::StreamExt;
+    let dir = tempdir().unwrap();
+    let source = Arc::new(FeedSource::new());
+    let feed = source.feed();
+    let cache = relay_only_cache(dir.path(), &source, 1);
+    let digest = digest_of(b"equal");
+    let a = open_relay(&cache, &digest).await;
+    let b = open_relay(&cache, &digest).await;
+    for n in 0..200u8 {
+        feed.send(chunk(n)).unwrap();
+    }
+    drop(feed);
+
+    let drain = |mut stream: futures_util::stream::BoxStream<
+        'static,
+        std::io::Result<bytes::Bytes>,
+    >| async move {
+        let mut count = 0usize;
+        while let Some(item) = stream.next().await {
+            item.expect("同じ速さの購読者が切り離された");
+            count += 1;
+            tokio::task::yield_now().await;
+        }
+        count
+    };
+    let (a, b) = tokio::join!(drain(a), drain(b));
+    assert_eq!((a, b), (200, 200));
+}
+
+/// REQ-0091 / REQ-0092: 共有した取得の検証が失敗した時は、全ての購読者の本文がエラーで終わる
+/// （どの購読者も成功として完結しない）。
+#[tokio::test]
+async fn upstream_failure_ends_every_relay_subscriber_with_an_error() {
+    use futures_util::StreamExt;
+    let dir = tempdir().unwrap();
+    let source = Arc::new(FeedSource::new());
+    let feed = source.feed();
+    let cache = relay_only_cache(dir.path(), &source, 1);
+    let digest = digest_of(b"mismatch");
+    let a = open_relay(&cache, &digest).await;
+    let b = open_relay(&cache, &digest).await;
+    feed.send(chunk(1)).unwrap();
+    feed.send(Err(std::io::Error::other("digest mismatch")))
+        .unwrap();
+    drop(feed);
+
+    for stream in [a, b] {
+        let items: Vec<_> = stream.collect().await;
+        assert!(
+            items.last().is_some_and(|item| item.is_err()),
+            "検証の失敗が成功として完結した"
+        );
+    }
+}
+
+/// REQ-0091 / REQ-0092: 全ての購読者がいなくなったら、上流の取得をやめて枠を手放す
+/// （枠 1 でも、別のダイジェストの取得が進む）。1 つの購読者が離れても、他の購読者の取得は続く。
+#[tokio::test]
+async fn dropping_every_relay_subscriber_cancels_the_upstream_and_frees_the_slot() {
+    use futures_util::StreamExt;
+    let dir = tempdir().unwrap();
+    let source = Arc::new(FeedSource::new());
+    let feed_a = source.feed();
+    let feed_b = source.feed();
+    let cache = relay_only_cache(dir.path(), &source, 1);
+    let digest_a = digest_of(b"a");
+    let mut first = open_relay(&cache, &digest_a).await;
+    let second = open_relay(&cache, &digest_a).await;
+
+    // 1 つが離れても、残りの購読者の取得は続く。
+    drop(second);
+    feed_a.send(chunk(1)).unwrap();
+    assert!(take_chunks(&mut first, 1).await[0].is_ok());
+    assert!(!feed_a.is_closed(), "購読者が残っているのに取得をやめた");
+
+    // 全員が離れる。上流の読み取りが破棄され、枠が空く。
+    drop(first);
+    tokio::time::timeout(Duration::from_secs(5), feed_a.closed())
+        .await
+        .expect("全ての購読者が離れても上流の取得が続いている");
+    let digest_b = digest_of(b"b");
+    let other = tokio::time::timeout(Duration::from_secs(5), open_relay(&cache, &digest_b))
+        .await
+        .expect("全ての購読者が離れても枠が空かない");
+    feed_b.send(chunk(2)).unwrap();
+    drop(feed_b);
+    assert_eq!(other.collect::<Vec<_>>().await.len(), 1);
+}
+
+/// REQ-0091 / REQ-0092: すでにいずれかの購読者へ内容を渡した後に来た要求は、渡した分を
+/// 受け取り直せない（全体を主記憶に持たない）ので、自分の取得を始める。先の購読者は影響を受けない。
+#[tokio::test]
+async fn a_late_relay_subscriber_starts_its_own_upstream_fetch() {
+    use futures_util::StreamExt;
+    let dir = tempdir().unwrap();
+    let source = Arc::new(FeedSource::new());
+    let feed_first = source.feed();
+    let feed_late = source.feed();
+    let cache = relay_only_cache(dir.path(), &source, 2);
+    let digest = digest_of(b"late");
+    let mut first = open_relay(&cache, &digest).await;
+    // 遅れの上限の半分（8 個）を超えて進んだ後は、先頭から受け取れる保証が無い。
+    for n in 0..12 {
+        feed_first.send(chunk(n)).unwrap();
+    }
+    assert_eq!(take_chunks(&mut first, 12).await.len(), 12);
+
+    let late = open_relay(&cache, &digest).await;
+    assert_eq!(source.opens(), 2, "後から来た要求が既存の取得に加わった");
+    feed_late.send(chunk(7)).unwrap();
+    drop(feed_late);
+    let items: Vec<_> = late.collect().await;
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].as_ref().unwrap()[0], 7);
+
+    feed_first.send(chunk(99)).unwrap();
+    drop(feed_first);
+    let rest: Vec<_> = first.collect().await;
+    assert_eq!(rest.len(), 1);
+    assert_eq!(rest[0].as_ref().unwrap()[0], 99);
+}
+
+/// REQ-0091 / REQ-0092: 取得の先頭に近い間（遅れの上限の半分に満たない）に来た要求は、すでに
+/// 渡した先頭の内容も含め、最初から受け取る（上流を開き直さない）。
+#[tokio::test]
+async fn an_early_relay_joiner_receives_the_content_from_the_start() {
+    use futures_util::StreamExt;
+    let dir = tempdir().unwrap();
+    let source = Arc::new(FeedSource::new());
+    let feed = source.feed();
+    let cache = relay_only_cache(dir.path(), &source, 1);
+    let digest = digest_of(b"early");
+    let mut first = open_relay(&cache, &digest).await;
+    for n in 0..3 {
+        feed.send(chunk(n)).unwrap();
+    }
+    assert_eq!(take_chunks(&mut first, 3).await.len(), 3);
+
+    let joiner = open_relay(&cache, &digest).await;
+    feed.send(chunk(3)).unwrap();
+    drop(feed);
+
+    let from_start: Vec<u8> = joiner
+        .map(|item| item.unwrap()[0])
+        .collect::<Vec<_>>()
+        .await;
+    assert_eq!(from_start, vec![0, 1, 2, 3]);
+    assert_eq!(
+        first.map(|item| item.unwrap()[0]).collect::<Vec<_>>().await,
+        vec![3]
+    );
+    assert_eq!(source.opens(), 1);
+}
+
+/// REQ-0091 / REQ-0092: 同じダイジェストの中継を受けていた全てのクライアントが接続を閉じたら、
+/// 上流の取得をやめて枠を手放す（枠 1 でも別のダイジェストが進む）。1 つが閉じても、残りは続く。
+#[tokio::test]
+async fn relay_clients_all_disconnecting_free_the_fetch_slot() {
+    let big: Vec<u8> = (0..4 * 1024 * 1024u32).map(|i| (i % 241) as u8).collect();
+    let other = b"another blob that needs the only slot".to_vec();
+    let upstream = serving_upstream(&server_manifest(), &big).await;
+    mount_blob(&upstream, &other).await;
+    let dir = tempdir().unwrap();
+    let state = Arc::new(
+        AppState::new(routing_to(&upstream.uri()), dir.path())
+            .with_storage_capacity(10 * GIB)
+            .with_free_space_provider_for_test(Arc::new(|_| Ok(0)))
+            .with_blob_fetch_limit_for_test(1),
+    );
+    let app = build_router_shared(state);
+
+    let big_uri = blob_uri(&big);
+    let (first, second) = tokio::join!(
+        relay_open(&app, &big_uri, None),
+        relay_open(&app, &big_uri, None)
+    );
+    let waiting = tokio::spawn({
+        let (app, uri) = (app.clone(), blob_uri(&other));
+        async move { server_get(&app, &uri).await }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !waiting.is_finished(),
+        "クライアントが残っているのに枠が空いた"
+    );
+
+    drop(first);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !waiting.is_finished(),
+        "1 つのクライアントが閉じただけで、残りの取得が止まった"
+    );
+    drop(second);
+    let (status, _, got) = tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .expect("全てのクライアントが閉じても枠が空かない")
+        .unwrap();
+    assert_eq!((status, got), (axum::http::StatusCode::OK, other));
+    assert_eq!(blob_requests_to(&upstream, &big).await, 1);
 }

@@ -342,7 +342,7 @@ requirements:
     terms: [blob, 上流レジストリ]
     tags: [cache, security]
     rationale:
-      why: 取得の同時実行数に上限が無いと、異なるダイジェストの取得を大量に要求されるだけで、上流への接続・一時ファイル・保存領域の書き込みが際限なく増え、同居する他のサービスと他の利用者の取得を妨げる。同じダイジェストへの同時の要求は 1 回の取得にまとめられる（単一の取得）ため、この上限が数えるのは、異なるダイジェストの上流への取得である。超えた取得は失敗させず空きを待たせるので、正当な利用（多数のレイヤーを並行して取得する配備）は遅くなるだけで失敗しない。保存せず中継する場合（REQ-0092）は、クライアントが受信を終える（または接続を閉じる）まで取得の枠を持ち続ける（中継の本文を送り終えるまで上流からの取得が続くため）。本文を読まない接続が枠を占め続ける長さは、書き込みが止まった接続を打ち切る期限（REQ-0096）と、送信元ごとの接続数の上限（REQ-0097）で抑える（この要求は独自の期限を持たない）。上流が応答や本文の送信を止めた場合は、上流との通信の読み取りの期限（REQ-0090）で取得が打ち切られて枠が空き、枠待ちの取得が進む。待っている間に利用者が接続を閉じた場合は、待ちをやめるだけで、空きは減らさない（取得の枠は、取得を始めた時にだけ使う）。32 件は、docker や containerd の既定の並行取得数（数件）に十分な余裕を持たせ、かつ同時に開く上流接続と一時ファイルを小さく保てる値として運用者が承認した。固定値とするのは、上限の調整が必要になる配備は想定せず、設定項目を増やすと誤設定の余地が増えるため
+      why: 取得の同時実行数に上限が無いと、異なるダイジェストの取得を大量に要求されるだけで、上流への接続・一時ファイル・保存領域の書き込みが際限なく増え、同居する他のサービスと他の利用者の取得を妨げる。同じダイジェストへの同時の要求は 1 回の取得にまとめられる（単一の取得）ため、この上限が数えるのは、異なるダイジェストの上流への取得である。超えた取得は失敗させず空きを待たせるので、正当な利用（多数のレイヤーを並行して取得する配備）は遅くなるだけで失敗しない。保存せず中継する場合（REQ-0092）も、同じダイジェストへの同時の要求は、1 本の上流の取得を複数のクライアントへ配る（上流への問い合わせも枠も 1 件分。保存しないので「保存の完了を待って保存済みを返す」形ではまとめられないため）。主記憶は、blob の全体ではなく、最も遅いクライアントの読み位置から先の 16 個（または 1 MiB）までに限る（REQ-0051）。クライアントが 1 つだけの間は、そのクライアントが読み進める速さで上流を読み（背圧）、遅くても進んでいる限り切らない。複数の間は、最も速いクライアントより 16 個（または 1 MiB）以上遅れたクライアントを切り離し、その本文を（完結した応答に見えないよう）エラーで終わらせて、残りのクライアントの取得を続ける。遅い 1 つのために他のクライアントを長く待たせないためで、同じ速さで進むクライアントは互いに切り離さない。後から来た要求は、すでに配った内容を受け取り直せない（全体を持たない）ため、取得の先頭の部分（上記の量だけ、配り終えた後も残す）が捨てられる前で、かつ最も速いクライアントがその半分も進んでいない間だけ既存の取得へ加わり、それを過ぎた後は自分の取得を始める（枠の上限に従う）。取得の完了を待って保存か中継かを選び直す案は、遅いクライアントがいる間、後続の要求が待たされるため採らなかった。各クライアントは、範囲指定の切り出しと、最後の出力の保留（上流の検証が成功するまで）を個別に行い、検証が失敗すれば全てのクライアントの本文がエラーで終わる。中継の枠は、上流の取得が終わる（または全てのクライアントがいなくなって取得をやめる）まで持ち、1 つのクライアントが離れても他のクライアントの取得は止めない。クライアントが 1 つの時は、本文を読まない接続が枠を占め続ける。その長さは、書き込みが止まった接続を打ち切る期限（REQ-0096）と、送信元ごとの接続数の上限（REQ-0097）で抑える（この要求は独自の期限を持たない）。上流が応答や本文の送信を止めた場合は、上流との通信の読み取りの期限（REQ-0090）で取得が打ち切られて枠が空き、枠待ちの取得が進む。待っている間に利用者が接続を閉じた場合は、待ちをやめるだけで、空きは減らさない（取得の枠は、取得を始めた時にだけ使う）。32 件は、docker や containerd の既定の並行取得数（数件）に十分な余裕を持たせ、かつ同時に開く上流接続と一時ファイルを小さく保てる値として運用者が承認した。固定値とするのは、上限の調整が必要になる配備は想定せず、設定項目を増やすと誤設定の余地が増えるため
       source: 2026-12-21 運用者の承認（セキュリティ監査の対応）
       decided_at: 2026-12-21
       alternatives_rejected:
@@ -361,6 +361,28 @@ requirements:
         ref: tests/cache.rs::a_waiting_blob_request_dropped_by_the_client_does_not_take_a_slot
       - kind: server-test
         ref: tests/cache.rs::concurrent_requests_for_the_same_blob_use_one_upstream_fetch_and_one_slot
+      - kind: server-test
+        ref: tests/cache.rs::concurrent_relay_requests_for_the_same_blob_share_one_upstream_fetch_and_slot
+      - kind: server-test
+        ref: tests/cache.rs::shared_relay_with_a_wrong_digest_never_completes_for_any_client
+      - kind: server-test
+        ref: tests/cache.rs::relay_clients_all_disconnecting_free_the_fetch_slot
+      - kind: test
+        ref: tests/cache.rs::relay_subscribers_before_any_data_share_one_upstream_stream
+      - kind: test
+        ref: tests/cache.rs::an_early_relay_joiner_receives_the_content_from_the_start
+      - kind: test
+        ref: tests/cache.rs::a_late_relay_subscriber_starts_its_own_upstream_fetch
+      - kind: test
+        ref: tests/cache.rs::lagging_relay_subscriber_is_detached_while_the_others_complete
+      - kind: test
+        ref: tests/cache.rs::a_lone_slow_relay_subscriber_is_never_detached
+      - kind: test
+        ref: tests/cache.rs::equally_paced_relay_subscribers_are_not_detached
+      - kind: test
+        ref: tests/cache.rs::upstream_failure_ends_every_relay_subscriber_with_an_error
+      - kind: test
+        ref: tests/cache.rs::dropping_every_relay_subscriber_cancels_the_upstream_and_frees_the_slot
       - kind: server-test
         ref: tests/cache.rs::stalled_upstream_releases_the_fetch_slot_within_the_read_timeout
       - kind: test
