@@ -60,12 +60,22 @@ mkdir -p "$WORK_DIR" "$REPORT_DIR"
 
 # --- スイートの取得と構築 --------------------------------------------------
 readonly SPEC_DIR="${WORK_DIR}/distribution-spec"
-if [ ! -d "$SPEC_DIR/.git" ]; then
-  # --branch はコミット SHA を受け付けないので、SHA を直接 fetch して取得する
-  git init --quiet "$SPEC_DIR"
-  git -C "$SPEC_DIR" fetch --quiet --depth 1 \
-    https://github.com/opencontainers/distribution-spec.git "$CONFORMANCE_REF"
-  git -C "$SPEC_DIR" checkout --quiet FETCH_HEAD
+if [ ! -d "$SPEC_DIR/conformance" ]; then
+  # --branch はコミット SHA を受け付けないので、SHA を直接 fetch して取得する。
+  # 途中で失敗した取得物を残すと次回以降も取得を飛ばして失敗し続けるので、
+  # 一時ディレクトリで取得と checkout を終えてから置き換える。
+  spec_tmp="$(mktemp -d "${WORK_DIR}/distribution-spec.XXXXXX")"
+  if git init --quiet "$spec_tmp" \
+    && git -C "$spec_tmp" fetch --quiet --depth 1 \
+      https://github.com/opencontainers/distribution-spec.git "$CONFORMANCE_REF" \
+    && git -C "$spec_tmp" checkout --quiet FETCH_HEAD; then
+    rm -rf "$SPEC_DIR"
+    mv "$spec_tmp" "$SPEC_DIR"
+  else
+    rm -rf "$spec_tmp"
+    echo "conformance スイートの取得に失敗しました: $CONFORMANCE_REF" >&2
+    exit 1
+  fi
 fi
 readonly SUITE="${WORK_DIR}/conformance.test"
 if [ ! -x "$SUITE" ]; then

@@ -1,5 +1,7 @@
 # 依存の更新を週 1 回、PR として自動で起こす。
 # 勧告への対応は audit.yml が検出し、更新の取り込みはここが受け持つ。
+# ここで追わないもの（手で上げる）: scripts/conformance.sh が固定する
+# distribution-spec のコミットと、audit.yml がインストールする cargo-audit の版。
 version: 2
 updates:
   # Rust の依存（Cargo.toml / Cargo.lock）
@@ -9,6 +11,11 @@ updates:
       interval: weekly
     # 開いたままの PR が溜まるとレビューが追いつかないので上限を置く
     open-pull-requests-limit: 5
+    # 互換を保つ更新は 1 本にまとめる。どれも Cargo.lock を触るので、別々だと
+    # 1 本入れるたびに残りが rebase と CI（docker.io へ取得しにいく conformance を含む）を繰り返す
+    groups:
+      cargo-compatible:
+        update-types: [minor, patch]
 
   # GitHub Actions。SHA 固定のままでは更新に気づけないため、ここで追随する
   - package-ecosystem: github-actions

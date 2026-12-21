@@ -3,7 +3,8 @@
 
 [advisories]
 ignore = [
-  # chrono は保守されていない（RUSTSEC-2026-0543）が、修正版も代替の指定もない。
+  # chrono は保守されていない（RUSTSEC-2026-0543）。修正版はなく、勧告が挙げる代替
+  # （jiff / time）への切り替えは oci-client 側の判断になる。
   # oci-client 0.17 の依存として入るだけで、このリポジトリのコードは使っておらず、
   # 注意喚起（unmaintained）であって脆弱性ではない。oci-client が別の実装へ
   # 移った時点で外す。
