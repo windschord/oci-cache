@@ -21,7 +21,7 @@ use crate::server::ListenerLimits;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
-    #[error("設定ファイル '{path}' を読み込めません")]
+    #[error("設定ファイル '{path}' を読み込めません{}", load_hint(source))]
     Load {
         path: PathBuf,
         // `figment::Error` は内部に複数の提供元分のエラーを蓄えられる構造
@@ -48,10 +48,21 @@ pub enum ConfigError {
     AdminTokenTooShort,
     #[error("[admin] allowed_sources の {0}（REQ-0086）")]
     InvalidAllowedSource(InvalidCidr),
-    #[error("'{key}' は 1 以上 {MAX_CONNECTIONS_LIMIT} 以下の整数にしてください（指定: {value}。REQ-0089）")]
+    #[error("'{key}' は 1 以上 {MAX_CONNECTIONS_LIMIT} 以下の整数にしてください（指定: {value}。REQ-0089 / 0097）")]
     InvalidMaxConnections { key: &'static str, value: i64 },
     #[error("[admin] ipv6_prefix は {MIN_IPV6_PREFIX} 以上 {MAX_IPV6_PREFIX} 以下の整数にしてください（指定: {0}。REQ-0083 / 0084）")]
     InvalidIpv6Prefix(i64),
+}
+
+/// 読み込みの失敗が「文字列のはずの値が数値だった」なら、時間の単位を省いた
+/// 指定（環境変数 `…_TIMEOUT=30` や `header_read_timeout = 30`）の可能性が高い。
+/// 原因の文だけでは分かりにくいので、書き方を添える。
+fn load_hint(source: &figment::Error) -> &'static str {
+    if source.to_string().contains("expected a string") {
+        "（時間の値は単位つきの文字列で指定してください。例: \"30s\" / \"5m\"。環境変数でも `30s` のように単位を付けます）"
+    } else {
+        ""
+    }
 }
 
 /// REQ-0067: 管理用トークンの最小の文字数。
@@ -62,6 +73,15 @@ pub const DEFAULT_MAX_CONNECTIONS: usize = 1024;
 
 /// REQ-0089: 管理用待ち受けが同時に保持する接続数の既定の上限。
 pub const DEFAULT_ADMIN_MAX_CONNECTIONS: usize = 64;
+
+/// REQ-0097: クライアント向けの待ち受けで、同じ送信元から同時に保持する接続数の既定の上限。
+pub const DEFAULT_MAX_CONNECTIONS_PER_SOURCE: usize = 64;
+
+/// REQ-0097: 管理用待ち受けで、同じ送信元から同時に保持する接続数の既定の上限。
+pub const DEFAULT_ADMIN_MAX_CONNECTIONS_PER_SOURCE: usize = 16;
+
+/// REQ-0096: 書き込み・本文の読み取りが進まない接続を打ち切るまでの既定の時間。
+pub const DEFAULT_IO_STALL_TIMEOUT_SECS: u64 = 60;
 
 /// REQ-0089: 接続数の上限として指定できる最大値。`Semaphore` が扱える
 /// 範囲に収めるのと、桁を間違えた設定（実質無制限）を弾くための上限。
@@ -82,6 +102,8 @@ pub struct AdminConfig {
     pub ipv6_prefix: u8,
     /// REQ-0089: 同時に保持する接続数の上限。
     pub max_connections: usize,
+    /// REQ-0097: 同じ送信元から同時に保持する接続数の上限。
+    pub max_connections_per_source: usize,
 }
 
 /// 起動に使う、読み込み済みの設定一式。
@@ -153,6 +175,10 @@ impl Config {
 
         // 範囲外の上限も、トークンの有無によらず起動を失敗させる（REQ-0089）。
         max_connections("admin.max_connections", raw.admin.max_connections)?;
+        max_connections(
+            "admin.max_connections_per_source",
+            raw.admin.max_connections_per_source,
+        )?;
 
         let admin = match raw.admin.token.as_deref() {
             None => None,
@@ -174,6 +200,10 @@ impl Config {
                     max_connections: max_connections(
                         "admin.max_connections",
                         raw.admin.max_connections,
+                    )?,
+                    max_connections_per_source: max_connections(
+                        "admin.max_connections_per_source",
+                        raw.admin.max_connections_per_source,
                     )?,
                 })
             }
@@ -208,6 +238,15 @@ impl Config {
                     "server.max_connections",
                     raw.server.max_connections,
                 )?,
+                io_stall_timeout: positive_duration(
+                    "server.io_stall_timeout",
+                    &raw.server.io_stall_timeout,
+                )?,
+                max_connections_per_source: max_connections(
+                    "server.max_connections_per_source",
+                    raw.server.max_connections_per_source,
+                )?,
+                ..ListenerLimits::default()
             },
             upstream_timeouts: UpstreamTimeouts {
                 connect: positive_duration(
@@ -252,6 +291,10 @@ struct RawServer {
     header_read_timeout: String,
     /// REQ-0089。
     max_connections: i64,
+    /// REQ-0096。
+    io_stall_timeout: String,
+    /// REQ-0097。
+    max_connections_per_source: i64,
 }
 
 impl Default for RawServer {
@@ -262,6 +305,8 @@ impl Default for RawServer {
             tls_key: None,
             header_read_timeout: "30s".to_string(),
             max_connections: DEFAULT_MAX_CONNECTIONS as i64,
+            io_stall_timeout: format!("{DEFAULT_IO_STALL_TIMEOUT_SECS}s"),
+            max_connections_per_source: DEFAULT_MAX_CONNECTIONS_PER_SOURCE as i64,
         }
     }
 }
@@ -348,6 +393,8 @@ struct RawAdmin {
     ipv6_prefix: i64,
     /// REQ-0089。環境変数では `OCI_CACHE_ADMIN__MAX_CONNECTIONS=64`。
     max_connections: i64,
+    /// REQ-0097。環境変数では `OCI_CACHE_ADMIN__MAX_CONNECTIONS_PER_SOURCE=16`。
+    max_connections_per_source: i64,
 }
 
 /// `[upstream]`（REQ-0090）。
@@ -375,6 +422,7 @@ impl Default for RawAdmin {
             allowed_sources: Vec::new(),
             ipv6_prefix: i64::from(DEFAULT_IPV6_PREFIX),
             max_connections: DEFAULT_ADMIN_MAX_CONNECTIONS as i64,
+            max_connections_per_source: DEFAULT_ADMIN_MAX_CONNECTIONS_PER_SOURCE as i64,
         }
     }
 }

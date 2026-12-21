@@ -159,8 +159,24 @@ requirements:
         ref: tests/platform.rs::tls_listener_cuts_off_connections_that_do_not_finish_the_handshake
       - kind: test
         ref: tests/platform.rs::listener_and_upstream_limits_have_defaults_and_are_configurable
+      - kind: server-test
+        ref: tests/platform.rs::listener_cuts_off_idle_keep_alive_connection_between_requests
+      - kind: server-test
+        ref: tests/platform.rs::tls_h2_connection_that_sends_nothing_after_handshake_is_closed
+      - kind: server-test
+        ref: tests/platform.rs::tls_h2_connection_idle_after_a_request_is_closed
+      - kind: server-test
+        ref: tests/platform.rs::tls_http1_handshake_and_header_wait_share_one_deadline
       - kind: test
         ref: tests/platform.rs::executable_applies_configured_listener_limits
+      - kind: test
+        ref: src/server/fd_limit.rs::shortfall_reports_needed_when_soft_is_too_small
+      - kind: test
+        ref: src/server/fd_limit.rs::raise_soft_limit_reaches_hard_limit
+      - kind: test
+        ref: src/server/fd_limit.rs::soft_limit_is_raised_to_the_hard_limit_only_when_lower
+      - kind: test
+        ref: src/server/tls.rs::only_per_connection_accept_errors_skip_the_wait
 
   - id: REQ-0090
     title: 上流レジストリとの通信の期限
@@ -194,5 +210,84 @@ requirements:
         ref: tests/cache.rs::stalled_upstream_blob_fetch_is_cut_off_by_read_timeout_and_does_not_block_retry
       - kind: server-test
         ref: tests/cache.rs::silent_upstream_is_cut_off_by_read_timeout_before_probe_timeout
+      - kind: server-test
+        ref: tests/cache.rs::upstream_that_stalls_mid_body_is_cut_off_without_storing_partial_blob
       - kind: test
         ref: tests/platform.rs::listener_and_upstream_limits_have_defaults_and_are_configurable
+
+  - id: REQ-0096
+    title: 進まない書き込みと本文の読み取りの打ち切り
+    statement: システムはクライアント向けと管理用のどちらの待ち受けでも、応答の書き込みが進まない状態、または要求本文の読み取りが進まない状態が、既定で 60 秒続いた接続を打ち切らなければならない。遅くても少しずつ進んでいる転送（書き込み・読み取りのたびに数え直す）は打ち切らない。期限は設定で変えられる
+    type: quality
+    status: active
+    priority: should
+    stories: [US-006]
+    depends_on: [REQ-0089]
+    terms: [管理用待ち受け]
+    tags: [platform, security]
+    rationale:
+      why: REQ-0089 の期限はヘッダを読み終えるまでと要求の合間だけを対象にするため、ヘッダを送り終えた後の段階では接続が居座れる。要求を重ねて送りながら応答を受け取らない接続は応答の書き込みを止め、認証済みの要求の本文を途中で止めた接続は読み取りを止めて、どちらも接続の枠（REQ-0089 の上限）を占有し続ける。管理用の待ち受けは上限が小さいため、少数の接続で運用者が使えなくなる。打ち切る基準を経過時間ではなく「進まない時間」にしたのは、大きな層を低速な回線で取得している正常な転送（REQ-0090 の上流側と同じ考え方）を、進んでいるのに切らないため。既定の 60 秒は REQ-0090 の読み取りの期限と揃え、運用者が 1 つの目安で考えられるようにした。クライアント向けと管理用で値を分けないのは、どちらも同じ性質の接続の停滞を扱い、分ける必要のある事情（管理用だけ長い本文など）が無いため
+      source: 2026-12-21 運用者の承認（PR #60 のレビュー対応）
+      decided_at: 2026-12-21
+      alternatives_rejected:
+        - 応答の全体や要求の全体に期限を設ける方式（低速回線での大きな層の取得が、進んでいても切れる）
+        - ヘッダを読み終えた後の段階に期限を設けず、接続数の上限だけに頼る方式（少数の接続で管理用の枠を使い尽くせる）
+        - 期限を固定値にする方式（配備先の回線の事情に合わせられない）
+    measures:
+      - subject: platform.listener.io_stall_timeout
+        op: "=="
+        value: 60
+        unit: sec
+    verification:
+      - kind: server-test
+        ref: tests/platform.rs::listener_cuts_off_connection_that_never_reads_responses
+      - kind: server-test
+        ref: tests/platform.rs::admin_listener_cuts_off_connection_with_stalled_request_body
+      - kind: server-test
+        ref: tests/platform.rs::slow_but_progressing_transfers_are_not_cut_off
+      - kind: test
+        ref: tests/platform.rs::listener_and_upstream_limits_have_defaults_and_are_configurable
+
+  - id: REQ-0097
+    title: 送信元ごとの同時接続数の上限
+    statement: システムはクライアント向けと管理用のどちらの待ち受けでも、同じ送信元から同時に保持する接続の数に上限（既定でクライアント向け 64、管理用 16）を設け、上限を超えた接続は受け入れた直後に閉じなければならない。同じ送信元は、IPv4 はアドレス、IPv6 は上位 64 ビットが同じものとする（管理用では、REQ-0083 の締め出しと同じ設定の接頭辞長に従う）。管理用の待ち受けでは、許可する送信元の範囲（REQ-0086）の外の接続も、受け入れた直後（TLS のハンドシェイクや要求の読み取りより前）に閉じなければならない。上限は設定で変えられる
+    type: quality
+    status: active
+    priority: should
+    stories: [US-006]
+    depends_on: [REQ-0089, REQ-0083, REQ-0086]
+    terms: [管理用待ち受け]
+    tags: [platform, security]
+    rationale:
+      why: 接続の全体の上限（REQ-0089）だけでは、1 つの送信元が何も送らない接続を張り直し続けるだけで、全体の枠（とくに少ない管理用の枠）を埋めて他の利用者を締め出せる。許可範囲の判定が要求の段階（REQ-0086）にあるだけでは、範囲外の送信元も受け入れ済みの接続として枠を使える。送信元ごとの上限と、受け入れた直後の許可範囲の判定により、単独の送信元が全体の枠を使い切れないようにする。上限を超えた接続を待たせず閉じるのは、待たせると全体の枠（受け入れを待たせる方式の前提）を占有してしまうため。IPv6 を /64 でまとめるのは、1 つの /64 を持つ相手がアドレスを替えて上限を避けられないようにするため（REQ-0083 / 0084 と同じ考え方）。既定値は、通常のクライアントの同時の取得数（1 つの送信元からせいぜい数十）に対して余裕を持たせ、管理用は少数の運用者の利用に足りる小ささにした。NAT の内側に多数のクライアントがいる配備では、設定で引き上げる
+      source: 2026-12-21 運用者の承認（PR #60 のレビュー対応）
+      decided_at: 2026-12-21
+      alternatives_rejected:
+        - 送信元ごとの上限を設けず、全体の上限だけにする方式（単独の送信元が全体の枠を埋められる）
+        - 上限を超えた接続を受け入れを待たせて保持する方式（待たされる接続が全体の枠を占有する）
+        - IPv6 もアドレスごとに数える方式（/64 を持つ相手がアドレスを替えて上限を避けられる）
+        - 管理用の許可範囲を要求の段階でだけ判定する方式（範囲外の送信元が、受け入れ済みの接続として枠を使える）
+    measures:
+      - subject: platform.listener.max_connections_per_source.client
+        op: "=="
+        value: 64
+        unit: count
+      - subject: platform.listener.max_connections_per_source.admin
+        op: "=="
+        value: 16
+        unit: count
+    verification:
+      - kind: server-test
+        ref: tests/platform.rs::listener_closes_connections_beyond_the_per_source_cap_immediately
+      - kind: server-test
+        ref: tests/platform.rs::admin_listener_closes_connections_beyond_the_per_source_cap_immediately
+      - kind: server-test
+        ref: tests/platform.rs::admin_listener_closes_connections_outside_allowed_sources_immediately
+      - kind: test
+        ref: src/server/tls.rs::source_counts_group_ipv6_by_prefix_and_ipv4_by_address
+      - kind: test
+        ref: src/server/tls.rs::source_counts_follow_the_configured_ipv6_prefix
+      - kind: test
+        ref: tests/platform.rs::listener_and_upstream_limits_have_defaults_and_are_configurable
+      - kind: test
+        ref: tests/platform.rs::executable_applies_admin_source_limits

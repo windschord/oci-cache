@@ -3202,3 +3202,89 @@ async fn silent_upstream_is_cut_off_by_read_timeout_before_probe_timeout() {
     assert!(started.elapsed() < Duration::from_secs(10));
     held.abort();
 }
+
+/// REQ-0090: 上流が応答のヘッダを返した後、本文の途中で送るのを止めても、読み取りの
+/// 期限で取得を打ち切り 502 を返す。途中までの内容は blob として保存せず、
+/// ダイジェストごとのロックも残さないので、上流が回復したら同じダイジェストを取得できる。
+#[tokio::test]
+async fn upstream_that_stalls_mid_body_is_cut_off_without_storing_partial_blob() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let blob = vec![b'z'; 4096];
+    let digest = digest_of(&blob);
+    let blob_uri = format!("/v2/{SERVER_REPO}/blobs/{digest}");
+    let healthy = Arc::new(AtomicBool::new(false));
+
+    // 簡素な上流: `/v2/` には空の 200、blob には、回復するまで本文の途中で止まる応答を返す
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let uri = format!("http://{}", listener.local_addr().unwrap());
+    let server = {
+        let (blob, healthy, blob_uri) = (blob.clone(), healthy.clone(), blob_uri.clone());
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let (blob, healthy, blob_uri) = (blob.clone(), healthy.clone(), blob_uri.clone());
+                tokio::spawn(async move {
+                    let mut pending = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        while let Some(end) = pending.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let request = String::from_utf8_lossy(&pending[..end]).to_string();
+                            pending.drain(..end + 4);
+                            let target = request.split_whitespace().nth(1).unwrap_or("");
+                            if target == blob_uri {
+                                let header = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                                    blob.len()
+                                );
+                                let _ = stream.write_all(header.as_bytes()).await;
+                                if healthy.load(Ordering::SeqCst) {
+                                    let _ = stream.write_all(&blob).await;
+                                } else {
+                                    let _ = stream.write_all(&blob[..16]).await;
+                                    // 本文の途中で止まる（接続は閉じない）
+                                    std::future::pending::<()>().await;
+                                }
+                            } else {
+                                let _ = stream
+                                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                                    .await;
+                            }
+                        }
+                        match stream.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => pending.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                });
+            }
+        })
+    };
+
+    let dir = tempdir().unwrap();
+    let app = build_router_shared(server_state_with_read_timeout(dir.path(), &uri));
+    let started = std::time::Instant::now();
+    let (status, _, _) = tokio::time::timeout(Duration::from_secs(15), server_get(&app, &blob_uri))
+        .await
+        .expect("本文の途中で止まった上流の取得が打ち切られなかった");
+    assert_eq!(status, axum::http::StatusCode::BAD_GATEWAY);
+    assert!(started.elapsed() < Duration::from_secs(10));
+
+    // 途中までの内容は blob として保存されない
+    let stored = dir
+        .path()
+        .join("blobs/sha256")
+        .join(digest.trim_start_matches("sha256:"));
+    assert!(!stored.exists(), "途中までの blob が保存された");
+
+    // 上流が回復したら、同じダイジェストをすぐ取得できる（ロックが残っていない）
+    healthy.store(true, Ordering::SeqCst);
+    let (status, _, body) =
+        tokio::time::timeout(Duration::from_secs(10), server_get(&app, &blob_uri))
+            .await
+            .expect("打ち切り後の同じダイジェストの取得がロックで止まった");
+    assert_eq!((status, body), (axum::http::StatusCode::OK, blob));
+    // 保存先の見方が正しいこと（回復後は同じ場所に保存される）
+    assert!(stored.exists(), "保存先の確認が実際の配置と合っていない");
+    server.abort();
+}

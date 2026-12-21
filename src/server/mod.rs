@@ -33,6 +33,7 @@ use oci_client::errors::{OciDistributionError, OciErrorCode};
 
 mod admin;
 pub mod admin_guard;
+pub mod fd_limit;
 mod tls;
 
 pub use admin::{build_admin_router, build_admin_router_with_sources};

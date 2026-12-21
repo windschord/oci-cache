@@ -12,6 +12,7 @@ use std::task::{Context, Poll};
 use oci_cache::cache::{BlobSource, OciBlobSource};
 use oci_cache::config::Config;
 use oci_cache::routing::{RoutingConfig, Upstream};
+use oci_cache::server::admin_guard::Cidr;
 use oci_cache::server::{
     build_admin_router, build_router, serve_tls_on, serve_with_limits, AppState, ListenerLimits,
 };
@@ -246,6 +247,7 @@ fn limits(header_read_timeout: Duration, max_connections: usize) -> ListenerLimi
     ListenerLimits {
         header_read_timeout,
         max_connections,
+        ..ListenerLimits::default()
     }
 }
 
@@ -441,13 +443,457 @@ async fn tls_listener_cuts_off_connections_that_do_not_finish_the_handshake() {
     assert_eq!(response.status(), reqwest::StatusCode::OK);
 }
 
+/// REQ-0089: 要求の合間（keep-alive）に次の要求が来ない接続は、直前の要求から
+/// 期限で打ち切られる。通常の要求は、その前に何度でも使い回せる。
+#[tokio::test]
+async fn listener_cuts_off_idle_keep_alive_connection_between_requests() {
+    let (addr, _dir) = spawn_client_listener(limits(Duration::from_secs(1), 16));
+
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            request_on(&mut stream, Duration::from_secs(5))
+                .await
+                .as_deref(),
+            Some("HTTP/1.1 200 OK")
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    // 最後の要求の後は何も送らない。そこから期限で閉じられる
+    let idle_from = Instant::now();
+    let closed = closed_since(idle_from, &mut stream, Duration::from_secs(8))
+        .await
+        .expect("要求の合間に居座る接続が期限内に閉じられなかった");
+    assert!(closed >= Duration::from_millis(500), "{closed:?}");
+}
+
+// ---------------------------------------------------------------------------
+// TLS（ALPN の h2 と http/1.1）の待ち受け。実際の ALPN で張る。
+// ---------------------------------------------------------------------------
+
+struct TlsFixture {
+    addr: std::net::SocketAddr,
+    connector: tokio_rustls::TlsConnector,
+    _dirs: (tempfile::TempDir, tempfile::TempDir),
+}
+
+fn tls_connector(cert: &rcgen::Certificate, alpn: &[&[u8]]) -> tokio_rustls::TlsConnector {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert.der().clone()).unwrap();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
+    tokio_rustls::TlsConnector::from(Arc::new(config))
+}
+
+fn spawn_tls_listener(limits: ListenerLimits, alpn: &[&[u8]]) -> TlsFixture {
+    let rcgen::CertifiedKey { cert, signing_key } =
+        rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
+    let cert_dir = tempfile::tempdir().unwrap();
+    let cert_path = cert_dir.path().join("cert.pem");
+    let key_path = cert_dir.path().join("key.pem");
+    std::fs::write(&cert_path, cert.pem()).unwrap();
+    std::fs::write(&key_path, signing_key.serialize_pem()).unwrap();
+    let store_dir = tempfile::tempdir().unwrap();
+    let app = build_router(AppState::new(RoutingConfig::default(), store_dir.path()));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(serve_with_limits(
+        listener,
+        Some((cert_path, key_path)),
+        app,
+        limits,
+    ));
+    TlsFixture {
+        addr,
+        connector: tls_connector(&cert, alpn),
+        _dirs: (cert_dir, store_dir),
+    }
+}
+
+fn localhost() -> rustls::pki_types::ServerName<'static> {
+    rustls::pki_types::ServerName::try_from("127.0.0.1").unwrap()
+}
+
+/// REQ-0089: ALPN で h2 を選んだ接続が、ハンドシェイクの後に何も送らなくても、
+/// 期限で閉じられる（枠を占有し続けられない）。
+#[tokio::test]
+async fn tls_h2_connection_that_sends_nothing_after_handshake_is_closed() {
+    let fixture = spawn_tls_listener(limits(Duration::from_secs(1), 1), &[b"h2"]);
+
+    let started = Instant::now();
+    let tcp = TcpStream::connect(fixture.addr).await.unwrap();
+    let mut tls = fixture.connector.connect(localhost(), tcp).await.unwrap();
+    assert_eq!(tls.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
+    let mut buf = [0u8; 512];
+    let closed = loop {
+        match tokio::time::timeout(Duration::from_secs(8), tls.read(&mut buf)).await {
+            Err(_) => panic!("h2 の無送信の接続が期限内に閉じられなかった"),
+            Ok(Ok(0)) | Ok(Err(_)) => break started.elapsed(),
+            // サーバの設定フレームなどは読み捨てる
+            Ok(Ok(_)) => {}
+        }
+    };
+    assert!(closed >= Duration::from_millis(700), "{closed:?}");
+    drop(tls);
+
+    // 唯一の枠が解放され、後続の接続が処理される
+    let tcp = TcpStream::connect(fixture.addr).await.unwrap();
+    let tls = fixture.connector.connect(localhost(), tcp).await.unwrap();
+    let (mut send, conn) = h2::client::handshake(tls).await.unwrap();
+    tokio::spawn(conn);
+    let request = http::Request::get("https://127.0.0.1/v2/")
+        .body(())
+        .unwrap();
+    send = send.ready().await.unwrap();
+    let (response, _) = send.send_request(request, true).unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(5), response)
+        .await
+        .expect("解放された枠で応答がなかった")
+        .unwrap();
+    assert_eq!(response.status(), http::StatusCode::OK);
+}
+
+/// REQ-0089: h2 の接続は、要求を処理し終えた後、新しい要求が来ないまま期限が
+/// 過ぎると閉じられる。処理中の要求がある間は閉じられない。
+#[tokio::test]
+async fn tls_h2_connection_idle_after_a_request_is_closed() {
+    let fixture = spawn_tls_listener(limits(Duration::from_secs(1), 4), &[b"h2"]);
+
+    let tcp = TcpStream::connect(fixture.addr).await.unwrap();
+    let tls = fixture.connector.connect(localhost(), tcp).await.unwrap();
+    let (mut send, conn) = h2::client::handshake(tls).await.unwrap();
+    let conn_task = tokio::spawn(conn);
+    // 期限の半分ごとに要求を重ねても、アイドルにならない間は閉じられない
+    for _ in 0..3 {
+        let request = http::Request::get("https://127.0.0.1/v2/")
+            .body(())
+            .unwrap();
+        send = send.ready().await.unwrap();
+        let (response, _) = send.send_request(request, true).unwrap();
+        assert_eq!(response.await.unwrap().status(), http::StatusCode::OK);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!conn_task.is_finished(), "アイドルになる前に閉じられた");
+    }
+    // 最後の要求から期限で閉じられる
+    let idle_from = Instant::now();
+    tokio::time::timeout(Duration::from_secs(8), conn_task)
+        .await
+        .expect("アイドルの h2 の接続が期限内に閉じられなかった")
+        .unwrap()
+        .ok();
+    assert!(
+        idle_from.elapsed() >= Duration::from_millis(500),
+        "{:?}",
+        idle_from.elapsed()
+    );
+    drop(send);
+}
+
+/// REQ-0089: TLS の http/1.1 でも、ハンドシェイクに使った時間を含めて、最初の要求の
+/// ヘッダが届くまでが期限に収まる（ハンドシェイクと読み取りで期限が二重にならない）。
+#[tokio::test]
+async fn tls_http1_handshake_and_header_wait_share_one_deadline() {
+    let fixture = spawn_tls_listener(limits(Duration::from_secs(2), 4), &[b"http/1.1"]);
+
+    let started = Instant::now();
+    let tcp = TcpStream::connect(fixture.addr).await.unwrap();
+    // 接続してから 1.2 秒後にハンドシェイクを始める（期限の半分以上を使う）
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let mut tls = fixture.connector.connect(localhost(), tcp).await.unwrap();
+    let mut buf = [0u8; 512];
+    let closed = loop {
+        match tokio::time::timeout(Duration::from_secs(8), tls.read(&mut buf)).await {
+            Err(_) => panic!("期限内に閉じられなかった"),
+            Ok(Ok(0)) | Ok(Err(_)) => break started.elapsed(),
+            Ok(Ok(_)) => {}
+        }
+    };
+    // 期限は接続から 2 秒。ハンドシェイクの後にさらに 2 秒（合計 3.2 秒）待たない
+    assert!(closed < Duration::from_millis(3000), "{closed:?}");
+    assert!(closed >= Duration::from_millis(1700), "{closed:?}");
+}
+
+// ---------------------------------------------------------------------------
+// REQ-0096: 進まない書き込み・本文の読み取りの打ち切り
+// ---------------------------------------------------------------------------
+
+fn stall_limits(io_stall_timeout: Duration) -> ListenerLimits {
+    ListenerLimits {
+        // ヘッダの期限は長くして、進まない入出力の期限だけを確かめる
+        header_read_timeout: Duration::from_secs(60),
+        io_stall_timeout,
+        ..ListenerLimits::default()
+    }
+}
+
+/// REQ-0096: 要求を重ねて送り続け、応答を読まない接続は、書き込みが進まなく
+/// なってから期限で打ち切られる。
+#[tokio::test]
+async fn listener_cuts_off_connection_that_never_reads_responses() {
+    let (addr, _dir) = spawn_client_listener(stall_limits(Duration::from_secs(1)));
+    const REQUESTS: usize = 300_000;
+
+    let stream = TcpStream::connect(addr).await.unwrap();
+    let (mut reader, mut writer) = stream.into_split();
+    let batch = REQUEST.repeat(1000);
+    let sender = tokio::spawn(async move {
+        for _ in 0..REQUESTS / 1000 {
+            if writer.write_all(&batch).await.is_err() {
+                return;
+            }
+        }
+        // 全部送り終えても閉じず、サーバが閉じるのを待つ
+        std::future::pending::<()>().await;
+    });
+
+    // 応答を読まないまま、期限を十分に過ぎるまで待つ
+    tokio::time::sleep(Duration::from_secs(4)).await;
+
+    // 打ち切られていれば、積まれていた応答の途中で終わる（全件は届かない）
+    let mut received = Vec::new();
+    let mut chunk = vec![0u8; 64 * 1024];
+    let outcome = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            match reader.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    received.extend_from_slice(&chunk[..n]);
+                    // 全件分の応答が届いたら、打ち切られなかったということ
+                    if received
+                        .windows(15)
+                        .filter(|w| *w == b"HTTP/1.1 200 OK")
+                        .count()
+                        >= REQUESTS
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+    })
+    .await;
+    sender.abort();
+    assert!(outcome.is_ok(), "接続が閉じられず、応答も尽きなかった");
+    let answered = received
+        .windows(15)
+        .filter(|w| *w == b"HTTP/1.1 200 OK")
+        .count();
+    assert!(
+        answered < REQUESTS,
+        "応答を読まない接続が打ち切られず、全件が応答された（{answered}）"
+    );
+}
+
+/// REQ-0096: 管理用待ち受けで、認証済みの POST の本文が途中で止まった接続は、
+/// 読み取りが進まなくなってから期限で打ち切られる。
+#[tokio::test]
+async fn admin_listener_cuts_off_connection_with_stalled_request_body() {
+    let (addr, _dir) = spawn_admin_listener(stall_limits(Duration::from_secs(1)));
+
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let started = Instant::now();
+    stream
+        .write_all(
+            b"POST /admin/api/denylist HTTP/1.1\r\nHost: localhost\r\n\
+              Authorization: Bearer 0123456789abcdef0123456789abcdef\r\n\
+              Content-Type: application/json\r\nContent-Length: 200\r\n\r\n{\"kind\":",
+        )
+        .await
+        .unwrap();
+    let closed = closed_since(started, &mut stream, Duration::from_secs(10))
+        .await
+        .expect("本文が止まった接続が期限内に閉じられなかった");
+    assert!(closed >= Duration::from_millis(700), "{closed:?}");
+}
+
+/// REQ-0096: 遅くても進んでいる転送は打ち切らない。本文を期限より遅い間隔の
+/// 断片で送り続ける要求も、応答を期限をまたぐ時間をかけて少しずつ読む接続も、
+/// 最後まで処理される。
+#[tokio::test]
+async fn slow_but_progressing_transfers_are_not_cut_off() {
+    use axum::routing::get;
+    let dir = tempfile::tempdir().unwrap();
+    let state = Arc::new(AppState::new(RoutingConfig::default(), dir.path()));
+    // 管理用ルータに、ソケットの待ち行列を超える大きさの応答を返す経路を足す
+    let app = build_admin_router(state, "0123456789abcdef0123456789abcdef").route(
+        "/big",
+        get(|| async { axum::body::Body::from(vec![b'x'; 24 * 1024 * 1024]) }),
+    );
+    let addr = spawn_listener(app, stall_limits(Duration::from_secs(1)));
+
+    // 本文: 期限の 1 秒より短い間隔（0.4 秒）で 1 バイトずつ、合計 2.4 秒以上かけて送る
+    let body = br#"{"kind":"digest","value":"sha256:0000000000000000000000000000000000000000000000000000000000000000"}"#;
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(
+            format!(
+                "POST /admin/api/denylist HTTP/1.1\r\nHost: localhost\r\n\
+                 Authorization: Bearer 0123456789abcdef0123456789abcdef\r\n\
+                 Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let (head, tail) = body.split_at(body.len() - 6);
+    stream.write_all(head).await.unwrap();
+    for byte in tail {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        stream.write_all(&[*byte]).await.unwrap();
+    }
+    let mut buf = [0u8; 1024];
+    let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf))
+        .await
+        .expect("進んでいる本文の要求に応答がなかった")
+        .unwrap();
+    let response = String::from_utf8_lossy(&buf[..n]).to_string();
+    assert!(
+        response.starts_with("HTTP/1.1 200 OK"),
+        "進んでいる本文の要求が打ち切られた: {response}"
+    );
+
+    // 応答: 大きな応答を、受信の待ち行列が空く程度の量ずつ、0.1 秒おきに読む
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(b"GET /big HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .unwrap();
+    let started = Instant::now();
+    let mut total = 0usize;
+    let mut chunk = vec![0u8; 256 * 1024];
+    while total < 24 * 1024 * 1024 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk))
+            .await
+            .expect("進んでいる転送が止まった")
+            .expect("進んでいる転送が打ち切られた");
+        assert!(n > 0, "進んでいる転送が途中で閉じられた（{total}）");
+        total += n;
+    }
+    // 期限（1 秒）より長い時間をかけても、全体が届いた
+    assert!(started.elapsed() > Duration::from_secs(2));
+}
+
+// ---------------------------------------------------------------------------
+// REQ-0097: 送信元ごとの同時接続数の上限、管理用の許可範囲の受け入れ時の判定
+// ---------------------------------------------------------------------------
+
+/// 受け入れた直後に閉じられた（要求を送らなくても EOF / reset になる）か。
+async fn closed_immediately(stream: &mut TcpStream) -> bool {
+    closed_after(stream, Duration::from_secs(2)).await.is_some()
+}
+
+/// REQ-0097: 同じ送信元からの同時接続が上限に達すると、超えた接続は受け入れ直後に
+/// 閉じられ、全体の枠は使わない。保持中の接続が閉じれば、また受け付ける。
+#[tokio::test]
+async fn listener_closes_connections_beyond_the_per_source_cap_immediately() {
+    let (addr, _dir) = spawn_client_listener(ListenerLimits {
+        max_connections: 16,
+        max_connections_per_source: 2,
+        ..ListenerLimits::default()
+    });
+
+    let mut first = TcpStream::connect(addr).await.unwrap();
+    let mut second = TcpStream::connect(addr).await.unwrap();
+    for stream in [&mut first, &mut second] {
+        assert_eq!(
+            request_on(stream, Duration::from_secs(5)).await.as_deref(),
+            Some("HTTP/1.1 200 OK")
+        );
+    }
+    // 3 つ目以降は、要求を待たず閉じられる（待たされるのではない）。何度繰り返しても、
+    // 閉じられた接続が全体の枠を占有し続けない
+    for _ in 0..40 {
+        let mut over = TcpStream::connect(addr).await.unwrap();
+        assert!(
+            closed_immediately(&mut over).await,
+            "送信元ごとの上限を超えた接続が閉じられなかった"
+        );
+    }
+    // 保持中の接続は影響を受けない
+    assert_eq!(
+        request_on(&mut first, Duration::from_secs(5))
+            .await
+            .as_deref(),
+        Some("HTTP/1.1 200 OK")
+    );
+    // 1 つ閉じると、同じ送信元から再び受け付けられる
+    drop(second);
+    let mut again = None;
+    for _ in 0..50 {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        if request_on(&mut stream, Duration::from_millis(500))
+            .await
+            .is_some()
+        {
+            again = Some(stream);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(again.is_some(), "空きができても受け付けなかった");
+}
+
+/// REQ-0097: 管理用待ち受けでも、同じ送信元の接続数の上限が受け入れ直後に効く。
+#[tokio::test]
+async fn admin_listener_closes_connections_beyond_the_per_source_cap_immediately() {
+    let (addr, _dir) = spawn_admin_listener(ListenerLimits {
+        max_connections: 16,
+        max_connections_per_source: 1,
+        ..ListenerLimits::default()
+    });
+    let mut first = TcpStream::connect(addr).await.unwrap();
+    assert!(request_on(&mut first, Duration::from_secs(5))
+        .await
+        .is_some());
+    let mut over = TcpStream::connect(addr).await.unwrap();
+    assert!(
+        closed_immediately(&mut over).await,
+        "管理用待ち受けで送信元ごとの上限を超えた接続が閉じられなかった"
+    );
+}
+
+/// REQ-0086 / 0097: 管理用の許可範囲（`allowed_sources`）の外の接続は、受け入れた
+/// 直後（要求を読む前）に閉じられる。範囲内の接続は処理される。
+#[tokio::test]
+async fn admin_listener_closes_connections_outside_allowed_sources_immediately() {
+    let outside: Cidr = "10.0.0.0/8".parse().unwrap();
+    let (addr, _dir) = spawn_admin_listener(ListenerLimits {
+        allowed_sources: vec![outside],
+        ..ListenerLimits::default()
+    });
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    assert!(
+        closed_immediately(&mut stream).await,
+        "許可範囲外の接続が受け入れた直後に閉じられなかった"
+    );
+
+    let inside: Cidr = "127.0.0.0/8".parse().unwrap();
+    let (addr, _dir) = spawn_admin_listener(ListenerLimits {
+        allowed_sources: vec![inside],
+        ..ListenerLimits::default()
+    });
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    // 範囲内の接続は、要求を処理される（応答の内容は問わない）
+    assert!(request_on(&mut stream, Duration::from_secs(5))
+        .await
+        .is_some());
+}
+
 fn write_config(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
     let path = dir.join("config.toml");
     std::fs::write(&path, body).unwrap();
     path
 }
 
-/// REQ-0089 / REQ-0090: 既定値は、ヘッダ 30 秒・接続数 1024（管理用 64）・上流への
+/// REQ-0089 / 0090 / 0096 / 0097: 既定値は、ヘッダ 30 秒・接続数 1024（管理用 64）・停滞 60 秒・
+/// 送信元ごと 64（管理用 16）・上流への
 /// 接続 10 秒・読み取り 60 秒。設定で変えられ、0 や範囲外は起動を失敗させる。
 #[test]
 fn listener_and_upstream_limits_have_defaults_and_are_configurable() {
@@ -455,27 +901,47 @@ fn listener_and_upstream_limits_have_defaults_and_are_configurable() {
     let config = Config::load(&write_config(dir.path(), "")).unwrap();
     assert_eq!(config.listener.header_read_timeout, Duration::from_secs(30));
     assert_eq!(config.listener.max_connections, 1024);
+    assert_eq!(config.listener.io_stall_timeout, Duration::from_secs(60));
+    assert_eq!(config.listener.max_connections_per_source, 64);
     assert_eq!(config.upstream_timeouts.connect, Duration::from_secs(10));
     assert_eq!(config.upstream_timeouts.read, Duration::from_secs(60));
     let token = "0123456789abcdef0123456789abcdef";
     let admin_toml = format!("[admin]\ntoken = \"{token}\"\n");
     let config = Config::load(&write_config(dir.path(), &admin_toml)).unwrap();
-    assert_eq!(config.admin.unwrap().max_connections, 64);
+    let admin = config.admin.unwrap();
+    assert_eq!(admin.max_connections, 64);
+    assert_eq!(admin.max_connections_per_source, 16);
 
     let config = Config::load(&write_config(
         dir.path(),
         &format!(
             "[server]\nheader_read_timeout = \"5s\"\nmax_connections = 7\n\
+             io_stall_timeout = \"9s\"\nmax_connections_per_source = 5\n\
              [admin]\ntoken = \"{token}\"\nmax_connections = 3\n\
+             max_connections_per_source = 2\n\
              [upstream]\nconnect_timeout = \"2s\"\nread_timeout = \"15s\"\n"
         ),
     ))
     .unwrap();
     assert_eq!(config.listener.header_read_timeout, Duration::from_secs(5));
     assert_eq!(config.listener.max_connections, 7);
-    assert_eq!(config.admin.unwrap().max_connections, 3);
+    assert_eq!(config.listener.io_stall_timeout, Duration::from_secs(9));
+    assert_eq!(config.listener.max_connections_per_source, 5);
+    let admin = config.admin.unwrap();
+    assert_eq!(admin.max_connections, 3);
+    assert_eq!(admin.max_connections_per_source, 2);
     assert_eq!(config.upstream_timeouts.connect, Duration::from_secs(2));
     assert_eq!(config.upstream_timeouts.read, Duration::from_secs(15));
+
+    // 単位を省いた数値は、書き方（単位つきの文字列）を示して拒否する
+    let message = Config::load(&write_config(
+        dir.path(),
+        "[server]\nheader_read_timeout = 30\n",
+    ))
+    .err()
+    .expect("単位のない数値は拒否される")
+    .to_string();
+    assert!(message.contains("\"30s\""), "{message}");
 
     for invalid in [
         "[server]\nheader_read_timeout = \"0s\"\n",
@@ -483,6 +949,9 @@ fn listener_and_upstream_limits_have_defaults_and_are_configurable() {
         "[server]\nmax_connections = 0\n",
         "[server]\nmax_connections = -1\n",
         "[admin]\nmax_connections = 0\n",
+        "[server]\nio_stall_timeout = \"0s\"\n",
+        "[server]\nmax_connections_per_source = 0\n",
+        "[admin]\nmax_connections_per_source = 0\n",
         "[upstream]\nconnect_timeout = \"0s\"\n",
         "[upstream]\nread_timeout = \"0\"\n",
     ] {
@@ -493,45 +962,133 @@ fn listener_and_upstream_limits_have_defaults_and_are_configurable() {
     }
 }
 
-/// REQ-0089: 設定の値が実行ファイルの待ち受けへ届いている（クライアント向けの
-/// ヘッダ期限、管理用の接続数の上限）。
-#[tokio::test]
-async fn executable_applies_configured_listener_limits() {
+/// 起動した実行ファイルを、テストが途中で失敗しても必ず止める。
+struct KillOnDrop(std::process::Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// 設定本文（クライアント向けと管理用のポートから組み立てる）で実行ファイルを起動する。
+/// 空きポートを調べてから起動するまでの間に他のプロセスに取られることがあるため、
+/// 起動直後に終了していたら、別のポートでやり直す。
+async fn start_executable(
+    dir: &std::path::Path,
+    body: impl Fn(u16, u16) -> String,
+) -> (KillOnDrop, u16, u16) {
     let free_port = || {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.local_addr().unwrap().port()
     };
-    let (client_port, admin_port) = (free_port(), free_port());
+    for _ in 0..5 {
+        let (client_port, admin_port) = (free_port(), free_port());
+        let config = write_config(dir, &body(client_port, admin_port));
+        let mut child = KillOnDrop(
+            std::process::Command::new(env!("CARGO_BIN_EXE_oci-cache"))
+                .arg("--config")
+                .arg(&config)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        if child.0.try_wait().unwrap().is_none() {
+            return (child, client_port, admin_port);
+        }
+    }
+    panic!("実行ファイルが起動しなかった（ポートの競合が続いた）");
+}
+
+async fn connect_to(port: u16) -> TcpStream {
+    for _ in 0..100 {
+        if let Ok(stream) = TcpStream::connect(("127.0.0.1", port)).await {
+            return stream;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("実行ファイルの待ち受けに接続できなかった（{port}）");
+}
+
+/// REQ-0086 / 0097: 設定の管理用の許可範囲と送信元ごとの上限が、実行ファイルの
+/// 管理用待ち受けの受け入れへ届いている。
+#[tokio::test]
+async fn executable_applies_admin_source_limits() {
     let dir = tempfile::tempdir().unwrap();
-    let config = write_config(
-        dir.path(),
-        &format!(
-            "[server]\nlisten = \"127.0.0.1:{client_port}\"\nheader_read_timeout = \"1s\"\n\
+    let (_child, _client_port, admin_port) = start_executable(dir.path(), |client, admin| {
+        format!(
+            "[server]\nlisten = \"127.0.0.1:{client}\"\n\
              [storage]\npath = \"{}\"\n\
-             [admin]\nlisten = \"127.0.0.1:{admin_port}\"\nmax_connections = 1\n\
+             [admin]\nlisten = \"127.0.0.1:{admin}\"\nmax_connections_per_source = 1\n\
+             allowed_sources = [\"127.0.0.0/8\"]\n\
              token = \"0123456789abcdef0123456789abcdef\"\n",
             dir.path().join("data").display()
-        ),
+        )
+    })
+    .await;
+    let mut first = connect_to(admin_port).await;
+    assert!(request_on(&mut first, Duration::from_secs(5))
+        .await
+        .is_some());
+    let mut over = connect_to(admin_port).await;
+    assert!(
+        closed_after(&mut over, Duration::from_secs(2))
+            .await
+            .is_some(),
+        "管理用の送信元ごとの上限が実行ファイルに届いていない"
     );
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_oci-cache"))
-        .arg("--config")
-        .arg(&config)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
+    drop(first);
 
-    let connect = |port: u16| async move {
-        for _ in 0..100 {
-            if let Ok(stream) = TcpStream::connect(("127.0.0.1", port)).await {
-                return stream;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        panic!("実行ファイルの待ち受けに接続できなかった（{port}）");
-    };
+    // 許可範囲の外だけを許可する設定では、受け入れ直後に閉じられる
+    let dir2 = tempfile::tempdir().unwrap();
+    let (_child2, _c, admin_port) = start_executable(dir2.path(), |client, admin| {
+        format!(
+            "[server]\nlisten = \"127.0.0.1:{client}\"\n\
+             [storage]\npath = \"{}\"\n\
+             [admin]\nlisten = \"127.0.0.1:{admin}\"\nallowed_sources = [\"10.0.0.0/8\"]\n\
+             token = \"0123456789abcdef0123456789abcdef\"\n",
+            dir2.path().join("data").display()
+        )
+    })
+    .await;
+    let mut outside = connect_to(admin_port).await;
+    assert!(
+        closed_after(&mut outside, Duration::from_secs(2))
+            .await
+            .is_some(),
+        "管理用の許可範囲が実行ファイルの受け入れに届いていない"
+    );
+}
+
+/// REQ-0089: 設定の値が実行ファイルの待ち受けへ届いている（クライアント向けの
+/// ヘッダ期限、管理用の接続数の上限）。
+#[tokio::test]
+async fn executable_applies_configured_listener_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_child, client_port, admin_port) = start_executable(dir.path(), |client, admin| {
+        format!(
+            "[server]\nlisten = \"127.0.0.1:{client}\"\nheader_read_timeout = \"1s\"\n\
+             max_connections_per_source = 1\n\
+             [storage]\npath = \"{}\"\n\
+             [admin]\nlisten = \"127.0.0.1:{admin}\"\nmax_connections = 1\n\
+             token = \"0123456789abcdef0123456789abcdef\"\n",
+            dir.path().join("data").display()
+        )
+    })
+    .await;
+    let connect = connect_to;
 
     let mut silent = connect(client_port).await;
+    // REQ-0097: 設定した送信元ごとの上限（1）を超えた接続は、ヘッダの期限（1 秒）を
+    // 待たず、受け入れ直後に閉じられる
+    let mut over = connect(client_port).await;
+    let over_closed = closed_after(&mut over, Duration::from_secs(5))
+        .await
+        .expect("送信元ごとの上限を超えた接続が閉じられなかった");
+    assert!(over_closed < Duration::from_millis(700), "{over_closed:?}");
     assert!(
         closed_after(&mut silent, Duration::from_secs(8))
             .await
@@ -548,7 +1105,4 @@ async fn executable_applies_configured_listener_limits() {
         request_on(&mut second, Duration::from_millis(700)).await,
         None
     );
-
-    child.kill().unwrap();
-    child.wait().unwrap();
 }

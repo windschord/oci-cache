@@ -25,10 +25,10 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "signal"
 tokio-util = { version = "0.7", features = ["io"] }
 tower = "0.5"
 tower-http = { version = "0.7", features = ["trace", "set-header"] }
-hyper = "1"
+hyper = { version = "1", features = ["server", "http1", "http2"] }
 # 待ち受けの期限と接続数の上限（REQ-0089）のため、接続ごとの処理を自前で
 # 駆動する。axum / axum-server が既に依存しているので、版は増えない
-hyper-util = { version = "0.1", features = ["server-auto", "tokio", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio", "http1", "http2"] }
 tokio-rustls = { version = "0.26", default-features = false }
 
 # 上流レジストリとの通信（REQ-0051: ストリーム取得が必須要件）
@@ -63,7 +63,7 @@ metrics-exporter-prometheus = "0.18"
 # 誤り処理
 thiserror = "2"
 anyhow = "1"
-rustix = { version = "1.1.5", features = ["fs"] }
+rustix = { version = "1.1.5", features = ["fs", "process"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
@@ -71,6 +71,10 @@ wiremock = "0.6"
 tempfile = "3"
 # TLS リスナーのテスト（REQ-0054）向けに自己署名証明書を生成するのに使う
 rcgen = "0.14"
+# TLS の h2 の接続を、実際に ALPN で張って確かめる（REQ-0089）。版は本体の依存と同じものに揃う
+rustls = { version = "0.23", default-features = false, features = ["std", "aws-lc-rs"] }
+h2 = "0.4"
+http = "1"
 
 [profile.release]
 lto = "thin"

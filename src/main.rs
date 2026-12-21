@@ -104,6 +104,15 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<PathBuf, String>
 }
 
 async fn run(config: Config) -> std::io::Result<()> {
+    // REQ-0089: 接続数の上限が、ファイル記述子の上限（soft）より先に尽きるよう、
+    // 起動時に soft を hard まで引き上げ、なお足りなければ警告する。
+    oci_cache::server::fd_limit::prepare(
+        config.listener.max_connections
+            + config
+                .admin
+                .as_ref()
+                .map_or(0, |admin| admin.max_connections),
+    );
     let state = AppState::from_config(&config).map_err(std::io::Error::other)?;
     let state = std::sync::Arc::new(state);
     // REQ-0074 / REQ-0081: 退避・回収・索引の最適化を、要求の処理とは別に定期実行する。
@@ -142,10 +151,15 @@ async fn run(config: Config) -> std::io::Result<()> {
                 admin_config.allowed_sources.clone(),
                 admin_config.ipv6_prefix,
             );
-            // REQ-0089: 管理用の接続数の上限は別。ヘッダの期限は共通。
+            // REQ-0089 / 0097: 管理用の接続数の上限は別。期限は共通。送信元の単位は
+            // 締め出し（REQ-0083 / 0084）と同じ `ipv6_prefix`、許可範囲（REQ-0086）は
+            // 受け入れた直後の判定にも使う。
             let admin_limits = ListenerLimits {
                 max_connections: admin_config.max_connections,
-                ..config.listener
+                max_connections_per_source: admin_config.max_connections_per_source,
+                source_ipv6_prefix: admin_config.ipv6_prefix,
+                allowed_sources: admin_config.allowed_sources.clone(),
+                ..config.listener.clone()
             };
             Some((admin_listener, admin_app, admin_limits))
         }
@@ -159,7 +173,7 @@ async fn run(config: Config) -> std::io::Result<()> {
         match admin {
             Some((admin_listener, admin_app, admin_limits)) => {
                 tokio::try_join!(
-                    serve_with_limits(listener, config.tls.clone(), app, config.listener),
+                    serve_with_limits(listener, config.tls.clone(), app, config.listener.clone()),
                     serve_with_limits(admin_listener, config.tls, admin_app, admin_limits),
                 )?;
                 Ok(())
