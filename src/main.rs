@@ -114,6 +114,16 @@ async fn run(config: Config) -> std::io::Result<()> {
                 .map_or(0, |admin| admin.max_connections),
     );
     let state = AppState::from_config(&config).map_err(std::io::Error::other)?;
+    // REQ-0088: この版より前に保存された内容を、マニフェストとして記録する。
+    // 配信を始める前に済ませる（記録が無いと、保存済みでも上流へ取り直しになる）。
+    match state.backfill_manifest_records().await {
+        Ok(0) => {}
+        Ok(recorded) => tracing::info!(recorded, "保存済みのマニフェストを記録しました"),
+        Err(err) => tracing::warn!(
+            %err,
+            "保存済みのマニフェストを記録できませんでした。該当する内容は上流から取り直します"
+        ),
+    }
     let state = std::sync::Arc::new(state);
     // REQ-0074 / REQ-0081: 退避・回収・索引の最適化を、要求の処理とは別に定期実行する。
     let _maintenance = state.spawn_maintenance(oci_cache::storage::MaintenanceSchedule::default());

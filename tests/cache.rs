@@ -3288,3 +3288,579 @@ async fn upstream_that_stalls_mid_body_is_cut_off_without_storing_partial_blob()
     assert!(stored.exists(), "保存先の確認が実際の配置と合っていない");
     server.abort();
 }
+
+// ---------------------------------------------------------------------------
+// REQ-0087（マニフェストの大きさの上限）/ REQ-0088（マニフェストとして保存した内容だけの応答）
+// ---------------------------------------------------------------------------
+
+/// 大きさがちょうど `total` バイトの、有効なマニフェスト（annotations で水増しする）。
+fn manifest_of_size(total: usize) -> Vec<u8> {
+    let head = br#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:0000000000000000000000000000000000000000000000000000000000000000","size":0},"layers":[],"annotations":{"pad":""#;
+    let tail = br#""}}"#;
+    assert!(total > head.len() + tail.len());
+    let mut content = head.to_vec();
+    content.extend(std::iter::repeat_n(b'a', total - head.len() - tail.len()));
+    content.extend_from_slice(tail);
+    assert_eq!(content.len(), total);
+    content
+}
+
+fn state_with_limit(root: &std::path::Path, upstream_uri: &str, limit: u64) -> Arc<AppState> {
+    let config = RoutingConfig {
+        upstreams: vec![Upstream::new("docker.io", upstream_uri.to_string())],
+        probe_timeout: Duration::from_secs(2),
+        ..Default::default()
+    };
+    Arc::new(AppState::new(config, root).with_max_manifest_size(limit))
+}
+
+/// 保存領域（`blobs/sha256/`）にあるファイルの数。
+fn stored_blob_count(root: &std::path::Path) -> usize {
+    std::fs::read_dir(root.join("blobs/sha256"))
+        .map(|entries| entries.count())
+        .unwrap_or(0)
+}
+
+fn blob_file(root: &std::path::Path, digest: &str) -> std::path::PathBuf {
+    root.join("blobs/sha256")
+        .join(digest.strip_prefix("sha256:").unwrap())
+}
+
+/// REQ-0087: タグで取得したマニフェストが上限を超える時、保存も中継もしない
+/// （クライアントへは上流の失敗として 502）。再度要求しても同じ。
+#[tokio::test]
+async fn oversized_tag_manifest_is_neither_stored_nor_relayed() {
+    let manifest = manifest_of_size(4096);
+    let upstream = serving_upstream(&manifest, b"x").await;
+    let dir = tempdir().unwrap();
+    let app = build_router_shared(state_with_limit(dir.path(), &upstream.uri(), 2048));
+
+    for _ in 0..2 {
+        let (status, _, body) =
+            server_get(&app, &format!("/v2/{SERVER_REPO}/manifests/latest")).await;
+        assert_eq!(status, axum::http::StatusCode::BAD_GATEWAY);
+        assert!(body.is_empty(), "上限を超えた内容を中継している");
+    }
+    assert!(
+        !blob_file(dir.path(), &digest_of(&manifest)).exists(),
+        "上限を超えた内容を保存している"
+    );
+    assert_eq!(stored_blob_count(dir.path()), 0);
+}
+
+/// REQ-0087: ダイジェストで取得したマニフェストが上限を超える時も、保存も中継もしない。
+#[tokio::test]
+async fn oversized_digest_manifest_is_neither_stored_nor_relayed() {
+    let manifest = manifest_of_size(4096);
+    let digest = digest_of(&manifest);
+    let upstream = serving_upstream(&manifest, b"x").await;
+    let dir = tempdir().unwrap();
+    let app = build_router_shared(state_with_limit(dir.path(), &upstream.uri(), 2048));
+
+    let (status, _, body) =
+        server_get(&app, &format!("/v2/{SERVER_REPO}/manifests/{digest}")).await;
+    assert_eq!(status, axum::http::StatusCode::BAD_GATEWAY);
+    assert!(body.is_empty(), "上限を超えた内容を中継している");
+    assert!(!blob_file(dir.path(), &digest).exists());
+    assert_eq!(stored_blob_count(dir.path()), 0);
+}
+
+/// 長さを宣言せずに（分割転送で）本文を送り続ける上流。送り出した量を数える。
+/// 受け手が読むのをやめて接続を閉じると、書き込みが失敗して止まる。
+async fn spawn_endless_chunked_upstream() -> (
+    String,
+    Arc<std::sync::atomic::AtomicU64>,
+    tokio::task::JoinHandle<()>,
+) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const SEND_LIMIT: u64 = 256 * 1024 * 1024;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let uri = format!("http://{}", listener.local_addr().unwrap());
+    let sent = Arc::new(AtomicU64::new(0));
+    let counter = Arc::clone(&sent);
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let counter = Arc::clone(&counter);
+            tokio::spawn(async move {
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 1024];
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    match stream.read(&mut buffer).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(read) => request.extend_from_slice(&buffer[..read]),
+                    }
+                }
+                let line = String::from_utf8_lossy(&request);
+                let target = line.split_whitespace().nth(1).unwrap_or("").to_string();
+                if !target.contains("/manifests/") {
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                        .await;
+                    return;
+                }
+                if stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let chunk = vec![b'a'; 64 * 1024];
+                while counter.load(Ordering::SeqCst) < SEND_LIMIT {
+                    let mut frame = format!("{:x}\r\n", chunk.len()).into_bytes();
+                    frame.extend_from_slice(&chunk);
+                    frame.extend_from_slice(b"\r\n");
+                    if stream.write_all(&frame).await.is_err() {
+                        return;
+                    }
+                    counter.fetch_add(chunk.len() as u64, Ordering::SeqCst);
+                }
+            });
+        }
+    });
+    (uri, sent, handle)
+}
+
+/// REQ-0087: 長さを宣言しない（分割転送の）応答でも、読み進めながら上限で打ち切る。
+/// 打ち切らずに最後まで読むと、主記憶を使い切られる。
+#[tokio::test]
+async fn oversized_manifest_with_chunked_body_is_cut_off_while_reading() {
+    let (uri, sent, server) = spawn_endless_chunked_upstream().await;
+    let dir = tempdir().unwrap();
+    let app = build_router_shared(state_with_limit(dir.path(), &uri, 1024 * 1024));
+
+    let (status, _, body) = server_get(
+        &app,
+        &format!("/v2/{SERVER_REPO}/manifests/latest?ns=docker.io"),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::BAD_GATEWAY);
+    assert!(body.is_empty());
+    assert_eq!(
+        stored_blob_count(dir.path()),
+        0,
+        "途中までの内容を保存している"
+    );
+    // 接続が閉じられて送り手が止まるまでの猶予を見て、上限に近い量で止まっていること。
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let sent = sent.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        sent < 64 * 1024 * 1024,
+        "上限を超えても読み続けている（{sent} バイト）"
+    );
+    server.abort();
+}
+
+/// REQ-0087: 上限ちょうどの大きさは受け入れる（超えた時だけ拒む）。
+#[tokio::test]
+async fn manifest_exactly_at_the_limit_is_stored_and_relayed() {
+    let manifest = manifest_of_size(2048);
+    let upstream = serving_upstream(&manifest, b"x").await;
+    let dir = tempdir().unwrap();
+    let app = build_router_shared(state_with_limit(dir.path(), &upstream.uri(), 2048));
+
+    let (status, _, body) = server_get(&app, &format!("/v2/{SERVER_REPO}/manifests/latest")).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(body, manifest);
+    assert!(blob_file(dir.path(), &digest_of(&manifest)).exists());
+}
+
+/// REQ-0087: 設定ファイルの `[cache] max_manifest_size` が、配信経路の上限として使われる。
+#[tokio::test]
+async fn manifest_limit_from_the_config_file_is_applied_to_the_server() {
+    use oci_cache::config::Config;
+
+    let small = manifest_of_size(600);
+    let large = manifest_of_size(3000);
+    let upstream = serving_upstream(&small, b"x").await;
+    register_manifest(&upstream, SERVER_REPO, "large", &large).await;
+    let dir = tempdir().unwrap();
+    let config_path = dir.path().join("config.toml");
+    std::fs::write(
+        &config_path,
+        format!(
+            "[storage]\npath = \"{}\"\n[cache]\nmax_manifest_size = \"2KiB\"\n",
+            dir.path().join("data").display()
+        ),
+    )
+    .unwrap();
+    let mut config = Config::load(&config_path).unwrap();
+    assert_eq!(config.max_manifest_size, 2048);
+    config.routing = RoutingConfig {
+        upstreams: vec![Upstream::new("docker.io", upstream.uri())],
+        probe_timeout: Duration::from_secs(2),
+        ..Default::default()
+    };
+    let app = build_router_shared(Arc::new(AppState::from_config(&config).unwrap()));
+
+    let (status, _, body) = server_get(&app, &format!("/v2/{SERVER_REPO}/manifests/latest")).await;
+    assert_eq!((status, body), (axum::http::StatusCode::OK, small));
+    let (status, _, _) = server_get(&app, &format!("/v2/{SERVER_REPO}/manifests/large")).await;
+    assert_eq!(status, axum::http::StatusCode::BAD_GATEWAY);
+}
+
+/// REQ-0087: 設定の既定は 4 MiB。0 や解釈できない値は起動を失敗させる。
+#[test]
+fn manifest_limit_defaults_to_4_mib_and_rejects_zero_or_garbage() {
+    use oci_cache::config::Config;
+
+    let dir = tempdir().unwrap();
+    let config_path = dir.path().join("config.toml");
+    let load = |body: &str| {
+        std::fs::write(&config_path, body).unwrap();
+        Config::load(&config_path)
+    };
+    assert_eq!(load("").unwrap().max_manifest_size, 4 * 1024 * 1024);
+    assert_eq!(
+        load("[cache]\nmax_manifest_size = \"8MiB\"\n")
+            .unwrap()
+            .max_manifest_size,
+        8 * 1024 * 1024
+    );
+    assert!(load("[cache]\nmax_manifest_size = \"0\"\n").is_err());
+    assert!(load("[cache]\nmax_manifest_size = \"0MiB\"\n").is_err());
+    assert!(load("[cache]\nmax_manifest_size = \"big\"\n").is_err());
+}
+
+/// REQ-0087: 上限の範囲内でも入れ子の深い本文で、解析の資源を使い切られたり異常終了
+/// したりしない。本文はそのまま保存して中継し、保存領域の回収も異常終了しない。
+#[tokio::test]
+async fn deeply_nested_manifest_is_relayed_as_bytes_without_crashing() {
+    let depth = 10_000;
+    let mut manifest = br#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:0000000000000000000000000000000000000000000000000000000000000000","size":0},"layers":[],"annotations":{"deep":"#.to_vec();
+    manifest.extend(std::iter::repeat_n(b'[', depth));
+    manifest.extend(std::iter::repeat_n(b']', depth));
+    manifest.extend_from_slice(b"}}");
+    let upstream = serving_upstream(&manifest, b"x").await;
+    let dir = tempdir().unwrap();
+    let state = server_state(dir.path(), &upstream.uri(), None);
+    let app = build_router_shared(state.clone());
+
+    for _ in 0..2 {
+        let (status, _, body) =
+            server_get(&app, &format!("/v2/{SERVER_REPO}/manifests/latest")).await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert_eq!(body, manifest);
+    }
+    // 参照を辿れない本文なので、回収は何も消さずに見送る（異常終了しない）。
+    state.layout().collect_garbage().await.unwrap();
+    assert!(blob_file(dir.path(), &digest_of(&manifest)).exists());
+}
+
+/// REQ-0087（保存済みの内容を読む側）: 保存後に上限を下げた時、上限を超える保存済みの
+/// マニフェストは読んで返さない。
+#[tokio::test]
+async fn stored_manifest_over_a_lowered_limit_is_not_read() {
+    let manifest = manifest_of_size(4096);
+    let digest = digest_of(&manifest);
+    let upstream = serving_upstream(&manifest, b"x").await;
+    let dir = tempdir().unwrap();
+    {
+        let state = server_state(dir.path(), &upstream.uri(), None);
+        let app = build_router_shared(state.clone());
+        let (status, _, _) = server_get(&app, &format!("/v2/{SERVER_REPO}/manifests/latest")).await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        state.layout().flush_access().await.unwrap();
+    }
+    take_down(&upstream).await;
+
+    let app = build_router_shared(state_with_limit(dir.path(), &upstream.uri(), 2048));
+    let (status, _, body) =
+        server_get(&app, &format!("/v2/{SERVER_REPO}/manifests/{digest}")).await;
+    assert_ne!(status, axum::http::StatusCode::OK);
+    assert!(body.is_empty(), "上限を超える保存済みの内容を返している");
+}
+
+/// REQ-0088: blob として保存した内容は、たとえマニフェストの形をしていても、
+/// manifests/<ダイジェスト> では返さない（上流がマニフェストとして返さない限り 404）。
+#[tokio::test]
+async fn stored_blob_is_not_served_as_a_manifest_by_digest() {
+    // blob の内容がマニフェストの形をしている場合でも通さない。
+    let content = server_manifest();
+    let digest = digest_of(&content);
+    let upstream = MockServer::start().await;
+    register_anonymous_v2(&upstream).await;
+    Mock::given(method("GET"))
+        .and(path(format!("/v2/{SERVER_REPO}/tags/list")))
+        .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+        .mount(&upstream)
+        .await;
+    register_blob(&upstream, SERVER_REPO, &digest, &content).await;
+    let dir = tempdir().unwrap();
+    let app = build_router_shared(server_state(dir.path(), &upstream.uri(), None));
+
+    let (status, _, body) = server_get(&app, &format!("/v2/{SERVER_REPO}/blobs/{digest}")).await;
+    assert_eq!(
+        (status, body),
+        (axum::http::StatusCode::OK, content.clone())
+    );
+    assert!(blob_file(dir.path(), &digest).exists());
+
+    let (status, headers, body) =
+        server_get(&app, &format!("/v2/{SERVER_REPO}/manifests/{digest}")).await;
+    assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
+    assert_ne!(body, content, "blob をマニフェストとして返している");
+    assert!(headers.get("Docker-Content-Digest").is_none());
+}
+
+/// REQ-0088 / REQ-0087: 大きな blob を manifests/<ダイジェスト> で要求されても、
+/// 読まず（主記憶に載せず）、返さない。
+#[tokio::test]
+async fn stored_blob_is_not_read_when_requested_as_a_manifest() {
+    let content = manifest_of_size(64 * 1024);
+    let digest = digest_of(&content);
+    let upstream = MockServer::start().await;
+    register_anonymous_v2(&upstream).await;
+    Mock::given(method("GET"))
+        .and(path(format!("/v2/{SERVER_REPO}/tags/list")))
+        .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+        .mount(&upstream)
+        .await;
+    register_blob(&upstream, SERVER_REPO, &digest, &content).await;
+    let dir = tempdir().unwrap();
+    let app = build_router_shared(state_with_limit(dir.path(), &upstream.uri(), 1024));
+
+    let (status, _, _) = server_get(&app, &format!("/v2/{SERVER_REPO}/blobs/{digest}")).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+
+    let (status, _, body) =
+        server_get(&app, &format!("/v2/{SERVER_REPO}/manifests/{digest}")).await;
+    assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
+    assert!(
+        body.is_empty(),
+        "大きな blob をマニフェストとして返している"
+    );
+}
+
+/// REQ-0088: マニフェストとして保存した記録は再起動後も残り、上流へ問い合わせずに
+/// ダイジェストで返せる。
+#[tokio::test]
+async fn manifest_record_survives_restart_through_the_server() {
+    let manifest = server_manifest();
+    let digest = digest_of(&manifest);
+    let upstream = serving_upstream(&manifest, b"x").await;
+    let dir = tempdir().unwrap();
+    first_run_fetching_latest(dir.path(), &upstream, &manifest).await;
+    upstream.reset().await;
+
+    let app = build_router_shared(server_state(dir.path(), &upstream.uri(), None));
+    let (status, _, body) =
+        server_get(&app, &format!("/v2/{SERVER_REPO}/manifests/{digest}")).await;
+    assert_eq!((status, body), (axum::http::StatusCode::OK, manifest));
+    assert!(
+        upstream.received_requests().await.unwrap().is_empty(),
+        "再起動後に、記録済みのマニフェストを上流へ問い合わせている"
+    );
+}
+
+/// この要求より前に保存された状態（マニフェストの記録が無い）を作る。タグが指す
+/// Image Index・その子のマニフェストと、タグから辿れない別の内容（blob）を保存する。
+async fn legacy_store(root: &std::path::Path) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    use oci_cache::storage::Layout;
+
+    let child = server_manifest();
+    let index = format!(
+        r#"{{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[{{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"{}","size":{}}}]}}"#,
+        digest_of(&child),
+        child.len()
+    )
+    .into_bytes();
+    let stray = br#"{"schemaVersion":2,"layers":[]}"#.to_vec();
+    let layout = Layout::new(root, Some(u64::MAX)).unwrap();
+    layout.store_blob(&digest_of(&child), &child).await.unwrap();
+    layout.store_blob(&digest_of(&index), &index).await.unwrap();
+    layout.store_blob(&digest_of(&stray), &stray).await.unwrap();
+    layout
+        .put_tag("docker.io", SERVER_REPO, "latest", &digest_of(&index))
+        .await
+        .unwrap();
+    layout.flush_access().await.unwrap();
+    (index, child, stray)
+}
+
+/// REQ-0088: 記録の無い旧い保存は、起動時にタグから辿れるマニフェストだけが記録され、
+/// 上流へ問い合わせずに返せる。タグから辿れない内容は記録されず、返さない。
+#[tokio::test]
+async fn legacy_stored_manifests_are_recorded_at_startup_and_served() {
+    let dir = tempdir().unwrap();
+    let (index, child, stray) = legacy_store(dir.path()).await;
+    let upstream = MockServer::start().await;
+    let state = server_state(dir.path(), &upstream.uri(), None);
+
+    assert_eq!(state.backfill_manifest_records().await.unwrap(), 2);
+    // 2 回目は記録済みなので何もしない。
+    assert_eq!(state.backfill_manifest_records().await.unwrap(), 0);
+    let app = build_router_shared(state);
+
+    for expected in [&index, &child] {
+        let (status, _, body) = server_get(
+            &app,
+            &format!("/v2/{SERVER_REPO}/manifests/{}", digest_of(expected)),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert_eq!(&body, expected);
+    }
+    assert!(
+        upstream.received_requests().await.unwrap().is_empty(),
+        "記録した保存済みのマニフェストを上流へ問い合わせている"
+    );
+    let (status, _, body) = server_get(
+        &app,
+        &format!("/v2/{SERVER_REPO}/manifests/{}", digest_of(&stray)),
+    )
+    .await;
+    assert_ne!(status, axum::http::StatusCode::OK);
+    assert!(body.is_empty() || body != stray);
+}
+
+/// REQ-0088: 記録の無い保存済みの内容は読まずに上流へマニフェストとして取り直して確かめ、
+/// 上流が返せばその時に記録して、以降は上流へ問い合わせずに返す。
+#[tokio::test]
+async fn stored_content_without_a_record_is_confirmed_with_the_upstream_as_a_manifest() {
+    use oci_cache::storage::Layout;
+
+    let manifest = server_manifest();
+    let digest = digest_of(&manifest);
+    let dir = tempdir().unwrap();
+    {
+        let layout = Layout::new(dir.path(), Some(u64::MAX)).unwrap();
+        layout.store_blob(&digest, &manifest).await.unwrap();
+        layout.flush_access().await.unwrap();
+    }
+    let upstream = serving_upstream(&manifest, b"x").await;
+    let app = build_router_shared(server_state(dir.path(), &upstream.uri(), None));
+    let uri = format!("/v2/{SERVER_REPO}/manifests/{digest}");
+
+    let (status, _, body) = server_get(&app, &uri).await;
+    assert_eq!(
+        (status, body.as_slice()),
+        (axum::http::StatusCode::OK, manifest.as_slice())
+    );
+    let gets =
+        |requests: &[wiremock::Request]| manifest_requests_count(requests, SERVER_REPO, &digest);
+    assert_eq!(gets(&upstream.received_requests().await.unwrap()), 1);
+
+    let (status, _, _) = server_get(&app, &uri).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(
+        gets(&upstream.received_requests().await.unwrap()),
+        1,
+        "確かめて記録した後も、上流へ問い合わせている"
+    );
+}
+
+/// REQ-0088 / US-004: 記録の無いダイジェスト参照のマニフェストを同時に何本要求されても、
+/// 上流への GET は 1 回にまとまる（回数制限を消費しない）。まとまらないと、複数のノードが
+/// 同じ `image@sha256:...` を同時に要求した時に、その数だけ上流へ問い合わせる。
+#[tokio::test]
+async fn concurrent_requests_for_an_unrecorded_digest_manifest_reach_the_upstream_once() {
+    let manifest = server_manifest();
+    let digest = digest_of(&manifest);
+    let upstream = MockServer::start().await;
+    register_anonymous_v2(&upstream).await;
+    Mock::given(method("GET"))
+        .and(path(format!("/v2/{SERVER_REPO}/tags/list")))
+        .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+        .mount(&upstream)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/v2/{SERVER_REPO}/manifests/{digest}")))
+        .respond_with(
+            // 同時の要求が確実に取得中に重なるよう、応答を遅らせる。
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(300))
+                .set_body_bytes(manifest.clone()),
+        )
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let dir = tempdir().unwrap();
+    let app = build_router_shared(server_state(dir.path(), &upstream.uri(), None));
+    let uri = format!("/v2/{SERVER_REPO}/manifests/{digest}");
+
+    let handles: Vec<_> = (0..8)
+        .map(|_| {
+            let (app, uri) = (app.clone(), uri.clone());
+            tokio::spawn(async move { server_get(&app, &uri).await })
+        })
+        .collect();
+    for handle in handles {
+        let (status, _, body) = handle.await.unwrap();
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert_eq!(body, manifest);
+    }
+
+    let gets = manifest_requests_count(
+        &upstream.received_requests().await.unwrap(),
+        SERVER_REPO,
+        &digest,
+    );
+    assert_eq!(gets, 1, "同時の要求が 1 本にまとまっていない");
+}
+
+/// REQ-0087: タグで取得した新しい内容が上限を超えた時、その内容は保存も中継もしない。
+/// 一方、以前に確かめて保存した内容は、再検証できなかった場合と同じく stale として
+/// 返してよい（REQ-0014。上流の応答の不正ではなく、新しい内容を受け取れなかっただけの扱い）。
+#[tokio::test]
+async fn oversized_tag_revalidation_serves_the_stored_content_stale_and_stores_nothing_new() {
+    let old_manifest = server_manifest();
+    let upstream = serving_upstream(&old_manifest, b"x").await;
+    let dir = tempdir().unwrap();
+    let config = RoutingConfig {
+        upstreams: vec![Upstream::new("docker.io", upstream.uri())],
+        probe_timeout: Duration::from_secs(2),
+        ..Default::default()
+    };
+    let app = build_router_shared(Arc::new(
+        AppState::new(config, dir.path())
+            .with_max_manifest_size(2048)
+            .with_tag_manifest_ttl(Duration::ZERO),
+    ));
+    let uri = format!("/v2/{SERVER_REPO}/manifests/latest");
+    let (status, _, body) = server_get(&app, &uri).await;
+    assert_eq!((status, &body), (axum::http::StatusCode::OK, &old_manifest));
+
+    // 上流のタグが、上限を超える内容を指すようになった。
+    let oversized = manifest_of_size(4096);
+    upstream.reset().await;
+    for (route, response) in [
+        ("/v2/".to_string(), ResponseTemplate::new(200)),
+        (
+            format!("/v2/{SERVER_REPO}/tags/list"),
+            ResponseTemplate::new(200).set_body_string("{}"),
+        ),
+        (
+            format!("/v2/{SERVER_REPO}/manifests/latest"),
+            ResponseTemplate::new(200).set_body_bytes(oversized.clone()),
+        ),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(route))
+            .respond_with(response)
+            .mount(&upstream)
+            .await;
+    }
+
+    let (status, headers, body) = server_get(&app, &uri).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(body, old_manifest, "保存済みの内容を返していない");
+    assert!(body != oversized, "上限を超えた内容を中継している");
+    assert!(
+        headers
+            .get("warning")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.starts_with("110")),
+        "再検証されていないことを示していない: {headers:?}"
+    );
+    assert!(
+        !blob_file(dir.path(), &digest_of(&oversized)).exists(),
+        "上限を超えた内容を保存している"
+    );
+    assert_eq!(stored_blob_count(dir.path()), 1);
+}

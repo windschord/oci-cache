@@ -54,6 +54,13 @@ const CONTENT_TYPE: &str = "Content-Type";
 /// 既定として定める値と揃える。
 const DEFAULT_MANIFEST_MEDIA_TYPE: &str = oci_client::manifest::OCI_IMAGE_MEDIA_TYPE;
 
+/// 既知のマニフェストの種別ではない `mediaType` を持つ本文の応答 `Content-Type`。
+const UNKNOWN_CONTENT_TYPE: &str = "application/octet-stream";
+
+/// 応答の内容を、宣言された `Content-Type` 以外として解釈させない。
+const X_CONTENT_TYPE_OPTIONS: &str = "X-Content-Type-Options";
+const NOSNIFF: &str = "nosniff";
+
 /// クライアントからの要求を捌くのに必要な状態一式。
 ///
 /// `layout`（REQ-0020〜0029）は blob の取得・保存、参照の記録（REQ-0023 の
@@ -156,7 +163,8 @@ impl AppState {
             config.upstream_timeouts,
         )?
         .with_tag_manifest_ttl(config.tag_manifest_ttl)
-        .with_refresh_cooldown(config.force_refresh_cooldown);
+        .with_refresh_cooldown(config.force_refresh_cooldown)
+        .with_max_manifest_size(config.max_manifest_size);
         if let Some(capacity) = config.storage_capacity {
             state = state.with_storage_capacity(capacity);
         }
@@ -176,6 +184,24 @@ impl AppState {
     pub fn with_tag_manifest_ttl(mut self, ttl: std::time::Duration) -> Self {
         self.manifest_cache.set_tag_ttl(ttl);
         self
+    }
+
+    /// REQ-0087: 既定値（4 MiB）ではなく、運用者が設定した、上流から受け取る
+    /// マニフェストの大きさの上限を使う。取得（`ManifestCache`）と、保存済みの内容を
+    /// 読む側（`Layout`）の双方へ反映する。組み立ての途中（保存領域を共有する操作より
+    /// 前）で呼ぶこと。
+    pub fn with_max_manifest_size(mut self, max_bytes: u64) -> Self {
+        self.manifest_cache.set_max_manifest_bytes(max_bytes);
+        Arc::get_mut(&mut self.layout)
+            .expect("組み立ての途中で保存領域が共有されている")
+            .set_max_manifest_bytes(max_bytes);
+        self
+    }
+
+    /// REQ-0088: この要求より前に保存された内容を、マニフェストとして記録する
+    /// （[`Layout::backfill_manifest_records`]）。配信を始める前に呼ぶ。
+    pub async fn backfill_manifest_records(&self) -> Result<usize, BlobFetchError> {
+        self.layout.backfill_manifest_records().await
     }
 
     /// REQ-0027: 既定値（保存先ファイルシステムの全容量の50%）ではなく、運用者が
@@ -605,14 +631,20 @@ async fn manifest_response(
         .layout
         .record_hit(&response.digest, response.content.len() as u64)
         .await;
-    let content_type = response
-        .media_type
-        .unwrap_or_else(|| DEFAULT_MANIFEST_MEDIA_TYPE.to_string());
+    // 本文の `mediaType` は上流が書いた任意の文字列なので、そのまま `Content-Type`
+    // に使わない（ブラウザが別の種類として扱うおそれがある）。既知のマニフェストの
+    // 種別だけを通し、それ以外は種別を持たない扱いにする。
+    let content_type = match response.media_type {
+        None => DEFAULT_MANIFEST_MEDIA_TYPE.to_string(),
+        Some(media_type) if crate::cache::is_known_manifest_media_type(&media_type) => media_type,
+        Some(_) => UNKNOWN_CONTENT_TYPE.to_string(),
+    };
     let mut http = (
         StatusCode::OK,
         [
             (DOCKER_CONTENT_DIGEST, response.digest),
             (CONTENT_TYPE, content_type),
+            (X_CONTENT_TYPE_OPTIONS, NOSNIFF.to_string()),
         ],
         response.content,
     )
@@ -762,6 +794,8 @@ async fn serve_file(file: tokio::fs::File, range: Option<&str>) -> Response {
             [
                 (ACCEPT_RANGES, "bytes".to_string()),
                 (CONTENT_LENGTH, total.to_string()),
+                (CONTENT_TYPE, UNKNOWN_CONTENT_TYPE.to_string()),
+                (X_CONTENT_TYPE_OPTIONS, NOSNIFF.to_string()),
             ],
             axum::body::Body::from_stream(tokio_util::io::ReaderStream::new(file)),
         )
@@ -785,6 +819,8 @@ async fn serve_file(file: tokio::fs::File, range: Option<&str>) -> Response {
                         (ACCEPT_RANGES, "bytes".to_string()),
                         (CONTENT_RANGE, format!("bytes {start}-{end}/{total}")),
                         (CONTENT_LENGTH, len.to_string()),
+                        (CONTENT_TYPE, UNKNOWN_CONTENT_TYPE.to_string()),
+                        (X_CONTENT_TYPE_OPTIONS, NOSNIFF.to_string()),
                     ],
                     axum::body::Body::from_stream(stream),
                 )

@@ -17,7 +17,10 @@
 mod blob;
 mod manifest;
 
+pub(crate) use blob::read_capped_body;
 pub use blob::{BlobCache, BlobFetchError, BlobSource, OciBlobSource};
+pub(crate) use manifest::{is_known_manifest_media_type, ManifestDoc};
 pub use manifest::{
     CachedManifest, ManifestCache, ManifestFetchError, ManifestReference, ManifestResponse,
+    DEFAULT_MAX_MANIFEST_BYTES,
 };
