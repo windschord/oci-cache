@@ -18,7 +18,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use oci_cache::config::Config;
-use oci_cache::server::{build_admin_router_with_sources, build_router_shared, serve, AppState};
+use oci_cache::server::{
+    build_admin_router_with_sources, build_router_shared, serve_with_limits, AppState,
+    ListenerLimits,
+};
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -139,7 +142,12 @@ async fn run(config: Config) -> std::io::Result<()> {
                 admin_config.allowed_sources.clone(),
                 admin_config.ipv6_prefix,
             );
-            Some((admin_listener, admin_app))
+            // REQ-0089: 管理用の接続数の上限は別。ヘッダの期限は共通。
+            let admin_limits = ListenerLimits {
+                max_connections: admin_config.max_connections,
+                ..config.listener
+            };
+            Some((admin_listener, admin_app, admin_limits))
         }
         None => {
             tracing::info!("oci-cache: 管理用トークンが未設定のため、管理用待ち受けは開始しません");
@@ -149,14 +157,14 @@ async fn run(config: Config) -> std::io::Result<()> {
 
     let serving = async {
         match admin {
-            Some((admin_listener, admin_app)) => {
+            Some((admin_listener, admin_app, admin_limits)) => {
                 tokio::try_join!(
-                    serve(listener, config.tls.clone(), app),
-                    serve(admin_listener, config.tls, admin_app),
+                    serve_with_limits(listener, config.tls.clone(), app, config.listener),
+                    serve_with_limits(admin_listener, config.tls, admin_app, admin_limits),
                 )?;
                 Ok(())
             }
-            None => serve(listener, config.tls, app).await,
+            None => serve_with_limits(listener, config.tls, app, config.listener).await,
         }
     };
 

@@ -70,6 +70,8 @@
 | US-006 | REQ-0051 | システムは blob を上流レジストリから取得してクライアントへ中継する時、その blob の全体を主記憶上に保持してはならない | test:tests/platform.rs::large_blob_relay_does_not_buffer_whole_body | - |
 | US-006 | REQ-0053 | システムは linux/arm64 と linux/amd64 の双方で動作する実行ファイルを提供しなければならない | review:双方のアーキテクチャ向け成果物が生成されることの確認手順, test:tests/platform.rs::version_flag_prints_package_version, test:tests/platform.rs::short_version_flag_prints_package_version | - |
 | US-006 | REQ-0055 | システムは常駐メモリの使用量に自身で上限を設けず、実行環境が課す制限に従って動作しなければならない | review:独自のメモリ上限機構を持たないことを確認するコードレビュー手順 | - |
+| US-006 | REQ-0089 | システムはクライアント向けと管理用のどちらの待ち受けでも、要求のヘッダを読み終えない接続（TLS ではハンドシェイクを終えない接続を含む）を、既定で接続から 30 秒（要求の合間に次の要求が来ない接続は直前の要求から 30 秒）で打ち切らなければならない。また、同時に保持する接続の数に上限（既定でクライアント向け 1024、管理用 64）を設け、上限に達している間は新しい接続の受け入れを待たせ（接続は OS の待ち行列に置かれる）、保持中の接続が閉じて空きができたら受け入れを再開しなければならない。期限と上限は設定で変えられる | server-test:tests/platform.rs::listener_cuts_off_connections_that_do_not_finish_headers_in_time, server-test:tests/platform.rs::listener_does_not_serve_connections_beyond_the_cap_until_a_slot_frees, server-test:tests/platform.rs::admin_listener_does_not_serve_connections_beyond_the_cap_until_a_slot_frees, server-test:tests/platform.rs::tls_listener_cuts_off_connections_that_do_not_finish_the_handshake, test:tests/platform.rs::listener_and_upstream_limits_have_defaults_and_are_configurable, test:tests/platform.rs::executable_applies_configured_listener_limits | ○ |
+| US-006 | REQ-0090 | システムは上流レジストリとの通信で、接続の確立が既定で 10 秒、読み取りが進まないまま 60 秒を超えた時に、その通信を打ち切り、上流の障害として扱わなければならない（取得中の blob は保存せず、クライアントには上流の障害を示す応答を返す）。取得の全体には期限を設けない。期限は設定で変えられる | server-test:tests/cache.rs::stalled_upstream_blob_fetch_is_cut_off_by_read_timeout_and_does_not_block_retry, server-test:tests/cache.rs::silent_upstream_is_cut_off_by_read_timeout_before_probe_timeout, test:tests/platform.rs::listener_and_upstream_limits_have_defaults_and_are_configurable | ○ |
 | US-007 | REQ-0013 | 上流レジストリから取得したイメージが認証情報なしでは取得できないものである時、システムはその内容を保存してはならない | test:tests/cache.rs::authenticated_content_is_not_persisted, test:tests/cache.rs::expired_tag_manifest_is_not_served_when_made_private_even_if_credentialed_head_matches, server-test:tests/cache.rs::expired_tag_manifest_is_not_served_stale_when_denial_is_followed_by_throttling | ○ |
 | US-007 | REQ-0019 | システムは認証情報を用いない問い合わせで取得できることを確認できたイメージに限り、その内容を保存しなければならない | test:tests/cache.rs::persistence_requires_anonymous_pull_success | - |
 | US-007 | REQ-0031 | システムは OCI Distribution Specification が定める書き込み系エンドポイントを実装してはならない | server-test:tests/conformance.rs::push_endpoints_are_absent | ○ |
@@ -103,9 +105,9 @@
 
 ## カバレッジ
 
-- 検証手段が定義された有効要求: 79/79（100%）
-- サーバ経路を通る検証（server-test / e2e）がある有効要求: 45/79
-- ブラウザ操作の検証（e2e）がある有効要求: 7/79
+- 検証手段が定義された有効要求: 81/81（100%）
+- サーバ経路を通る検証（server-test / e2e）がある有効要求: 47/81
+- ブラウザ操作の検証（e2e）がある有効要求: 7/81
 
 ## サーバ経由の検証がない有効な機能要求
 

@@ -10,8 +10,11 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 use oci_cache::cache::{BlobSource, OciBlobSource};
+use oci_cache::config::Config;
 use oci_cache::routing::{RoutingConfig, Upstream};
-use oci_cache::server::{build_router, serve_tls_on, AppState};
+use oci_cache::server::{
+    build_admin_router, build_router, serve_tls_on, serve_with_limits, AppState, ListenerLimits,
+};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWrite;
 use wiremock::matchers::{method, path};
@@ -204,4 +207,348 @@ fn short_version_flag_prints_package_version() {
         String::from_utf8_lossy(&output.stdout).trim(),
         format!("oci-cache {}", env!("CARGO_PKG_VERSION"))
     );
+}
+
+// ---------------------------------------------------------------------------
+// REQ-0089: 待ち受けの期限と上限
+//
+// 実際の TCP 接続で確かめる。`serve_with_limits` は `main` が使うのと同じ
+// 待ち受けの経路で、配信するルータは `build_router` / `build_admin_router`。
+// ---------------------------------------------------------------------------
+
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+/// 期限と上限を指定した待ち受けで、クライアント向けのルータを配信する。
+fn spawn_client_listener(limits: ListenerLimits) -> (std::net::SocketAddr, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let app = build_router(AppState::new(RoutingConfig::default(), dir.path()));
+    (spawn_listener(app, limits), dir)
+}
+
+/// 管理用のルータ（静的な画面 `/` は認証なしで応答する）を配信する。
+fn spawn_admin_listener(limits: ListenerLimits) -> (std::net::SocketAddr, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let state = Arc::new(AppState::new(RoutingConfig::default(), dir.path()));
+    let app = build_admin_router(state, "0123456789abcdef0123456789abcdef");
+    (spawn_listener(app, limits), dir)
+}
+
+fn spawn_listener(app: axum::Router, limits: ListenerLimits) -> std::net::SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(serve_with_limits(listener, None, app, limits));
+    addr
+}
+
+fn limits(header_read_timeout: Duration, max_connections: usize) -> ListenerLimits {
+    ListenerLimits {
+        header_read_timeout,
+        max_connections,
+    }
+}
+
+const REQUEST: &[u8] = b"GET /v2/ HTTP/1.1\r\nHost: localhost\r\n\r\n";
+
+/// keep-alive の要求を 1 件送り、応答の先頭（ステータス行）を返す。接続は閉じない。
+async fn request_on(stream: &mut TcpStream, wait: Duration) -> Option<String> {
+    stream.write_all(REQUEST).await.ok()?;
+    let mut buf = [0u8; 512];
+    let n = tokio::time::timeout(wait, stream.read(&mut buf))
+        .await
+        .ok()?
+        .ok()?;
+    (n > 0).then(|| {
+        String::from_utf8_lossy(&buf[..n])
+            .lines()
+            .next()
+            .unwrap()
+            .to_string()
+    })
+}
+
+/// 相手が接続を閉じる（EOF か reset）まで待つ。期限内に閉じたら経過時間を返す。
+async fn closed_after(stream: &mut TcpStream, wait: Duration) -> Option<Duration> {
+    closed_since(Instant::now(), stream, wait).await
+}
+
+/// `started`（接続した時刻）からの経過時間で、接続が閉じられるのを待つ。
+async fn closed_since(
+    started: Instant,
+    stream: &mut TcpStream,
+    wait: Duration,
+) -> Option<Duration> {
+    let mut buf = [0u8; 512];
+    loop {
+        match tokio::time::timeout(
+            wait.saturating_sub(started.elapsed()),
+            stream.read(&mut buf),
+        )
+        .await
+        {
+            Err(_) => return None,
+            Ok(Ok(0)) | Ok(Err(_)) => return Some(started.elapsed()),
+            // 応答（408 など）が先に来ても、閉じるまで読み続ける
+            Ok(Ok(_)) => {}
+        }
+    }
+}
+
+/// REQ-0089: ヘッダを読み終えない接続は、期限で打ち切られる。途中まで送って止めた
+/// 接続も、何も送らない接続も同じ。期限の内に完結する通常の要求は影響を受けない。
+#[tokio::test]
+async fn listener_cuts_off_connections_that_do_not_finish_headers_in_time() {
+    let (addr, _dir) = spawn_client_listener(limits(Duration::from_secs(1), 16));
+
+    let started = Instant::now();
+    // ヘッダの途中まで送って止める
+    let mut partial = TcpStream::connect(addr).await.unwrap();
+    partial
+        .write_all(b"GET /v2/ HTTP/1.1\r\nHost: localhost\r\n")
+        .await
+        .unwrap();
+    // 何も送らない
+    let mut silent = TcpStream::connect(addr).await.unwrap();
+    // 通常の要求は同じ待ち受けで応答される
+    let mut normal = TcpStream::connect(addr).await.unwrap();
+    assert_eq!(
+        request_on(&mut normal, Duration::from_secs(5))
+            .await
+            .as_deref(),
+        Some("HTTP/1.1 200 OK")
+    );
+
+    let wait = Duration::from_secs(8);
+    let partial_closed = closed_since(started, &mut partial, wait)
+        .await
+        .expect("途中で止めた接続が期限内に閉じられなかった");
+    let silent_closed = closed_since(started, &mut silent, wait)
+        .await
+        .expect("何も送らない接続が期限内に閉じられなかった");
+    // 設定した 1 秒より早く切れず、既定（30 秒）にも依らない
+    assert!(
+        partial_closed >= Duration::from_millis(700),
+        "{partial_closed:?}"
+    );
+    assert!(
+        silent_closed >= Duration::from_millis(500),
+        "{silent_closed:?}"
+    );
+}
+
+/// REQ-0089: 同時接続数が上限に達している間は新しい接続を受け付けず（処理を待たせ）、
+/// 保持中の接続が閉じて空きができたら処理を始める。
+#[tokio::test]
+async fn listener_does_not_serve_connections_beyond_the_cap_until_a_slot_frees() {
+    let (addr, _dir) = spawn_client_listener(limits(Duration::from_secs(30), 2));
+
+    let mut first = TcpStream::connect(addr).await.unwrap();
+    let mut second = TcpStream::connect(addr).await.unwrap();
+    for stream in [&mut first, &mut second] {
+        assert_eq!(
+            request_on(stream, Duration::from_secs(5)).await.as_deref(),
+            Some("HTTP/1.1 200 OK")
+        );
+    }
+
+    // 3 つ目は（OS の待ち行列には入るが）処理されない
+    let mut third = TcpStream::connect(addr).await.unwrap();
+    assert_eq!(
+        request_on(&mut third, Duration::from_millis(700)).await,
+        None,
+        "上限に達しているのに 3 つ目の接続が処理された"
+    );
+
+    // 1 つ閉じて空きを作ると、待っていた接続が処理される。
+    // 送信済みの要求への応答をそのまま読む（再送しない）
+    drop(first);
+    let mut buf = [0u8; 512];
+    let n = tokio::time::timeout(Duration::from_secs(5), third.read(&mut buf))
+        .await
+        .expect("空きができても 3 つ目の接続が処理されなかった")
+        .unwrap();
+    assert!(String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 200 OK"));
+}
+
+/// REQ-0089: 管理用待ち受けにも、同じ仕組みで接続数の上限が効く。
+#[tokio::test]
+async fn admin_listener_does_not_serve_connections_beyond_the_cap_until_a_slot_frees() {
+    let (addr, _dir) = spawn_admin_listener(limits(Duration::from_secs(30), 1));
+
+    let mut first = TcpStream::connect(addr).await.unwrap();
+    assert!(request_on(&mut first, Duration::from_secs(5))
+        .await
+        .is_some());
+
+    let mut second = TcpStream::connect(addr).await.unwrap();
+    assert_eq!(
+        request_on(&mut second, Duration::from_millis(700)).await,
+        None,
+        "上限に達しているのに管理用待ち受けが 2 つ目の接続を処理した"
+    );
+    drop(first);
+    let mut buf = [0u8; 512];
+    let n = tokio::time::timeout(Duration::from_secs(5), second.read(&mut buf))
+        .await
+        .expect("空きができても 2 つ目の接続が処理されなかった")
+        .unwrap();
+    assert!(n > 0);
+}
+
+/// REQ-0089: TLS の待ち受けでも、ハンドシェイクを終えない接続は期限で打ち切られ、
+/// 接続数の上限が同じように効く。
+#[tokio::test]
+async fn tls_listener_cuts_off_connections_that_do_not_finish_the_handshake() {
+    let rcgen::CertifiedKey { cert, signing_key } =
+        rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
+    let cert_dir = tempfile::tempdir().unwrap();
+    let cert_path = cert_dir.path().join("cert.pem");
+    let key_path = cert_dir.path().join("key.pem");
+    std::fs::write(&cert_path, cert.pem()).unwrap();
+    std::fs::write(&key_path, signing_key.serialize_pem()).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let store_dir = tempfile::tempdir().unwrap();
+    let app = build_router(AppState::new(RoutingConfig::default(), store_dir.path()));
+    tokio::spawn(serve_with_limits(
+        listener,
+        Some((cert_path, key_path)),
+        app,
+        limits(Duration::from_secs(1), 1),
+    ));
+
+    // ハンドシェイクを始めない接続が、唯一の枠を占有しても期限で解放される
+    let started = Instant::now();
+    let mut stalled = TcpStream::connect(addr).await.unwrap();
+    stalled.write_all(&[0x16, 0x03, 0x01]).await.unwrap();
+    closed_since(started, &mut stalled, Duration::from_secs(8))
+        .await
+        .expect("ハンドシェイクを終えない接続が期限内に閉じられなかった");
+
+    // 解放された枠で、通常の TLS 接続が処理される
+    let root_cert = reqwest::Certificate::from_pem(cert.pem().as_bytes()).unwrap();
+    let client = reqwest::Client::builder()
+        .add_root_certificate(root_cert)
+        .build()
+        .unwrap();
+    let response = client
+        .get(format!("https://127.0.0.1:{}/v2/", addr.port()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+}
+
+fn write_config(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
+    let path = dir.join("config.toml");
+    std::fs::write(&path, body).unwrap();
+    path
+}
+
+/// REQ-0089 / REQ-0090: 既定値は、ヘッダ 30 秒・接続数 1024（管理用 64）・上流への
+/// 接続 10 秒・読み取り 60 秒。設定で変えられ、0 や範囲外は起動を失敗させる。
+#[test]
+fn listener_and_upstream_limits_have_defaults_and_are_configurable() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config::load(&write_config(dir.path(), "")).unwrap();
+    assert_eq!(config.listener.header_read_timeout, Duration::from_secs(30));
+    assert_eq!(config.listener.max_connections, 1024);
+    assert_eq!(config.upstream_timeouts.connect, Duration::from_secs(10));
+    assert_eq!(config.upstream_timeouts.read, Duration::from_secs(60));
+    let token = "0123456789abcdef0123456789abcdef";
+    let admin_toml = format!("[admin]\ntoken = \"{token}\"\n");
+    let config = Config::load(&write_config(dir.path(), &admin_toml)).unwrap();
+    assert_eq!(config.admin.unwrap().max_connections, 64);
+
+    let config = Config::load(&write_config(
+        dir.path(),
+        &format!(
+            "[server]\nheader_read_timeout = \"5s\"\nmax_connections = 7\n\
+             [admin]\ntoken = \"{token}\"\nmax_connections = 3\n\
+             [upstream]\nconnect_timeout = \"2s\"\nread_timeout = \"15s\"\n"
+        ),
+    ))
+    .unwrap();
+    assert_eq!(config.listener.header_read_timeout, Duration::from_secs(5));
+    assert_eq!(config.listener.max_connections, 7);
+    assert_eq!(config.admin.unwrap().max_connections, 3);
+    assert_eq!(config.upstream_timeouts.connect, Duration::from_secs(2));
+    assert_eq!(config.upstream_timeouts.read, Duration::from_secs(15));
+
+    for invalid in [
+        "[server]\nheader_read_timeout = \"0s\"\n",
+        "[server]\nheader_read_timeout = \"soon\"\n",
+        "[server]\nmax_connections = 0\n",
+        "[server]\nmax_connections = -1\n",
+        "[admin]\nmax_connections = 0\n",
+        "[upstream]\nconnect_timeout = \"0s\"\n",
+        "[upstream]\nread_timeout = \"0\"\n",
+    ] {
+        assert!(
+            Config::load(&write_config(dir.path(), invalid)).is_err(),
+            "拒否されるべき設定が通った: {invalid}"
+        );
+    }
+}
+
+/// REQ-0089: 設定の値が実行ファイルの待ち受けへ届いている（クライアント向けの
+/// ヘッダ期限、管理用の接続数の上限）。
+#[tokio::test]
+async fn executable_applies_configured_listener_limits() {
+    let free_port = || {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let (client_port, admin_port) = (free_port(), free_port());
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_config(
+        dir.path(),
+        &format!(
+            "[server]\nlisten = \"127.0.0.1:{client_port}\"\nheader_read_timeout = \"1s\"\n\
+             [storage]\npath = \"{}\"\n\
+             [admin]\nlisten = \"127.0.0.1:{admin_port}\"\nmax_connections = 1\n\
+             token = \"0123456789abcdef0123456789abcdef\"\n",
+            dir.path().join("data").display()
+        ),
+    );
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_oci-cache"))
+        .arg("--config")
+        .arg(&config)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let connect = |port: u16| async move {
+        for _ in 0..100 {
+            if let Ok(stream) = TcpStream::connect(("127.0.0.1", port)).await {
+                return stream;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("実行ファイルの待ち受けに接続できなかった（{port}）");
+    };
+
+    let mut silent = connect(client_port).await;
+    assert!(
+        closed_after(&mut silent, Duration::from_secs(8))
+            .await
+            .is_some(),
+        "設定したヘッダ期限で接続が閉じられなかった"
+    );
+
+    let mut first = connect(admin_port).await;
+    assert!(request_on(&mut first, Duration::from_secs(5))
+        .await
+        .is_some());
+    let mut second = connect(admin_port).await;
+    assert_eq!(
+        request_on(&mut second, Duration::from_millis(700)).await,
+        None
+    );
+
+    child.kill().unwrap();
+    child.wait().unwrap();
 }

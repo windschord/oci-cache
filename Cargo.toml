@@ -19,13 +19,17 @@ axum = { version = "0.8", features = ["http2", "macros"] }
 # feature を揃え、TLS スタックを二重に持たない
 axum-server = { version = "0.8", features = ["tls-rustls"] }
 # "time" は上流への問い合わせを打ち切るのに使う tokio::time::timeout に要る（REQ-0057 / REQ-0059）
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "signal", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "signal", "time", "net", "sync"] }
 # blob をディスクからクライアントへ中継する際、内容全体を主記憶に載せず
 # ストリームとして応答するのに使う（REQ-0051 は取得元を問わない）
 tokio-util = { version = "0.7", features = ["io"] }
 tower = "0.5"
 tower-http = { version = "0.7", features = ["trace", "set-header"] }
 hyper = "1"
+# 待ち受けの期限と接続数の上限（REQ-0089）のため、接続ごとの処理を自前で
+# 駆動する。axum / axum-server が既に依存しているので、版は増えない
+hyper-util = { version = "0.1", features = ["server-auto", "tokio", "http1", "http2"] }
+tokio-rustls = { version = "0.26", default-features = false }
 
 # 上流レジストリとの通信（REQ-0051: ストリーム取得が必須要件）
 oci-client = "0.17"
