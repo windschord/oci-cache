@@ -107,6 +107,15 @@ struct Entry {
     seq: u64,
 }
 
+/// [`AccessIndex::take`] が外した記録。[`AccessIndex::restore`] で戻せる。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TakenRecord {
+    pub size: u64,
+    pub seq: u64,
+    /// マニフェストとして保存した記録（REQ-0088）も持っていたか。
+    pub manifest: bool,
+}
+
 #[derive(Default)]
 struct State {
     entries: HashMap<String, Entry>,
@@ -137,19 +146,25 @@ impl State {
     }
 
     fn remove(&mut self, digest: &str) -> bool {
-        match self.entries.remove(digest) {
-            Some(old) => {
-                self.total -= old.size;
-                self.dirty.remove(digest);
-                self.removed.insert(digest.to_string());
-                // 実体を消すので、マニフェストとしての記録も外す（取り直した時に記録し直す）。
-                if self.manifests.remove(digest) {
-                    self.manifest_ops.insert(digest.to_string(), None);
-                }
-                true
-            }
-            None => false,
+        self.take(digest).is_some()
+    }
+
+    /// 記録を外し、外した記録を返す。マニフェストとしての記録も外す（実体を消すので、
+    /// 取り直した時に記録し直す）。戻す時のために、その記録の有無も返す。
+    fn take(&mut self, digest: &str) -> Option<TakenRecord> {
+        let old = self.entries.remove(digest)?;
+        self.total -= old.size;
+        self.dirty.remove(digest);
+        self.removed.insert(digest.to_string());
+        let manifest = self.manifests.remove(digest);
+        if manifest {
+            self.manifest_ops.insert(digest.to_string(), None);
         }
+        Some(TakenRecord {
+            size: old.size,
+            seq: old.seq,
+            manifest,
+        })
     }
 }
 
@@ -257,11 +272,21 @@ impl AccessIndex {
 
     /// 記録が無い `digest` を、元の連番のまま登録し直す。退避で消せなかった候補を、
     /// 参照の順序を失わずに索引へ戻すために使う（記録があれば、より新しい参照を
-    /// 優先して何もしない）。
-    pub fn restore(&self, digest: &str, size: u64, seq: u64) {
+    /// 優先して何もしない）。マニフェストとしての記録も、外す前にあれば戻す
+    /// （戻さないと、実体が残っているのに stale / 保存済みの応答が返せなくなる）。
+    pub fn restore(&self, digest: &str, record: TakenRecord) {
         let mut state = self.lock();
         if !state.entries.contains_key(digest) {
-            state.insert(digest, Entry { size, seq });
+            state.insert(
+                digest,
+                Entry {
+                    size: record.size,
+                    seq: record.seq,
+                },
+            );
+            if record.manifest && state.manifests.insert(digest.to_string()) {
+                state.manifest_ops.insert(digest.to_string(), Some(1));
+            }
         }
     }
 
@@ -270,22 +295,25 @@ impl AccessIndex {
         self.lock().remove(digest)
     }
 
-    /// `digest` の記録を外し、外した記録（サイズと連番）を返す。実体の削除に
-    /// 失敗した時に [`AccessIndex::restore`] で戻せるようにするために使う。
-    pub fn take(&self, digest: &str) -> Option<(u64, u64)> {
-        let mut state = self.lock();
-        let entry = state.entries.get(digest).copied()?;
-        state.remove(digest);
-        Some((entry.size, entry.seq))
+    /// `digest` の記録を外し、外した記録を返す。実体の削除に失敗した時に
+    /// [`AccessIndex::restore`] で戻せるようにするために使う。
+    pub fn take(&self, digest: &str) -> Option<TakenRecord> {
+        self.lock().take(digest)
     }
 
     /// 連番が `seq` のままなら削除する。退避の候補を選んでから消すまでの間に
     /// 参照された blob を、消さないために使う。
     pub fn remove_if_unchanged(&self, digest: &str, seq: u64) -> bool {
+        self.take_if_unchanged(digest, seq).is_some()
+    }
+
+    /// [`AccessIndex::remove_if_unchanged`] と同じだが、外した記録を返す
+    /// （削除に失敗した時に [`AccessIndex::restore`] で戻すため）。
+    pub fn take_if_unchanged(&self, digest: &str, seq: u64) -> Option<TakenRecord> {
         let mut state = self.lock();
         match state.entries.get(digest) {
-            Some(entry) if entry.seq == seq => state.remove(digest),
-            _ => false,
+            Some(entry) if entry.seq == seq => state.take(digest),
+            _ => None,
         }
     }
 

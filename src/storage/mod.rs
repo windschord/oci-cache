@@ -24,7 +24,7 @@ mod maintenance;
 mod prune;
 mod tag_index;
 
-pub use access_index::{AccessIndex, AccessRecord, StoredRouting, StoredTagState};
+pub use access_index::{AccessIndex, AccessRecord, StoredRouting, StoredTagState, TakenRecord};
 pub use deny_index::{
     canonical_repository, tag_ref, validate_value, DenyEntry, DenyError, DenyIndex, DenyKind,
 };
@@ -521,9 +521,9 @@ impl Layout {
                 continue;
             }
             // 候補を選んでから消すまでの間に参照されたものは残す。
-            if !self.access.remove_if_unchanged(&record.digest, record.seq) {
+            let Some(taken) = self.access.take_if_unchanged(&record.digest, record.seq) else {
                 continue;
-            }
+            };
             let removed = match self.unlink_blob(&record.digest).await {
                 Ok(removed) => removed,
                 Err(err) => {
@@ -531,7 +531,7 @@ impl Layout {
                     // 戻すので、失敗が続いても参照の順序は失われない。ここで止まると
                     // 次の実行も同じ候補で失敗し、他に消せるものがあっても容量を
                     // 下げられないため、次の候補へ進む。
-                    self.access.restore(&record.digest, record.size, record.seq);
+                    self.access.restore(&record.digest, taken);
                     first_error.get_or_insert(err);
                     continue;
                 }
@@ -1001,6 +1001,13 @@ impl Layout {
         manifest_digest: &str,
         oversize_is_unreadable: bool,
     ) -> ReferencedDigests {
+        // タグが直接指していない子は、マニフェストとして保存した記録（REQ-0088）が
+        // あるものだけを読む。記録の無いもの（blob として保存された内容など）は、
+        // 小さくても JSON でなくても、参照を持たないものとして扱う。読んで解釈に
+        // 失敗した内容が「辿れない」として回収を止めるのを避ける。
+        if !oversize_is_unreadable && !self.access.is_manifest(manifest_digest) {
+            return ReferencedDigests::default();
+        }
         let Ok(path) = self.blobs.blob_path(manifest_digest) else {
             return ReferencedDigests::unreadable();
         };

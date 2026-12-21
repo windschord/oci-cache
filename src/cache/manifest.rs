@@ -414,6 +414,32 @@ pub struct ManifestCache {
     /// 永続化先が無い時の、マニフェストとして保存したダイジェストの記録
     /// （REQ-0088）。永続化先がある時は、そちらが記録を持つ。
     local_records: Mutex<HashSet<String>>,
+    /// 記録の無いダイジェスト参照の初回取得を、ダイジェストごとに 1 本へまとめる
+    /// ための待ち合わせ（REQ-0088 / US-004）。同じ内容を同時に要求されても、
+    /// 上流への問い合わせ（回数制限を消費する）は 1 回で済ませる。
+    confirm_flights: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+}
+
+/// `confirm_flights` の予約。drop（キャンセル時を含む）で、待っている呼び出しが
+/// 無ければ表から外す。
+struct ConfirmReservation {
+    map: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    digest: String,
+    entry: Option<Arc<tokio::sync::Mutex<()>>>,
+}
+
+impl Drop for ConfirmReservation {
+    fn drop(&mut self) {
+        // 自分の参照を先に手放し、残りが表の 1 本だけなら待ち手はいない。
+        drop(self.entry.take());
+        let mut map = self.map.lock().unwrap();
+        if map
+            .get(&self.digest)
+            .is_some_and(|entry| Arc::strong_count(entry) == 1)
+        {
+            map.remove(&self.digest);
+        }
+    }
 }
 
 impl ManifestCache {
@@ -439,6 +465,7 @@ impl ManifestCache {
             tag_ttl,
             persist: None,
             local_records: Mutex::new(HashSet::new()),
+            confirm_flights: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -840,6 +867,12 @@ impl ManifestCache {
             // stale 応答にも切り替えず誤りを返す。内容は保存しない。
             Err(err) if is_digest_mismatch(&err) => Err(err.into()),
             Err(err) => {
+                // REQ-0087 の `ManifestTooLarge`（上流が上限を超える本文を返した）も
+                // ここへ来る。超えた新しい内容は保存も中継もしない（受け取る前に打ち切る）
+                // が、以前に確かめて保存した内容は、新しい内容を受け取れなかった時の
+                // 扱い（REQ-0014）と同じく stale として返してよい、という判断にしている。
+                // REQ-0076（ダイジェストの食い違い）と違い、保存済みの内容自体は
+                // 検証済みで信用できるため。
                 // REQ-0014: 再検証（上流への問い合わせ）が失敗しても、
                 // 保存済みの内容があればそれを stale として返す。有効期限を
                 // 過ぎていても、より新しい内容が確認できなかっただけなので
@@ -1040,15 +1073,39 @@ impl ManifestCache {
         Ok(content)
     }
 
-    /// ダイジェスト参照のマニフェストを、記録の有無にかかわらず上流から取り直して
+    /// ダイジェスト参照のマニフェストを、記録が無いときに上流から取り直して
     /// 確かめ、保存して記録する（REQ-0088）。保存名がダイジェストなので、既に同じ名前の
     /// 実体があれば内容は同一で、書き直さない。
+    ///
+    /// 同じダイジェストへの同時の呼び出しは 1 本にまとめる（US-004）。先頭の呼び出しが
+    /// 取得して記録し、待っていた呼び出しは、記録された内容を読むだけで上流へ
+    /// 問い合わせない。
     async fn confirm_manifest_by_digest(
         &self,
         upstream: &Upstream,
         repository: &str,
         digest: &str,
     ) -> Result<Vec<u8>, BlobFetchError> {
+        let entry = Arc::clone(
+            self.confirm_flights
+                .lock()
+                .unwrap()
+                .entry(digest.to_string())
+                .or_default(),
+        );
+        let reservation = ConfirmReservation {
+            map: Arc::clone(&self.confirm_flights),
+            digest: digest.to_string(),
+            entry: Some(entry),
+        };
+        let _guard = reservation.entry.as_ref().expect("予約は直後").lock().await;
+
+        // ロック待ちの間に先頭の呼び出しが記録を終えていれば、それを読む。
+        if self.is_recorded(digest) {
+            if let Ok(content) = self.read_stored(digest).await {
+                return Ok(content);
+            }
+        }
         let content = self
             .source
             .fetch_by_digest(upstream, repository, digest)

@@ -639,16 +639,61 @@ fn access_claim_grants_pull(anonymous_token: &str, repository: &str) -> Option<b
         return None;
     }
     let decoded = decode_base64url(payload)?;
-    let claims: serde_json::Value = serde_json::from_slice(&decoded).ok()?;
-    let access = claims.get("access")?.as_array()?;
-    Some(access.iter().any(|entry| {
-        entry.get("type").and_then(|v| v.as_str()) == Some("repository")
-            && entry.get("name").and_then(|v| v.as_str()) == Some(repository)
-            && entry
-                .get("actions")
-                .and_then(|v| v.as_array())
-                .is_some_and(|actions| actions.iter().any(|a| a.as_str() == Some("pull")))
+    // 必要な `access` の形だけを型付きで解釈する（任意の入れ子を持つ値として
+    // 読まない）。形が合わない場合は `None`（実際の匿名 HEAD で確認する）。
+    let claims: AccessClaims = serde_json::from_slice(&decoded).ok()?;
+    Some(claims.access.iter().any(|entry| {
+        let Lenient::Value(entry) = entry else {
+            return false;
+        };
+        entry.kind.value().map(String::as_str) == Some("repository")
+            && entry.name.value().map(String::as_str) == Some(repository)
+            && entry.actions.value().is_some_and(|actions| {
+                actions
+                    .iter()
+                    .any(|action| action.value().map(String::as_str) == Some("pull"))
+            })
     }))
+}
+
+/// JWT のペイロードのうち、判定に使う `access` だけ。`access` が配列でなければ
+/// 解釈に失敗する（呼び出し側は実際の匿名 HEAD で確認する）。
+#[derive(serde::Deserialize)]
+struct AccessClaims {
+    access: Vec<Lenient<AccessClaimEntry>>,
+}
+
+#[derive(serde::Deserialize)]
+struct AccessClaimEntry {
+    #[serde(rename = "type", default)]
+    kind: Lenient<String>,
+    #[serde(default)]
+    name: Lenient<String>,
+    #[serde(default)]
+    actions: Lenient<Vec<Lenient<String>>>,
+}
+
+/// 型が合わない要素を、全体の失敗にせず「該当なし」として読み飛ばす。
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum Lenient<T> {
+    Value(T),
+    Other(serde::de::IgnoredAny),
+}
+
+impl<T> Default for Lenient<T> {
+    fn default() -> Self {
+        Self::Other(serde::de::IgnoredAny)
+    }
+}
+
+impl<T> Lenient<T> {
+    fn value(&self) -> Option<&T> {
+        match self {
+            Self::Value(value) => Some(value),
+            Self::Other(_) => None,
+        }
+    }
 }
 
 /// RFC 4648 の base64url（パディング無し）を復号する。JWT のペイロード
@@ -847,13 +892,13 @@ impl<S> Drop for InFlightReservation<'_, S> {
 /// エラー応答の本文として読む量の上限（診断用。エラーの解釈に足りる大きさ）。
 const ERROR_BODY_LIMIT: u64 = 64 * 1024;
 
-enum CappedReadError {
+pub(crate) enum CappedReadError {
     TooLarge,
     Request(reqwest::Error),
 }
 
 /// 応答の本文を `limit` バイトまで読む。超えたら `TooLarge`（残りは読まない）。
-async fn read_capped_body(
+pub(crate) async fn read_capped_body(
     response: &mut reqwest::Response,
     limit: u64,
 ) -> Result<bytes::Bytes, CappedReadError> {

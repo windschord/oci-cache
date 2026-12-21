@@ -3558,3 +3558,113 @@ async fn stored_content_without_a_record_is_confirmed_with_the_upstream_as_a_man
         "確かめて記録した後も、上流へ問い合わせている"
     );
 }
+
+/// REQ-0088 / US-004: 記録の無いダイジェスト参照のマニフェストを同時に何本要求されても、
+/// 上流への GET は 1 回にまとまる（回数制限を消費しない）。まとまらないと、複数のノードが
+/// 同じ `image@sha256:...` を同時に要求した時に、その数だけ上流へ問い合わせる。
+#[tokio::test]
+async fn concurrent_requests_for_an_unrecorded_digest_manifest_reach_the_upstream_once() {
+    let manifest = server_manifest();
+    let digest = digest_of(&manifest);
+    let upstream = MockServer::start().await;
+    register_anonymous_v2(&upstream).await;
+    Mock::given(method("GET"))
+        .and(path(format!("/v2/{SERVER_REPO}/tags/list")))
+        .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+        .mount(&upstream)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/v2/{SERVER_REPO}/manifests/{digest}")))
+        .respond_with(
+            // 同時の要求が確実に取得中に重なるよう、応答を遅らせる。
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(300))
+                .set_body_bytes(manifest.clone()),
+        )
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let dir = tempdir().unwrap();
+    let app = build_router_shared(server_state(dir.path(), &upstream.uri(), None));
+    let uri = format!("/v2/{SERVER_REPO}/manifests/{digest}");
+
+    let handles: Vec<_> = (0..8)
+        .map(|_| {
+            let (app, uri) = (app.clone(), uri.clone());
+            tokio::spawn(async move { server_get(&app, &uri).await })
+        })
+        .collect();
+    for handle in handles {
+        let (status, _, body) = handle.await.unwrap();
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert_eq!(body, manifest);
+    }
+
+    let gets = manifest_requests_count(
+        &upstream.received_requests().await.unwrap(),
+        SERVER_REPO,
+        &digest,
+    );
+    assert_eq!(gets, 1, "同時の要求が 1 本にまとまっていない");
+}
+
+/// REQ-0087: タグで取得した新しい内容が上限を超えた時、その内容は保存も中継もしない。
+/// 一方、以前に確かめて保存した内容は、再検証できなかった場合と同じく stale として
+/// 返してよい（REQ-0014。上流の応答の不正ではなく、新しい内容を受け取れなかっただけの扱い）。
+#[tokio::test]
+async fn oversized_tag_revalidation_serves_the_stored_content_stale_and_stores_nothing_new() {
+    let old_manifest = server_manifest();
+    let upstream = serving_upstream(&old_manifest, b"x").await;
+    let dir = tempdir().unwrap();
+    let config = RoutingConfig {
+        upstreams: vec![Upstream::new("docker.io", upstream.uri())],
+        probe_timeout: Duration::from_secs(2),
+        ..Default::default()
+    };
+    let app = build_router_shared(Arc::new(
+        AppState::new(config, dir.path())
+            .with_max_manifest_size(2048)
+            .with_tag_manifest_ttl(Duration::ZERO),
+    ));
+    let uri = format!("/v2/{SERVER_REPO}/manifests/latest");
+    let (status, _, body) = server_get(&app, &uri).await;
+    assert_eq!((status, &body), (axum::http::StatusCode::OK, &old_manifest));
+
+    // 上流のタグが、上限を超える内容を指すようになった。
+    let oversized = manifest_of_size(4096);
+    upstream.reset().await;
+    for (route, response) in [
+        ("/v2/".to_string(), ResponseTemplate::new(200)),
+        (
+            format!("/v2/{SERVER_REPO}/tags/list"),
+            ResponseTemplate::new(200).set_body_string("{}"),
+        ),
+        (
+            format!("/v2/{SERVER_REPO}/manifests/latest"),
+            ResponseTemplate::new(200).set_body_bytes(oversized.clone()),
+        ),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(route))
+            .respond_with(response)
+            .mount(&upstream)
+            .await;
+    }
+
+    let (status, headers, body) = server_get(&app, &uri).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(body, old_manifest, "保存済みの内容を返していない");
+    assert!(body != oversized, "上限を超えた内容を中継している");
+    assert!(
+        headers
+            .get("warning")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.starts_with("110")),
+        "再検証されていないことを示していない: {headers:?}"
+    );
+    assert!(
+        !blob_file(dir.path(), &digest_of(&oversized)).exists(),
+        "上限を超えた内容を保存している"
+    );
+    assert_eq!(stored_blob_count(dir.path()), 1);
+}
