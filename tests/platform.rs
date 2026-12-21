@@ -494,6 +494,9 @@ fn spawn_tls_listener(limits: ListenerLimits, alpn: &[&[u8]]) -> TlsFixture {
     spawn_tls_with_router(limits, alpn, |app| app)
 }
 
+/// 一度に渡して終わる、メモリ上の応答（`/mem`）の大きさ。
+const MEM_BODY_BYTES: usize = 8 * 1024 * 1024;
+
 /// 大きな応答（24 MiB。実際の blob の配信と同じく 64 KiB ずつの断片）を返す
 /// `/big` を足したルータで TLS の待ち受けを立てる。
 fn spawn_tls_big_listener(limits: ListenerLimits, alpn: &[&[u8]]) -> TlsFixture {
@@ -506,6 +509,10 @@ fn spawn_tls_big_listener(limits: ListenerLimits, alpn: &[&[u8]]) -> TlsFixture 
                 }));
                 axum::body::Body::from_stream(chunks)
             }),
+        )
+        .route(
+            "/mem",
+            axum::routing::get(|| async { axum::body::Body::from(vec![b'x'; MEM_BODY_BYTES]) }),
         )
     })
 }
@@ -909,6 +916,7 @@ async fn tls_listener_cuts_off_connection_that_never_reads_responses() {
 /// h2 のクライアントで、`/big` を `streams` 本要求する。応答の窓の初期値は `window`。
 async fn h2_client_requesting_big(
     fixture: &TlsFixture,
+    path: &str,
     window: u32,
     streams: usize,
 ) -> (
@@ -926,7 +934,7 @@ async fn h2_client_requesting_big(
     let conn_task = tokio::spawn(conn);
     let mut bodies = Vec::new();
     for _ in 0..streams {
-        let request = http::Request::get("https://127.0.0.1/big")
+        let request = http::Request::get(format!("https://127.0.0.1{path}"))
             .body(())
             .unwrap();
         send = send.ready().await.unwrap();
@@ -951,7 +959,7 @@ async fn tls_h2_connection_whose_responses_are_blocked_by_flow_control_is_cut_of
     let fixture = spawn_tls_big_listener(stall_limits(Duration::from_secs(1)), &[b"h2"]);
 
     let started = Instant::now();
-    let (conn_task, _bodies) = h2_client_requesting_big(&fixture, 0, 8).await;
+    let (conn_task, _bodies) = h2_client_requesting_big(&fixture, "/big", 0, 8).await;
     tokio::time::timeout(Duration::from_secs(8), conn_task)
         .await
         .expect("フロー制御で止まった応答の接続が期限内に閉じられなかった")
@@ -962,18 +970,18 @@ async fn tls_h2_connection_whose_responses_are_blocked_by_flow_control_is_cut_of
     assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
 }
 
-/// REQ-0096: h2 で、窓を少しずつ広げながら（約 30 KB/s）読む接続は、応答が期限を
-/// 何度もまたいでも打ち切られない。
+/// REQ-0096: h2 で、窓を少しずつ広げながら（約 30 KB/s）読む接続は、応答が期限（1 秒）の
+/// 10 倍以上の間続いても打ち切られない。
 #[tokio::test]
 async fn tls_h2_slow_but_progressing_client_is_not_cut_off() {
     let fixture = spawn_tls_big_listener(stall_limits(Duration::from_secs(1)), &[b"h2"]);
 
-    let (conn_task, mut bodies) = h2_client_requesting_big(&fixture, 8192, 1).await;
+    let (conn_task, mut bodies) = h2_client_requesting_big(&fixture, "/big", 8192, 1).await;
     let mut body = bodies.pop().unwrap();
     let mut flow = body.flow_control().clone();
     let started = Instant::now();
     let mut total = 0usize;
-    while started.elapsed() < Duration::from_secs(4) {
+    while started.elapsed() < Duration::from_secs(12) {
         let data = tokio::time::timeout(Duration::from_secs(3), body.data())
             .await
             .expect("進んでいる h2 の転送が止まった")
@@ -984,7 +992,77 @@ async fn tls_h2_slow_but_progressing_client_is_not_cut_off() {
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
     assert!(!conn_task.is_finished(), "接続が閉じられた（{total}）");
-    assert!(total > 64 * 1024, "{total}");
+    assert!(total > 128 * 1024, "{total}");
+    conn_task.abort();
+}
+
+/// REQ-0089: 本文を一度に渡して終わる大きな応答（8 MiB）を、TLS の HTTP/1.1 で
+/// 約 1 MB/s の遅さで読んでも、本文を渡し終えた後の書き出しがアイドルとして
+/// 切られず、最後まで届く（期限は 1 秒）。
+#[tokio::test]
+async fn tls_http1_large_in_memory_response_read_slowly_is_delivered_in_full() {
+    let fixture = spawn_tls_big_listener(
+        ListenerLimits {
+            header_read_timeout: Duration::from_secs(1),
+            io_stall_timeout: Duration::from_secs(1),
+            ..ListenerLimits::default()
+        },
+        &[b"http/1.1"],
+    );
+    let tcp = TcpStream::connect(fixture.addr).await.unwrap();
+    let mut tls = fixture.connector.connect(localhost(), tcp).await.unwrap();
+    tls.write_all(b"GET /mem HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .unwrap();
+    let mut chunk = vec![0u8; 64 * 1024];
+    let mut total = 0usize;
+    let mut expected = usize::MAX;
+    while total < expected {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let n = tokio::time::timeout(Duration::from_secs(5), tls.read(&mut chunk))
+            .await
+            .expect("応答が止まった")
+            .unwrap_or_else(|err| panic!("応答が途中で切られた（{total} バイト）: {err}"));
+        assert!(n > 0, "応答が途中で閉じられた（{total} バイト）");
+        if total == 0 {
+            let head_end = chunk[..n]
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .expect("先頭の読み取りにヘッダが収まらなかった")
+                + 4;
+            expected = head_end + MEM_BODY_BYTES;
+        }
+        total += n;
+    }
+    assert_eq!(total, expected);
+}
+
+/// REQ-0089: 同じ応答を、TLS の h2 で約 1 MB/s の遅さで読んでも、最後まで届く。
+#[tokio::test]
+async fn tls_h2_large_in_memory_response_read_slowly_is_delivered_in_full() {
+    let fixture = spawn_tls_big_listener(
+        ListenerLimits {
+            header_read_timeout: Duration::from_secs(1),
+            io_stall_timeout: Duration::from_secs(1),
+            ..ListenerLimits::default()
+        },
+        &[b"h2"],
+    );
+    let (conn_task, mut bodies) = h2_client_requesting_big(&fixture, "/mem", 1 << 20, 1).await;
+    let mut body = bodies.pop().unwrap();
+    let mut flow = body.flow_control().clone();
+    let mut total = 0usize;
+    while total < MEM_BODY_BYTES {
+        let data = tokio::time::timeout(Duration::from_secs(5), body.data())
+            .await
+            .expect("応答が止まった")
+            .unwrap_or_else(|| panic!("応答が途中で終わった（{total} バイト）"))
+            .unwrap_or_else(|err| panic!("応答が途中で切られた（{total} バイト）: {err}"));
+        total += data.len();
+        flow.release_capacity(data.len()).unwrap();
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(total, MEM_BODY_BYTES);
     conn_task.abort();
 }
 

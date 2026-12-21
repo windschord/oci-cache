@@ -45,7 +45,7 @@ use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -74,6 +74,17 @@ use crate::config::{
 /// 満たす大きさ。
 const MIN_PROGRESS_BYTES: u64 = 4096;
 
+/// REQ-0096: 1 つの本文の待ちを、TCP が進んでいることを理由に測り直せる長さの
+/// 上限（期限の何倍まで待つか）。接続全体の確認応答は他のストリームの転送でも
+/// 進むため、窓が 0 のストリームがその陰に隠れ続けるのを防ぐ。1 つの断片の
+/// 受け入れに期限の 10 倍かかる相手は、止まっているとみなす。
+const STALL_REARM_LIMIT: u32 = 10;
+
+/// REQ-0089 / REQ-0096: 1 回の書き込みがこの大きさ以上なら、応答のデータを
+/// 書いたとみなす（PING の応答などの制御フレームだけの書き込みは数十バイトで、
+/// 数えない）。
+const DATA_WRITE_BYTES: usize = 1024;
+
 /// REQ-0089: `graceful_shutdown` の後、処理中の要求が無い接続を捨てるまでの
 /// 猶予の上限。穏やかに閉じない相手を、期限を伸ばしすぎずに捨てる。
 const SHUTDOWN_GRACE_MAX: Duration = Duration::from_secs(5);
@@ -83,7 +94,7 @@ const SHUTDOWN_GRACE_MAX: Duration = Duration::from_secs(5);
 /// 要求（上流の取得や blob のファイル）を積み上げられるため。通常のクライアントは
 /// 並列の層の取得を数本から十数本に絞る。超える要求は、クライアントの h2 実装が
 /// 空きを待って送る。
-const H2_MAX_CONCURRENT_STREAMS: u32 = 32;
+pub const H2_MAX_CONCURRENT_STREAMS: u32 = 16;
 
 /// REQ-0089: 要求のヘッダの読み取りの期限の既定。
 pub const DEFAULT_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
@@ -386,6 +397,15 @@ fn acked_bytes(_sock: SockId) -> Option<u64> {
     None
 }
 
+/// ソケットへの書き込みの様子（`StallIo` が更新し、`ConnState` が読む）。
+#[derive(Default)]
+struct IoProgress {
+    /// 書いた応答のデータ（[`DATA_WRITE_BYTES`] 以上の書き込み）の累計。
+    written: AtomicU64,
+    /// 書き込みが `Pending` で、書き出せていないデータが残っている間は `true`。
+    blocked: AtomicBool,
+}
+
 /// 1 つの接続の、処理中の要求の数とアイドルの開始時刻（REQ-0089）、および
 /// 本文が poll されないまま待っている応答（h2。REQ-0096）。
 ///
@@ -397,7 +417,11 @@ fn acked_bytes(_sock: SockId) -> Option<u64> {
 struct ConnState {
     inner: Mutex<ConnInner>,
     changed: Notify,
-    sock: SockId,
+    /// 確認応答済みバイト数の取得（テストで差し替える）。
+    probe: Box<dyn Fn() -> Option<u64> + Send + Sync>,
+    /// 書き込みの様子。応答の本文を渡し終えた後も、書き出されていないデータが残って
+    /// いることがあるので、アイドルの判定が「書き出しが進んでいない」ことを確かめるのに使う。
+    io: Arc<IoProgress>,
     /// 応答の本文の待ち（`awaiting`）を数えるか。h2 だけ。HTTP/1.1 は、本文を
     /// 送れない間はソケットの書き込みが `Pending` になるので `StallIo` が測る。
     track_awaiting: AtomicBool,
@@ -406,6 +430,9 @@ struct ConnState {
 struct ConnInner {
     active: usize,
     idle_since: Instant,
+    /// アイドルが始まった（または延ばした）ときの `written` と確認応答済みバイト数。
+    idle_mark: u64,
+    idle_acked: Option<u64>,
     /// h2 で応答の本文を持つ要求（id 別）。値は「本文が送れる状態なのに poll
     /// されない」待ちの始まり。本文自身が `Pending` の間は `None`。
     bodies: HashMap<u64, Option<Instant>>,
@@ -430,10 +457,21 @@ fn stall_tick(timeout: Duration) -> Duration {
 
 impl ConnState {
     fn new(started: Instant, sock: SockId) -> Arc<Self> {
+        Self::with_probe(started, Box::new(move || acked_bytes(sock)))
+    }
+
+    fn with_probe(
+        started: Instant,
+        probe: Box<dyn Fn() -> Option<u64> + Send + Sync>,
+    ) -> Arc<Self> {
         Arc::new(Self {
+            probe,
+            io: Arc::new(IoProgress::default()),
             inner: Mutex::new(ConnInner {
                 active: 0,
                 idle_since: started,
+                idle_mark: 0,
+                idle_acked: None,
                 bodies: HashMap::new(),
                 next_id: 0,
                 stall: StallPeriod {
@@ -443,7 +481,6 @@ impl ConnState {
                 },
             }),
             changed: Notify::new(),
-            sock,
             track_awaiting: AtomicBool::new(false),
         })
     }
@@ -456,6 +493,43 @@ impl ConnState {
     fn begin(self: &Arc<Self>) -> ActiveRequest {
         self.lock().active += 1;
         ActiveRequest(Arc::clone(self))
+    }
+
+    /// 接続の確立（TLS のハンドシェイク）が済んだ。ここまでの書き込みは
+    /// アイドルの間の進捗に数えない。
+    fn mark_idle(&self) {
+        let written = self.io.written.load(Ordering::Relaxed);
+        let acked = (self.probe)();
+        let mut inner = self.lock();
+        inner.idle_mark = written;
+        inner.idle_acked = acked;
+    }
+
+    /// アイドルの期限に達したとき、応答のデータの書き出しがまだ進んでいれば、
+    /// アイドルを測り直して `true`。本文を渡し終えた（`Body` が捨てられた）後も、
+    /// hyper の書き込みバッファや h2 の送信の待ち行列に未送信のデータが残るため、
+    /// それを「アイドル」として切らないための確認。進んだとみなすのは、応答の
+    /// データの書き込みが増えたとき、または書き込みが待ちのまま（未送信のデータが
+    /// ある）で TCP の確認応答が進んだとき（遅い読み手は、送信バッファの空きが
+    /// 戻るまで書き込みが進まない）。制御フレームだけでは進んだとみなさない。
+    fn extend_idle_if_writing(&self) -> bool {
+        let written = self.io.written.load(Ordering::Relaxed);
+        let blocked = self.io.blocked.load(Ordering::Relaxed);
+        let mut inner = self.lock();
+        if inner.active != 0 {
+            return false;
+        }
+        let acked = if blocked { (self.probe)() } else { None };
+        let wrote = written >= inner.idle_mark.saturating_add(MIN_PROGRESS_BYTES);
+        let acked_up = matches!((inner.idle_acked, acked),
+            (Some(before), Some(after)) if after >= before.saturating_add(MIN_PROGRESS_BYTES));
+        if wrote || acked_up {
+            inner.idle_since = Instant::now();
+            inner.idle_mark = written;
+            inner.idle_acked = acked.or(inner.idle_acked);
+            return true;
+        }
+        false
     }
 
     /// アイドルが始まった時刻。処理中の要求があれば `None`。
@@ -530,9 +604,11 @@ impl ConnState {
         let now = Instant::now();
         if !inner.stall.sampled {
             if now >= earliest + stall_tick(timeout) {
+                // 測る窓は、控えを取った今から期限まで（待ちの始まりからではない。
+                // 控えを取るのが遅れても、窓が短くならないように）
                 inner.stall = StallPeriod {
-                    start: earliest,
-                    acked: acked_bytes(self.sock),
+                    start: now,
+                    acked: (self.probe)(),
                     sampled: true,
                 };
             }
@@ -541,7 +617,11 @@ impl ConnState {
         if now < inner.stall.start + timeout {
             return false;
         }
-        match (inner.stall.acked, acked_bytes(self.sock)) {
+        // 1 つの待ちを測り直し続けられる長さには上限がある
+        if now.duration_since(earliest) >= timeout * STALL_REARM_LIMIT {
+            return true;
+        }
+        match (inner.stall.acked, (self.probe)()) {
             (Some(before), Some(after)) if after >= before.saturating_add(MIN_PROGRESS_BYTES) => {
                 inner.stall.start = now;
                 inner.stall.acked = Some(after);
@@ -561,6 +641,8 @@ impl Drop for ActiveRequest {
             inner.active -= 1;
             if inner.active == 0 {
                 inner.idle_since = Instant::now();
+                inner.idle_mark = self.0.io.written.load(Ordering::Relaxed);
+                inner.idle_acked = (self.0.probe)();
             }
         }
         self.0.changed.notify_one();
@@ -692,10 +774,12 @@ struct StallIo<T> {
     sock: SockId,
     /// 測り始めたときの確認応答済みバイト数。
     acked: Option<u64>,
+    /// 書き込みの様子の記録先（`ConnState::io`）。
+    io: Arc<IoProgress>,
 }
 
 impl<T> StallIo<T> {
-    fn new(inner: T, timeout: Duration, sock: SockId) -> Self {
+    fn new(inner: T, timeout: Duration, sock: SockId, io: Arc<IoProgress>) -> Self {
         Self {
             inner,
             timeout,
@@ -703,6 +787,15 @@ impl<T> StallIo<T> {
             armed: false,
             sock,
             acked: None,
+            io,
+        }
+    }
+
+    fn record_write(&self, poll: &Poll<std::io::Result<usize>>) {
+        if let Poll::Ready(Ok(n)) = poll {
+            if *n >= DATA_WRITE_BYTES {
+                self.io.written.fetch_add(*n as u64, Ordering::Relaxed);
+            }
         }
     }
 
@@ -713,6 +806,7 @@ impl<T> StallIo<T> {
     ) -> Poll<std::io::Result<R>> {
         match poll {
             Poll::Pending => {
+                self.io.blocked.store(true, Ordering::Relaxed);
                 if !self.armed {
                     self.armed = true;
                     self.sleep.as_mut().reset(Instant::now() + self.timeout);
@@ -731,6 +825,7 @@ impl<T> StallIo<T> {
                         }
                     }
                     self.armed = false;
+                    self.io.blocked.store(false, Ordering::Relaxed);
                     return Poll::Ready(Err(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
                         "応答の書き込みが進みませんでした",
@@ -739,6 +834,7 @@ impl<T> StallIo<T> {
             }
             ready => {
                 self.armed = false;
+                self.io.blocked.store(false, Ordering::Relaxed);
                 ready
             }
         }
@@ -762,6 +858,7 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for StallIo<T> {
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
         let poll = Pin::new(&mut self.inner).poll_write(cx, buf);
+        self.record_write(&poll);
         self.watch(cx, poll)
     }
 
@@ -771,6 +868,7 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for StallIo<T> {
         bufs: &[std::io::IoSlice<'_>],
     ) -> Poll<std::io::Result<usize>> {
         let poll = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+        self.record_write(&poll);
         self.watch(cx, poll)
     }
 
@@ -826,7 +924,7 @@ async fn serve_connection(
         }
     });
 
-    let stream = StallIo::new(stream, limits.io_stall_timeout, sock);
+    let stream = StallIo::new(stream, limits.io_stall_timeout, sock, Arc::clone(&state.io));
     let result = match tls {
         None => {
             // 何も送らない接続も、hyper の期限（接続を受けた時点から数える）で切れる。
@@ -841,6 +939,7 @@ async fn serve_connection(
             };
             // TLS では ALPN で版が決まる。平文の待ち受けは HTTP/1.1 のみ
             // （先頭の読み取りで版を判別する方式は、判別の段階が hyper の期限の外になる）。
+            state.mark_idle();
             let h2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2");
             let idle = limits.header_read_timeout;
             if h2 {
@@ -911,6 +1010,14 @@ where
             () = sleep_until_or_never(idle_deadline) => {
                 // 行き違いに要求が始まっていないか、確かめ直す
                 let Some(since) = state.idle_since() else { continue };
+                let due = match shutdown_at {
+                    None => since + idle,
+                    Some(at) => since.max(at) + grace,
+                };
+                if Instant::now() >= due && state.extend_idle_if_writing() {
+                    // 本文を渡し終えた後も、応答のデータの書き出しが進んでいる
+                    continue;
+                }
                 match shutdown_at {
                     None if since.elapsed() >= idle => {
                         shutdown_at = Some(Instant::now());
@@ -1078,8 +1185,16 @@ mod tests {
 
     #[cfg(unix)]
     fn spawn_fake_conn(idle: Duration) -> FakeConn {
+        spawn_fake_conn_with(idle, Box::new(|| None))
+    }
+
+    #[cfg(unix)]
+    fn spawn_fake_conn_with(
+        idle: Duration,
+        probe: Box<dyn Fn() -> Option<u64> + Send + Sync>,
+    ) -> FakeConn {
         use std::sync::atomic::{AtomicBool, Ordering};
-        let state = ConnState::new(Instant::now(), -1);
+        let state = ConnState::with_probe(Instant::now(), probe);
         let shutdown_called = Arc::new(AtomicBool::new(false));
         let completed = Arc::new(AtomicBool::new(false));
         let (finish, finished) = tokio::sync::oneshot::channel::<()>();
@@ -1183,5 +1298,153 @@ mod tests {
         }
         assert!(after >= before + 1_000_000, "{before} -> {after}");
         assert!(after < before + 2_000_000, "{before} -> {after}");
+    }
+
+    /// 本文の待ちの測定の検証。応答の本文（1 本）を模した動きと、確認応答済み
+    /// バイト数（`growth_per_ms` バイト/ミリ秒で増える）を与えた `drive_with_idle_limit`
+    /// を `run` の間動かし、接続が打ち切られたか（打ち切られたなら、その時刻）を返す。
+    /// 本文は `offset` の後に始まり、データを渡してから `wait` 後に poll される
+    /// ことを繰り返す（`wait` が `None` なら、渡したきり poll されない）。
+    #[cfg(unix)]
+    async fn stall_scenario(
+        offset: Duration,
+        wait: Option<Duration>,
+        growth_per_ms: u64,
+        run: Duration,
+    ) -> Option<Duration> {
+        let t0 = Instant::now();
+        let state = ConnState::with_probe(
+            t0,
+            Box::new(move || Some(t0.elapsed().as_millis() as u64 * growth_per_ms)),
+        );
+        let driver = {
+            let state = Arc::clone(&state);
+            tokio::spawn(async move {
+                let conn = std::future::pending::<hyper::Result<()>>();
+                drive_with_idle_limit(
+                    conn,
+                    &state,
+                    Duration::from_secs(3600),
+                    Duration::from_secs(1),
+                    |_conn| {},
+                )
+                .await
+            })
+        };
+        let body = {
+            let state = Arc::clone(&state);
+            tokio::spawn(async move {
+                tokio::time::sleep(offset).await;
+                let _active = state.begin();
+                let id = state.register_body();
+                state.body_polled(id);
+                loop {
+                    state.body_yielded(id);
+                    match wait {
+                        Some(wait) => tokio::time::sleep(wait).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                    state.body_polled(id);
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+        };
+        let cut = tokio::time::timeout(run, driver).await.ok().map(|result| {
+            assert!(result.unwrap().is_err());
+            t0.elapsed()
+        });
+        body.abort();
+        cut
+    }
+
+    /// REQ-0096: 渡したデータの待ちが期限を何度もまたいでも、TCP が進んでいる間は、
+    /// 待ちの始まりと確認の時刻の位相によらず打ち切らない。
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn progressing_stream_waits_are_not_cut_whatever_the_phase() {
+        for wait in [300, 900, 1500, 2700, 3400, 4300] {
+            for offset in (0..20).map(|i| i * 53) {
+                let cut = stall_scenario(
+                    Duration::from_millis(offset),
+                    Some(Duration::from_millis(wait)),
+                    8,
+                    Duration::from_secs(25),
+                )
+                .await;
+                assert!(cut.is_none(), "wait={wait}ms offset={offset}ms: {cut:?}");
+            }
+        }
+    }
+
+    /// REQ-0096: TCP も進まない待ちは、位相によらず期限（1 秒）の少し後までに打ち切る。
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn stalled_stream_wait_is_cut_after_the_timeout_whatever_the_phase() {
+        for offset in [0, 130, 370, 730] {
+            let cut = stall_scenario(
+                Duration::from_millis(offset),
+                None,
+                0,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap_or_else(|| panic!("offset={offset}ms: 打ち切られなかった"));
+            let waited = cut - Duration::from_millis(offset);
+            assert!(waited >= Duration::from_millis(900), "{waited:?}");
+            assert!(waited <= Duration::from_millis(1500), "{waited:?}");
+        }
+    }
+
+    /// REQ-0096: 接続全体の TCP が（他のストリームの転送で）進んでいても、1 つの
+    /// 待ちを測り直し続けられるのは期限の 10 倍まで。
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn stalled_stream_wait_cannot_hide_behind_other_traffic_forever() {
+        let cut = stall_scenario(Duration::ZERO, None, 19, Duration::from_secs(30))
+            .await
+            .expect("他の転送の陰に隠れた待ちが打ち切られなかった");
+        assert!(cut >= Duration::from_secs(9), "{cut:?}");
+        assert!(cut <= Duration::from_secs(12), "{cut:?}");
+    }
+
+    /// REQ-0089: 本文を渡し終えた後でも、応答のデータの書き出しが進んでいる間は
+    /// アイドルとして切らない。書き出しが止まれば、通常どおり閉じる。
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn connection_still_writing_after_the_body_ended_is_not_idle() {
+        use std::sync::atomic::Ordering;
+        let fake = spawn_fake_conn(Duration::from_secs(10));
+        // 応答を返し終えた（本文は捨てられた）直後から、書き出しだけが続く
+        drop(fake.state.begin());
+        for _ in 0..10 {
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            fake.state.io.written.fetch_add(8192, Ordering::Relaxed);
+        }
+        assert!(!fake.driver.is_finished(), "書き出し中の接続を切った");
+        assert!(!fake.shutdown_called.load(Ordering::SeqCst));
+        // 制御フレームだけ（小さい書き込みは数えない）では延びない
+        fake.driver.await.unwrap().unwrap();
+        assert!(fake.shutdown_called.load(Ordering::SeqCst));
+    }
+
+    /// REQ-0089: 書き込みが待ちのまま（未送信のデータがある）で TCP の確認応答が
+    /// 進んでいる間はアイドルとして切らない。書き込みが待ちでなければ、確認応答が
+    /// 進んでいても（相手が PING などを送り続けているだけでも）延ばさない。
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn idle_is_extended_only_while_blocked_writes_are_being_acked() {
+        use std::sync::atomic::Ordering;
+        for blocked in [true, false] {
+            let t0 = Instant::now();
+            let fake = spawn_fake_conn_with(
+                Duration::from_secs(10),
+                Box::new(move || Some(t0.elapsed().as_millis() as u64 * 10)),
+            );
+            drop(fake.state.begin());
+            fake.state.io.blocked.store(blocked, Ordering::Relaxed);
+            tokio::time::sleep(Duration::from_secs(40)).await;
+            assert_eq!(!fake.driver.is_finished(), blocked, "blocked={blocked}");
+            fake.driver.abort();
+        }
     }
 }
