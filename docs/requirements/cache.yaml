@@ -342,7 +342,7 @@ requirements:
     terms: [blob, 上流レジストリ]
     tags: [cache, security]
     rationale:
-      why: 取得の同時実行数に上限が無いと、異なるダイジェストの取得を大量に要求されるだけで、上流への接続・一時ファイル・保存領域の書き込みが際限なく増え、同居する他のサービスと他の利用者の取得を妨げる。同じダイジェストへの同時の要求は 1 回の取得にまとめられる（単一の取得）ため、この上限が数えるのは、異なるダイジェストの上流への取得である。超えた取得は失敗させず空きを待たせるので、正当な利用（多数のレイヤーを並行して取得する配備）は遅くなるだけで失敗しない。保存せず中継する場合（REQ-0092）は、クライアントが受信を終える（または接続を閉じる）まで取得の枠を持ち続ける（中継の本文を送り終えるまで上流からの取得が続くため）。本文を読まない接続が枠を占め続ける長さは、書き込みが止まった接続を打ち切る期限（REQ-0096）と、送信元ごとの接続数の上限（REQ-0097）で抑える（この要求は独自の期限を持たない）。上流が応答や本文の送信を止めた場合は、上流との通信の読み取りの期限（REQ-0090）で取得が打ち切られて枠が空き、枠待ちの取得が進む。待っている間に利用者が接続を閉じた場合は、待ちをやめるだけで、空きは減らさない（取得の枠は、取得を始めた時にだけ使う）。32 件は、docker や containerd の既定の並行取得数（数件）に十分な余裕を持たせ、かつ同時に開く上流接続と一時ファイルを小さく保てる値として運用者が承認した。固定値とするのは、上限の調整が必要になる配備は想定せず、設定項目を増やすと誤設定の余地が増えるため
+      why: 取得の同時実行数に上限が無いと、異なるダイジェストの取得を大量に要求されるだけで、上流への接続・一時ファイル・保存領域の書き込みが際限なく増え、同居する他のサービスと他の利用者の取得を妨げる。同じダイジェストへの同時の要求は 1 回の取得にまとめられる（単一の取得）ため、この上限が数えるのは、異なるダイジェストの上流への取得である。超えた取得は失敗させず空きを待たせるので、正当な利用（多数のレイヤーを並行して取得する配備）は遅くなるだけで失敗しない。保存せず中継する場合（REQ-0092）は、クライアントが受信を終える（または接続を閉じる）まで取得の枠を持ち続ける（中継の本文を送り終えるまで上流からの取得が続くため）。本文を読まない接続が枠を占め続ける長さは、書き込みが止まった接続を打ち切る期限（REQ-0096）と、送信元ごとの接続数の上限（REQ-0097）で抑える（この要求は独自の期限を持たない）。上流が応答や本文の送信を止めた場合は、上流との通信の読み取りの期限（REQ-0090）で取得が打ち切られて枠が空き、枠待ちの取得が進む。待っている間に利用者が接続を閉じた場合は、待ちをやめるだけで、空きは減らさない（取得の枠は、取得を始めた時にだけ使う）。保存せず中継している間（REQ-0092）は、同じダイジェストの後続の要求を、先の中継が終わる（クライアントが受信を終える、接続を閉じる、上流が失敗する、ダイジェストが一致しない、のいずれか）まで待たせ、終わった後に、保存済みかの確認と空きの判定を最初からやり直させる（複数の待ち手の間では、通常の単一の取得が再び働き、1 件が先に進んで残りは待つ）。これは、共有のバッファを持たずに、同じダイジェストの上流からの取得を 1 本に保つための方式で、待っている要求はバッファも枠も持たない（待っている間に利用者が接続を閉じれば、何も起こさず待ちをやめる）。待ち時間には独自の上限を設けない。待っているクライアントの接続は、既存の待ち受けの制限（REQ-0089 / REQ-0096 / REQ-0097）で抑える。先の中継が遅いと、同じダイジェストの後続の要求も遅れる。これは、運用者が、共有のバッファによる複数のクライアントへの同時の配信（メモリの消費と他のクライアントの切断の危険を持つ）より、この待ちを選んだ受け入れ済みの代償である。32 件は、docker や containerd の既定の並行取得数（数件）に十分な余裕を持たせ、かつ同時に開く上流接続と一時ファイルを小さく保てる値として運用者が承認した。固定値とするのは、上限の調整が必要になる配備は想定せず、設定項目を増やすと誤設定の余地が増えるため
       source: 2026-12-21 運用者の承認（セキュリティ監査の対応）
       decided_at: 2026-12-21
       alternatives_rejected:
@@ -363,5 +363,17 @@ requirements:
         ref: tests/cache.rs::concurrent_requests_for_the_same_blob_use_one_upstream_fetch_and_one_slot
       - kind: server-test
         ref: tests/cache.rs::stalled_upstream_releases_the_fetch_slot_within_the_read_timeout
+      - kind: server-test
+        ref: tests/cache.rs::concurrent_relay_requests_for_the_same_blob_wait_for_the_first_to_finish
+      - kind: server-test
+        ref: tests/cache.rs::waiters_recheck_storage_and_free_space_after_the_relay_finishes
+      - kind: server-test
+        ref: tests/cache.rs::a_waiting_relay_request_that_disconnects_has_no_side_effects
+      - kind: server-test
+        ref: tests/cache.rs::a_waiter_proceeds_when_the_leader_client_disconnects_mid_stream
+      - kind: server-test
+        ref: tests/cache.rs::a_waiter_proceeds_when_the_leader_fails_the_digest_check
+      - kind: server-test
+        ref: tests/cache.rs::a_head_request_waits_for_the_relay_in_progress
       - kind: test
         ref: tests/cache.rs::blob_fetch_limit_is_fixed_at_32_by_default

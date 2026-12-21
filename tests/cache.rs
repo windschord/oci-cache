@@ -5218,3 +5218,276 @@ async fn client_disconnect_removes_the_temp_file_immediately() {
     assert!(removed, "接続を閉じた後も一時ファイルが残っている");
     assert!(!stored_blob_file(dir.path(), &blob).exists());
 }
+
+// ---------------------------------------------------------------------------
+// REQ-0091 / REQ-0092: 中継の間、同じ blob への後続の要求は先の要求が終わるまで待つ。
+// 待っている要求は何も確保しない。終わった後は、保存済みかの確認と空きの判定をやり直す。
+// 本文や応答を待つ箇所は、退行した時にハングせず失敗するよう、必ず期限を付ける。
+// ---------------------------------------------------------------------------
+
+const RELAY_TEST_LIMIT: Duration = Duration::from_secs(5);
+
+async fn held_request(
+    app: &axum::Router,
+    method: axum::http::Method,
+    uri: &str,
+) -> axum::response::Response {
+    tokio::time::timeout(
+        RELAY_TEST_LIMIT,
+        app.clone().oneshot(
+            axum::http::Request::builder()
+                .method(method)
+                .uri(uri)
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        ),
+    )
+    .await
+    .expect("応答が返らない（待ちが解けていない）")
+    .unwrap()
+}
+
+/// 本文を最後まで読む。異常終了（ダイジェスト不一致など）なら `Err`。
+async fn read_held_body(response: axum::response::Response) -> Result<Vec<u8>, ()> {
+    use futures_util::StreamExt;
+    let mut body = Box::pin(response.into_body().into_data_stream());
+    let mut received = Vec::new();
+    loop {
+        match tokio::time::timeout(RELAY_TEST_LIMIT, body.next())
+            .await
+            .expect("本文が読み終わらない")
+        {
+            Some(Ok(chunk)) => received.extend_from_slice(&chunk),
+            Some(Err(_)) => return Err(()),
+            None => return Ok(received),
+        }
+    }
+}
+
+fn spawn_held_get(app: &axum::Router, uri: &str) -> tokio::task::JoinHandle<Result<Vec<u8>, ()>> {
+    let (app, uri) = (app.clone(), uri.to_string());
+    tokio::spawn(async move {
+        let response = held_request(&app, axum::http::Method::GET, &uri).await;
+        read_held_body(response).await
+    })
+}
+
+async fn finishes_within(
+    task: tokio::task::JoinHandle<Result<Vec<u8>, ()>>,
+) -> Result<Vec<u8>, ()> {
+    tokio::time::timeout(RELAY_TEST_LIMIT, task)
+        .await
+        .expect("待っていた要求が、先の要求の終了後も進まない")
+        .unwrap()
+}
+
+/// 中継の途中（先頭を 1 回読んだだけ）の要求を作る。
+async fn leader_in_the_middle_of_a_relay(
+    app: &axum::Router,
+    uri: &str,
+) -> std::pin::Pin<Box<axum::body::BodyDataStream>> {
+    use futures_util::StreamExt;
+    let response = held_request(app, axum::http::Method::GET, uri).await;
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let mut body = Box::pin(response.into_body().into_data_stream());
+    let _ = tokio::time::timeout(RELAY_TEST_LIMIT, body.next()).await;
+    body
+}
+
+/// 先の要求が終わるまで、同じ blob の後続の要求は上流へ取りに行かない。終わった後に初めて
+/// 進み、検証済みの全体を受け取る（上流への取得は常に 1 本ずつ）。
+#[tokio::test]
+async fn concurrent_relay_requests_for_the_same_blob_wait_for_the_first_to_finish() {
+    let blob = vec![9u8; 256 * 1024];
+    let upstream = serving_upstream(&server_manifest(), &blob).await;
+    let dir = tempdir().unwrap();
+    let free = free_space(0);
+    let app = build_router_shared(free_space_state(dir.path(), &upstream.uri(), &free));
+    let uri = blob_uri(&blob);
+
+    let leader = held_request(&app, axum::http::Method::GET, &uri).await;
+    let waiter = spawn_held_get(&app, &uri);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(!waiter.is_finished(), "先の中継が終わる前に後続が進んだ");
+    assert_eq!(
+        blob_requests_to(&upstream, &blob).await,
+        1,
+        "先の中継の間に、後続が上流へ取りに行った（同時に 2 本）"
+    );
+
+    assert_eq!(read_held_body(leader).await, Ok(blob.clone()));
+    assert_eq!(finishes_within(waiter).await, Ok(blob.clone()));
+    assert_eq!(
+        blob_requests_to(&upstream, &blob).await,
+        2,
+        "後続は先の終了後に、改めて上流から取得する（中継のまま）"
+    );
+    assert!(!stored_blob_file(dir.path(), &blob).exists());
+}
+
+/// 先の中継が終わった時に空きが回復していれば、待っていた要求が保存し、さらに待っていた
+/// 要求と以降の要求は、保存済みの内容を（上流へ問い合わせずに）受け取る。
+#[tokio::test]
+async fn waiters_recheck_storage_and_free_space_after_the_relay_finishes() {
+    let blob = vec![5u8; 256 * 1024];
+    let upstream = serving_upstream(&server_manifest(), &blob).await;
+    let dir = tempdir().unwrap();
+    let free = free_space(0);
+    let app = build_router_shared(free_space_state(dir.path(), &upstream.uri(), &free));
+    let uri = blob_uri(&blob);
+
+    let leader = held_request(&app, axum::http::Method::GET, &uri).await;
+    let first_waiter = spawn_held_get(&app, &uri);
+    let second_waiter = spawn_held_get(&app, &uri);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(blob_requests_to(&upstream, &blob).await, 1);
+
+    set_free_space(&free, GIB + blob.len() as u64 + 1024 * 1024);
+    assert_eq!(read_held_body(leader).await, Ok(blob.clone()));
+    assert_eq!(finishes_within(first_waiter).await, Ok(blob.clone()));
+    assert_eq!(finishes_within(second_waiter).await, Ok(blob.clone()));
+    assert!(
+        stored_blob_file(dir.path(), &blob).exists(),
+        "空きが回復した後の要求が保存していない"
+    );
+    assert_eq!(
+        blob_requests_to(&upstream, &blob).await,
+        2,
+        "さらに待っていた要求は、保存済みの内容を受け取るので、上流へ取りに行かない"
+    );
+
+    let (status, _, body) = server_get(&app, &uri).await;
+    assert_eq!((status, body), (axum::http::StatusCode::OK, blob.clone()));
+    assert_eq!(blob_requests_to(&upstream, &blob).await, 2);
+}
+
+/// 待っている間に接続を閉じた要求は、何も確保していないので何も減らさず、上流へも取りに行かない。
+/// 先の中継と、その後の要求には影響しない。
+#[tokio::test]
+async fn a_waiting_relay_request_that_disconnects_has_no_side_effects() {
+    let blob = vec![3u8; 256 * 1024];
+    let other = b"another blob that needs the only slot".to_vec();
+    let upstream = serving_upstream(&server_manifest(), &blob).await;
+    mount_blob(&upstream, &other).await;
+    let dir = tempdir().unwrap();
+    let free = free_space(0);
+    let state = Arc::new(
+        AppState::new(routing_to(&upstream.uri()), dir.path())
+            .with_storage_capacity(10 * GIB)
+            .with_free_space_provider_for_test({
+                let free = Arc::clone(&free);
+                Arc::new(move |_| Ok(free.load(std::sync::atomic::Ordering::SeqCst)))
+            })
+            .with_blob_fetch_limit_for_test(1),
+    );
+    let app = build_router_shared(state);
+    let uri = blob_uri(&blob);
+
+    let leader = held_request(&app, axum::http::Method::GET, &uri).await;
+    let waiter = spawn_held_get(&app, &uri);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    waiter.abort();
+    let _ = waiter.await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        blob_requests_to(&upstream, &blob).await,
+        1,
+        "待っていた要求が、接続を閉じても上流へ取りに行っている"
+    );
+
+    // 取得の枠（1 件）は先の中継のまま。待っていた要求が減らしていない（足してもいない）。
+    let other_waiter = spawn_held_get(&app, &blob_uri(&other));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !other_waiter.is_finished(),
+        "待っていた要求が枠を手放させた"
+    );
+
+    assert_eq!(read_held_body(leader).await, Ok(blob.clone()));
+    assert_eq!(finishes_within(other_waiter).await, Ok(other));
+    let (status, _, body) = server_get(&app, &uri).await;
+    assert_eq!((status, body), (axum::http::StatusCode::OK, blob.clone()));
+    assert_eq!(blob_requests_to(&upstream, &blob).await, 2);
+}
+
+/// 先の要求のクライアントが、本文の途中で接続を閉じても、待っていた要求は進む。
+#[tokio::test]
+async fn a_waiter_proceeds_when_the_leader_client_disconnects_mid_stream() {
+    let blob = vec![8u8; 1024 * 1024];
+    let upstream = serving_upstream(&server_manifest(), &blob).await;
+    let dir = tempdir().unwrap();
+    let free = free_space(0);
+    let app = build_router_shared(free_space_state(dir.path(), &upstream.uri(), &free));
+    let uri = blob_uri(&blob);
+
+    let leader = leader_in_the_middle_of_a_relay(&app, &uri).await;
+    let waiter = spawn_held_get(&app, &uri);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!waiter.is_finished());
+
+    drop(leader);
+    assert_eq!(finishes_within(waiter).await, Ok(blob.clone()));
+    assert_eq!(blob_requests_to(&upstream, &blob).await, 2);
+}
+
+/// 先の要求の上流の内容がダイジェストと一致せず異常終了しても、待っていた要求は進む
+/// （ハングも、成功としての完結もしない）。
+#[tokio::test]
+async fn a_waiter_proceeds_when_the_leader_fails_the_digest_check() {
+    let genuine = b"the content that the digest was computed from".to_vec();
+    let tampered = b"the content that the upstream sent instead!!!".to_vec();
+    let upstream = serving_upstream(&server_manifest(), b"seed").await;
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/v2/{SERVER_REPO}/blobs/{}",
+            digest_of(&genuine)
+        )))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(tampered))
+        .mount(&upstream)
+        .await;
+    let dir = tempdir().unwrap();
+    let free = free_space(0);
+    let app = build_router_shared(free_space_state(dir.path(), &upstream.uri(), &free));
+    let uri = blob_uri(&genuine);
+
+    let leader = held_request(&app, axum::http::Method::GET, &uri).await;
+    let waiter = spawn_held_get(&app, &uri);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!waiter.is_finished());
+
+    assert_eq!(read_held_body(leader).await, Err(()));
+    assert_eq!(finishes_within(waiter).await, Err(()));
+    assert_eq!(blob_requests_to(&upstream, &genuine).await, 2);
+    assert!(!stored_blob_file(dir.path(), &genuine).exists());
+}
+
+/// 中継の途中の blob への `HEAD` も、先の中継が終わるまで待ち、終わった後に応答する。
+#[tokio::test]
+async fn a_head_request_waits_for_the_relay_in_progress() {
+    let blob = vec![2u8; 256 * 1024];
+    let upstream = serving_upstream(&server_manifest(), &blob).await;
+    let dir = tempdir().unwrap();
+    let free = free_space(0);
+    let app = build_router_shared(free_space_state(dir.path(), &upstream.uri(), &free));
+    let uri = blob_uri(&blob);
+
+    let leader = held_request(&app, axum::http::Method::GET, &uri).await;
+    let head = tokio::spawn({
+        let (app, uri) = (app.clone(), uri.clone());
+        async move {
+            held_request(&app, axum::http::Method::HEAD, &uri)
+                .await
+                .status()
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(!head.is_finished(), "先の中継が終わる前に HEAD が進んだ");
+    assert_eq!(blob_requests_to(&upstream, &blob).await, 1);
+
+    assert_eq!(read_held_body(leader).await, Ok(blob.clone()));
+    let status = tokio::time::timeout(RELAY_TEST_LIMIT, head)
+        .await
+        .expect("HEAD が進まない")
+        .unwrap();
+    assert_eq!(status, axum::http::StatusCode::OK);
+}

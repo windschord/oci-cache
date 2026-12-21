@@ -974,9 +974,13 @@ async fn create_unique_tmp_file_with(
 /// 取りこぼす」競合を避ける。
 #[derive(Default)]
 struct InFlightEntry {
-    lock: tokio::sync::Mutex<()>,
+    /// 所有できる錠（`lock_owned`）にするため `Arc`。中継では、錠を中継の本文が
+    /// 破棄されるまで持ち続ける（`get_or_relay` を参照）。
+    lock: Arc<tokio::sync::Mutex<()>>,
     waiters: AtomicUsize,
 }
+
+type InFlightMap = Mutex<HashMap<String, Arc<InFlightEntry>>>;
 
 /// `acquire_in_flight` が返す予約。`Drop` で必ず1回だけ解放する。
 ///
@@ -986,17 +990,44 @@ struct InFlightEntry {
 /// パスを踏めないまま `waiters` が戻らず、そのダイジェストのエントリが
 /// 永遠に片付かなくなる（`in_flight` に残り続ける）。`Drop` はキャンセル
 /// されても必ず走るため、ここに解放処理を置く。
-struct InFlightReservation<'a, S> {
-    cache: &'a BlobCache<S>,
+///
+/// 予約表（`map`）は `Arc` で持つ。中継の本文（`'static` のストリーム）が予約を持って
+/// 呼び出しの外へ出るため、`BlobCache` への借用に頼れない。
+struct InFlightReservation {
+    map: Arc<InFlightMap>,
     digest: String,
     entry: Arc<InFlightEntry>,
 }
 
-impl<S> Drop for InFlightReservation<'_, S> {
+impl Drop for InFlightReservation {
     fn drop(&mut self) {
-        self.cache
-            .release_in_flight(&self.digest, Arc::clone(&self.entry));
+        release_in_flight(&self.map, &self.digest, &self.entry);
     }
+}
+
+fn release_in_flight(map: &InFlightMap, digest: &str, entry: &Arc<InFlightEntry>) {
+    let mut map = map.lock().unwrap();
+    if entry.waiters.fetch_sub(1, Ordering::SeqCst) == 1 {
+        // 自分が最後の待機者だった場合のみ削除する。削除する前に
+        // map の中身が自分の掴んでいたエントリと同じかを確かめるのは、
+        // このチェックの直前に別の呼び出しが数え終えて新しいエントリを
+        // 作り直していた場合、それを消してしまわないようにするため。
+        if let Some(current) = map.get(digest) {
+            if Arc::ptr_eq(current, entry) {
+                map.remove(digest);
+            }
+        }
+    }
+}
+
+/// 中継の間、同じダイジェストの後続の要求を待たせるための持ち物（REQ-0091）。
+/// 中継の本文（ストリーム）が持ち、破棄された時（読み終えた・接続が閉じた・上流の
+/// 失敗・ダイジェスト不一致・panic のいずれでも）に全てを手放す。
+/// 宣言順に破棄されるので、取得の枠、錠、予約の順に空く。
+struct RelayHold {
+    _slot: Option<OwnedSemaphorePermit>,
+    _lock: tokio::sync::OwnedMutexGuard<()>,
+    _reservation: InFlightReservation,
 }
 
 /// エラー応答の本文として読む量の上限（診断用。エラーの解釈に足りる大きさ）。
@@ -1113,7 +1144,7 @@ pub struct BlobCache<S> {
     /// 無ければ、未保存の同じ blob へ同時に来た要求がそれぞれ独立に上流へ
     /// 問い合わせてしまう（内容が壊れはしないが、帯域と要求回数制限を
     /// 無駄に消費する）。
-    in_flight: Mutex<HashMap<String, Arc<InFlightEntry>>>,
+    in_flight: Arc<InFlightMap>,
     /// 上流から同時に取得する blob の数の枠（REQ-0091）。`None` は無制限。
     /// 枠は、上流から取得している間だけ使う（待っている間は使わない）。
     fetch_slots: Option<Arc<Semaphore>>,
@@ -1163,13 +1194,14 @@ pub enum BlobSupply {
 /// 保存せずに上流から中継する blob。ストリームを最後まで読み終えた時にダイジェストが
 /// 検証され、一致しなければ最後の要素が `Err` になる。呼び出し側は、その `Err` を
 /// 受けて応答を異常終了させなければならない。ストリームを破棄すると上流からの
-/// 取得も止まり、取得の枠が空く。
+/// 取得も止まり、取得の枠と同じダイジェストの錠が空く。
 ///
 /// このストリームは、最後のチャンクを保留しない。範囲指定（REQ-0035）で切り出す場合に
 /// 上流の最後のチャンクを保留しても、範囲が手前に収まれば検証の前に送り切ってしまうため、
 /// 保留は呼び出し側が、送り出す側（切り出しの後）で [`withhold_last_chunk`] によって行う。
 ///
-/// 中継の間、取得の枠（REQ-0091）は、このストリームが破棄される（クライアントが
+/// 中継の間、取得の枠と同じダイジェストの錠（REQ-0091。同じ blob への後続の要求は、
+/// この錠で待たされる）は、このストリームが破棄される（クライアントが
 /// 受信を終える、または接続を閉じる）まで持ち続ける。本文を読まない接続が枠を占める
 /// 長さは、書き込みが止まった接続を打ち切る期限（REQ-0096）と、送信元ごとの接続数の
 /// 上限（REQ-0097）で抑える（この層には、独自の期限は無い）。
@@ -1233,9 +1265,9 @@ pub(crate) fn withhold_last_chunk(
 }
 
 /// [`withhold_last_chunk`] の実体。上流のストリーム（`source`）は、最後のチャンクを
-/// 送り終えた後も、この Stream が破棄されるまで持ち続ける。それが取得の枠（REQ-0091）の
-/// 持ち主で、最後のチャンクを送る前や、読み終えた時点で手放すと、本文を送り終える前に
-/// 枠が空いてしまう。読み終えた後の `source` は、もう一度は読まない（検証がやり直される）。
+/// 送り終えた後も、この Stream が破棄されるまで持ち続ける。それが取得の枠と同じダイジェストの
+/// 錠（REQ-0091。`RelayHold`）の持ち主で、最後のチャンクを送る前や、読み終えた時点で
+/// 手放すと、本文を送り終える前に枠が空き、待たせている後続の要求が動き出してしまう。読み終えた後の `source` は、もう一度は読まない（検証がやり直される）。
 struct WithholdLast {
     source: futures_util::stream::BoxStream<'static, std::io::Result<bytes::Bytes>>,
     held: Option<bytes::Bytes>,
@@ -1339,7 +1371,7 @@ impl<S> BlobCache<S> {
         Self {
             root: root.into(),
             source,
-            in_flight: Mutex::new(HashMap::new()),
+            in_flight: Arc::new(Mutex::new(HashMap::new())),
             fetch_slots: None,
             fetch_limit: None,
             free_space: Arc::new(filesystem_free_space),
@@ -1390,7 +1422,7 @@ impl<S> BlobCache<S> {
 
     /// ダイジェストごとの進行中ロックを予約する。返り値を drop すると
     /// （キャンセルされた場合を含め）必ず1回だけ解放される。
-    fn acquire_in_flight(&self, digest: &str) -> InFlightReservation<'_, S> {
+    fn acquire_in_flight(&self, digest: &str) -> InFlightReservation {
         let entry = {
             let mut map = self.in_flight.lock().unwrap();
             let entry = map.entry(digest.to_string()).or_default().clone();
@@ -1398,24 +1430,9 @@ impl<S> BlobCache<S> {
             entry
         };
         InFlightReservation {
-            cache: self,
+            map: Arc::clone(&self.in_flight),
             digest: digest.to_string(),
             entry,
-        }
-    }
-
-    fn release_in_flight(&self, digest: &str, entry: Arc<InFlightEntry>) {
-        let mut map = self.in_flight.lock().unwrap();
-        if entry.waiters.fetch_sub(1, Ordering::SeqCst) == 1 {
-            // 自分が最後の待機者だった場合のみ削除する。削除する前に
-            // map の中身が自分の掴んでいたエントリと同じかを確かめるのは、
-            // このチェックの直前に別の呼び出しが数え終えて新しいエントリを
-            // 作り直していた場合、それを消してしまわないようにするため。
-            if let Some(current) = map.get(digest) {
-                if Arc::ptr_eq(current, &entry) {
-                    map.remove(digest);
-                }
-            }
         }
     }
 
@@ -1511,8 +1528,9 @@ where
     /// 保存せず、上流から受け取る内容を中継する（REQ-0092）。
     ///
     /// `free_space_floor` は空き容量の下限（バイト）。判定は、保存を始める前に 1 回だけ行い、
-    /// 取得の途中では切り替えない。中継は、同じダイジェストへの要求ごとに上流から取得する
-    /// （保存しないので、まとめる相手がいない）。
+    /// 取得の途中では切り替えない。中継の間は、同じダイジェストの後続の要求を、中継が
+    /// 終わるまで待たせる（上流からの取得を 1 本に保つため。共有のバッファは持たない）。
+    /// 待たされた要求は、終わった後に保存済みかの確認と空きの判定をやり直す。
     pub async fn get_or_relay(
         &self,
         upstream: &Upstream,
@@ -1526,7 +1544,7 @@ where
         }
 
         let reservation = self.acquire_in_flight(digest);
-        let guard = reservation.entry.lock.lock().await;
+        let guard = Arc::clone(&reservation.entry.lock).lock_owned().await;
         if self.exists(&path).await? {
             return Ok(BlobSupply::Stored(path));
         }
@@ -1539,17 +1557,21 @@ where
         } = self.source.open(upstream, repository, digest).await?;
 
         let Some(mut space) = self.reserve_space(content_length, free_space_floor) else {
-            // 中継。保存しないので、同じダイジェストの待ち（取得の予約）を手放してから返す。
-            drop(guard);
-            drop(reservation);
-            // 枠は、中継が終わる（クライアントが受信を終えるか、接続を閉じて
-            // ストリームが破棄される）まで持つ（REQ-0091）。本文を読まない接続が枠を
-            // 占める長さは、書き込み停止の期限（REQ-0096）と送信元ごとの接続数の上限
-            // （REQ-0097）で抑える。最後のチャンクの保留は、範囲の切り出しの後に
-            // 呼び出し側が行う（`RelayedBlob` を参照）。
+            // 中継。取得の枠と、同じダイジェストの錠・予約は、中継が終わる（クライアントが
+            // 受信を終えるか、接続を閉じてストリームが破棄される）まで持つ（REQ-0091）。
+            // 同じダイジェストの後続の要求は、その間この錠で待ち、手放された後に、
+            // 保存済みかの確認と空きの判定を最初からやり直す。待つ側は何も確保しない
+            // （バッファも枠も持たない）。本文を読まない接続が占める長さは、書き込み停止の
+            // 期限（REQ-0096）と送信元ごとの接続数の上限（REQ-0097）で抑える。最後のチャンクの
+            // 保留は、範囲の切り出しの後に呼び出し側が行う（`RelayedBlob` を参照）。
+            let hold = RelayHold {
+                _slot: slot,
+                _lock: guard,
+                _reservation: reservation,
+            };
             let relayed = stream
                 .map(move |item| {
-                    let _held = &slot;
+                    let _held = &hold;
                     item
                 })
                 .boxed();
