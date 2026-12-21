@@ -12,7 +12,7 @@ use oci_client::secrets::RegistryAuth;
 use oci_client::{Reference, RegistryOperation};
 use tokio::io::{AsyncWrite, BufWriter};
 
-use crate::registry_auth::{self, BearerChallenge};
+use crate::registry_auth::{self, BearerChallenge, UpstreamTimeouts};
 use crate::routing::Upstream;
 
 #[derive(Debug, thiserror::Error)]
@@ -134,6 +134,8 @@ pub struct OciBlobSource {
     /// 初回確認時に済んでいるため、以降は `GET /v2/` への再問い合わせを
     /// 省略できる。
     auth_shapes: Mutex<HashMap<String, AuthShape>>,
+    /// REQ-0090: 上流との通信の期限。
+    timeouts: Option<UpstreamTimeouts>,
     /// 認証方式の確認（`GET /v2/`）専用のクライアント。設定済みの
     /// `Upstream.base_url` へ問い合わせるとはいえ、応答がリダイレクトを
     /// 返す場合に無条件で追従すると、悪意ある（または乗っ取られた）上流の
@@ -152,11 +154,31 @@ const ANONYMOUS_ACCESS_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 impl OciBlobSource {
     pub fn new() -> Self {
+        Self::with_timeouts(UpstreamTimeouts::default())
+    }
+
+    /// 上流との通信に期限を課さずに作る。仮想時計（`start_paused`）のテスト専用。
+    /// 仮想時計の下では、実際の I/O を待つ間にも時計が進むため、期限が
+    /// 即座に切れてしまう。
+    #[doc(hidden)]
+    pub fn without_timeouts() -> Self {
+        Self::build(None)
+    }
+
+    /// REQ-0090: 上流との通信の期限（接続・読み取り）を指定して作る。
+    /// 取得に使う `oci_client::Client` と、認証の確認・トークン取得の
+    /// クライアントの全てに同じ期限を課す。
+    pub fn with_timeouts(timeouts: UpstreamTimeouts) -> Self {
+        Self::build(Some(timeouts))
+    }
+
+    fn build(timeouts: Option<UpstreamTimeouts>) -> Self {
         Self {
             clients: Mutex::new(HashMap::new()),
             auth_shapes: Mutex::new(HashMap::new()),
-            probe_client: registry_auth::new_token_client(),
-            token_client: registry_auth::new_token_client(),
+            timeouts,
+            probe_client: registry_auth::new_token_client_with(timeouts),
+            token_client: registry_auth::new_token_client_with(timeouts),
         }
     }
 
@@ -173,6 +195,8 @@ impl OciBlobSource {
             None => {
                 let client = Client::new(ClientConfig {
                     protocol,
+                    connect_timeout: self.timeouts.map(|t| t.connect),
+                    read_timeout: self.timeouts.map(|t| t.read),
                     ..Default::default()
                 });
                 clients.insert(upstream.id.clone(), client.clone());

@@ -23,6 +23,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use crate::cache::{
     BlobFetchError, ManifestCache, ManifestFetchError, ManifestReference, OciBlobSource,
 };
+use crate::registry_auth::UpstreamTimeouts;
 use crate::routing::{
     HttpUpstreamProbe, InMemoryRoutingMemo, Router as UpstreamRouter, RoutingConfig, RoutingError,
 };
@@ -32,10 +33,11 @@ use oci_client::errors::{OciDistributionError, OciErrorCode};
 
 mod admin;
 pub mod admin_guard;
+pub mod fd_limit;
 mod tls;
 
 pub use admin::{build_admin_router, build_admin_router_with_sources};
-pub use tls::{serve, serve_tls_on};
+pub use tls::{serve, serve_tls_on, serve_with_limits, ListenerLimits};
 
 /// マニフェスト応答が本文の内容から計算したダイジェストを示すヘッダ
 /// （REQ-0032）。`ManifestResponse::digest` は `oci-client` が本文から計算
@@ -104,10 +106,19 @@ impl AppState {
     }
 
     pub fn try_new(config: RoutingConfig, root: impl Into<PathBuf>) -> Result<Self, StartupError> {
+        Self::try_new_with_timeouts(config, root, UpstreamTimeouts::default())
+    }
+
+    /// REQ-0090: 上流との通信の期限を指定して組み立てる。
+    pub fn try_new_with_timeouts(
+        config: RoutingConfig,
+        root: impl Into<PathBuf>,
+        timeouts: UpstreamTimeouts,
+    ) -> Result<Self, StartupError> {
         let root = root.into();
-        let probe = HttpUpstreamProbe::new(reqwest::Client::new());
+        let probe = HttpUpstreamProbe::with_timeouts(timeouts);
         // 上流ごとの認証状態は取得元が持つため、3つの取得経路で1つを共有する。
-        let source = Arc::new(OciBlobSource::new());
+        let source = Arc::new(OciBlobSource::with_timeouts(timeouts));
         let mut layout =
             crate::ui::new_layout(root.clone(), Arc::clone(&source)).map_err(|source| {
                 StartupError::Storage {
@@ -146,10 +157,14 @@ impl AppState {
     /// 経路を通るようにする）。保存領域の上限は、設定が無ければ REQ-0026 の
     /// 既定（全容量の 50 パーセント）のまま。
     pub fn from_config(config: &crate::config::Config) -> Result<Self, StartupError> {
-        let mut state = Self::try_new(config.routing.clone(), config.storage_path.clone())?
-            .with_tag_manifest_ttl(config.tag_manifest_ttl)
-            .with_refresh_cooldown(config.force_refresh_cooldown)
-            .with_max_manifest_size(config.max_manifest_size);
+        let mut state = Self::try_new_with_timeouts(
+            config.routing.clone(),
+            config.storage_path.clone(),
+            config.upstream_timeouts,
+        )?
+        .with_tag_manifest_ttl(config.tag_manifest_ttl)
+        .with_refresh_cooldown(config.force_refresh_cooldown)
+        .with_max_manifest_size(config.max_manifest_size);
         if let Some(capacity) = config.storage_capacity {
             state = state.with_storage_capacity(capacity);
         }

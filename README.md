@@ -195,6 +195,8 @@ PR では `.github/workflows/req-lint.yml` が同じ検査（`validate --strict`
 | `scripts/conformance.sh` | conformance スイートの実行。CI と手元で同じ手順を踏む |
 | `docs/verification/review.md` | 検証手段が `review` の要求（REQ-0050 / 0053 / 0055）の確認手順 |
 
+ログの量は環境変数 `RUST_LOG` で決まる（`tracing` の書式。例: `RUST_LOG=oci_cache=debug`）。未設定のときは `info` 以上を出す。
+
 CI は次のワークフローに分けてある。
 
 | ワークフロー | 見るもの |

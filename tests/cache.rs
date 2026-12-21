@@ -15,6 +15,7 @@ use oci_cache::cache::{
 };
 use oci_cache::routing::{RoutingConfig, Upstream, UpstreamCredentials};
 use oci_cache::server::{build_router_shared, AppState};
+use oci_cache::UpstreamTimeouts;
 use sha2::{Digest, Sha256};
 use tempfile::tempdir;
 use tower::ServiceExt;
@@ -762,7 +763,7 @@ async fn stale_response_not_served_when_manifest_fetch_itself_is_unauthorized() 
 
     let upstream = Upstream::new("docker.io", server.uri());
     let store_dir = tempdir().unwrap();
-    let cache = ManifestCache::new(store_dir.path(), OciBlobSource::new());
+    let cache = ManifestCache::new(store_dir.path(), OciBlobSource::without_timeouts());
     let reference = ManifestReference::Tag(tag.to_string());
 
     let first = cache.get(&upstream, repository, &reference).await.unwrap();
@@ -800,7 +801,7 @@ async fn expired_tag_manifest_triggers_revalidation() {
 
     let upstream = Upstream::new("docker.io", server.uri());
     let store_dir = tempdir().unwrap();
-    let cache = ManifestCache::new(store_dir.path(), OciBlobSource::new());
+    let cache = ManifestCache::new(store_dir.path(), OciBlobSource::without_timeouts());
     let reference = ManifestReference::Tag(tag.to_string());
 
     let first = cache.get(&upstream, repository, &reference).await.unwrap();
@@ -830,7 +831,7 @@ async fn stale_content_served_when_upstream_unreachable() {
 
     let upstream = Upstream::new("docker.io", server.uri());
     let store_dir = tempdir().unwrap();
-    let cache = ManifestCache::new(store_dir.path(), OciBlobSource::new());
+    let cache = ManifestCache::new(store_dir.path(), OciBlobSource::without_timeouts());
     let reference = ManifestReference::Tag(tag.to_string());
 
     let first = cache.get(&upstream, repository, &reference).await.unwrap();
@@ -947,7 +948,11 @@ async fn configured_ttl_overrides_default() {
     let upstream = Upstream::new("docker.io", server.uri());
     let store_dir = tempdir().unwrap();
     let custom_ttl = Duration::from_millis(50);
-    let cache = ManifestCache::with_tag_ttl(store_dir.path(), OciBlobSource::new(), custom_ttl);
+    let cache = ManifestCache::with_tag_ttl(
+        store_dir.path(),
+        OciBlobSource::without_timeouts(),
+        custom_ttl,
+    );
     let reference = ManifestReference::Tag(tag.to_string());
 
     let first = cache.get(&upstream, repository, &reference).await.unwrap();
@@ -2060,7 +2065,7 @@ async fn expired_tag_manifest_is_not_served_when_made_private_even_if_credential
     register_manifest(&server, repository, tag, &content).await;
     let anonymous = Upstream::new("docker.io", server.uri());
     let store_dir = tempdir().unwrap();
-    let cache = ManifestCache::new(store_dir.path(), OciBlobSource::new());
+    let cache = ManifestCache::new(store_dir.path(), OciBlobSource::without_timeouts());
     let reference = ManifestReference::Tag(tag.to_string());
     let first = cache.get(&anonymous, repository, &reference).await.unwrap();
     assert_eq!(first.content, content);
@@ -3091,6 +3096,197 @@ async fn flush_pending_writes_tag_state_before_shutdown() {
 
     let index = oci_cache::storage::AccessIndex::open(dir.path().join("index.redb")).unwrap();
     assert_eq!(index.load_tag_states().unwrap().len(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// REQ-0090: 上流との通信の期限
+// ---------------------------------------------------------------------------
+
+/// 短い読み取りの期限（1 秒）を課した状態で、サーバ（`build_router_shared`）を作る。
+/// 存在確認の待ち時間（`probe_timeout`）は長くして、読み取りの期限だけが効く
+/// ようにする。
+fn server_state_with_read_timeout(root: &std::path::Path, upstream_uri: &str) -> Arc<AppState> {
+    let config = RoutingConfig {
+        upstreams: vec![Upstream::new("docker.io", upstream_uri.to_string())],
+        probe_timeout: Duration::from_secs(60),
+        ..Default::default()
+    };
+    let timeouts = UpstreamTimeouts {
+        connect: Duration::from_secs(2),
+        read: Duration::from_secs(1),
+    };
+    Arc::new(AppState::try_new_with_timeouts(config, root, timeouts).unwrap())
+}
+
+/// REQ-0090: 上流が応答を返さないまま止まっても、読み取りの期限で取得を打ち切り
+/// 502 を返す（全体の期限は無く、止まっていなければ長い転送は続く）。打ち切った後は
+/// 同じダイジェストの取得を妨げない（ダイジェストごとのロックを解放する）。
+#[tokio::test]
+async fn stalled_upstream_blob_fetch_is_cut_off_by_read_timeout_and_does_not_block_retry() {
+    let manifest = server_manifest();
+    let blob = b"layer-bytes".to_vec();
+    let blob_uri = format!("/v2/{SERVER_REPO}/blobs/{}", digest_of(&blob));
+    let upstream = serving_upstream(&manifest, &blob).await;
+    let dir = tempdir().unwrap();
+    let app = build_router_shared(server_state_with_read_timeout(dir.path(), &upstream.uri()));
+
+    // blob の本体だけが、期限よりずっと長く応答しない
+    Mock::given(method("GET"))
+        .and(path(&blob_uri))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_secs(30))
+                .set_body_bytes(blob.clone()),
+        )
+        .with_priority(1)
+        .mount(&upstream)
+        .await;
+    let started = std::time::Instant::now();
+    let (status, _, _) = tokio::time::timeout(Duration::from_secs(15), server_get(&app, &blob_uri))
+        .await
+        .expect("読み取りの期限で打ち切られず、取得が止まったままになった");
+    assert_eq!(status, axum::http::StatusCode::BAD_GATEWAY);
+    assert!(started.elapsed() < Duration::from_secs(10));
+
+    // 上流が回復したら、同じダイジェストをすぐ取得できる（ロックが残っていない）
+    upstream.reset().await;
+    let upstream = {
+        // `reset` で応答が消えるので、通常の応答を戻す
+        Mock::given(method("GET"))
+            .and(path("/v2/"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&upstream)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/v2/{SERVER_REPO}/tags/list")))
+            .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+            .mount(&upstream)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(&blob_uri))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(blob.clone()))
+            .mount(&upstream)
+            .await;
+        upstream
+    };
+    let _keep = &upstream;
+    let (status, _, body) =
+        tokio::time::timeout(Duration::from_secs(10), server_get(&app, &blob_uri))
+            .await
+            .expect("打ち切り後の同じダイジェストの取得がロックで止まった");
+    assert_eq!((status, body), (axum::http::StatusCode::OK, blob));
+}
+
+/// REQ-0090: 接続は受けるが何も返さない上流（存在確認・認証方式の確認の段階）も、
+/// 読み取りの期限で打ち切る（存在確認全体の待ち時間 `probe_timeout` に先んじる）。
+#[tokio::test]
+async fn silent_upstream_is_cut_off_by_read_timeout_before_probe_timeout() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let uri = format!("http://{}", listener.local_addr().unwrap());
+    // 接続は受けて保持するだけで、一切応答しない
+    let held = tokio::spawn(async move {
+        let mut streams = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            streams.push(stream);
+        }
+    });
+    let dir = tempdir().unwrap();
+    let app = build_router_shared(server_state_with_read_timeout(dir.path(), &uri));
+
+    let blob_uri = format!("/v2/{SERVER_REPO}/blobs/{}", digest_of(b"anything"));
+    let started = std::time::Instant::now();
+    let (status, _, _) = tokio::time::timeout(Duration::from_secs(15), server_get(&app, &blob_uri))
+        .await
+        .expect("応答しない上流への問い合わせが打ち切られなかった");
+    assert_eq!(status, axum::http::StatusCode::BAD_GATEWAY);
+    assert!(started.elapsed() < Duration::from_secs(10));
+    held.abort();
+}
+
+/// REQ-0090: 上流が応答のヘッダを返した後、本文の途中で送るのを止めても、読み取りの
+/// 期限で取得を打ち切り 502 を返す。途中までの内容は blob として保存せず、
+/// ダイジェストごとのロックも残さないので、上流が回復したら同じダイジェストを取得できる。
+#[tokio::test]
+async fn upstream_that_stalls_mid_body_is_cut_off_without_storing_partial_blob() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let blob = vec![b'z'; 4096];
+    let digest = digest_of(&blob);
+    let blob_uri = format!("/v2/{SERVER_REPO}/blobs/{digest}");
+    let healthy = Arc::new(AtomicBool::new(false));
+
+    // 簡素な上流: `/v2/` には空の 200、blob には、回復するまで本文の途中で止まる応答を返す
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let uri = format!("http://{}", listener.local_addr().unwrap());
+    let server = {
+        let (blob, healthy, blob_uri) = (blob.clone(), healthy.clone(), blob_uri.clone());
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let (blob, healthy, blob_uri) = (blob.clone(), healthy.clone(), blob_uri.clone());
+                tokio::spawn(async move {
+                    let mut pending = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        while let Some(end) = pending.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let request = String::from_utf8_lossy(&pending[..end]).to_string();
+                            pending.drain(..end + 4);
+                            let target = request.split_whitespace().nth(1).unwrap_or("");
+                            if target == blob_uri {
+                                let header = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                                    blob.len()
+                                );
+                                let _ = stream.write_all(header.as_bytes()).await;
+                                if healthy.load(Ordering::SeqCst) {
+                                    let _ = stream.write_all(&blob).await;
+                                } else {
+                                    let _ = stream.write_all(&blob[..16]).await;
+                                    // 本文の途中で止まる（接続は閉じない）
+                                    std::future::pending::<()>().await;
+                                }
+                            } else {
+                                let _ = stream
+                                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                                    .await;
+                            }
+                        }
+                        match stream.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => pending.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                });
+            }
+        })
+    };
+
+    let dir = tempdir().unwrap();
+    let app = build_router_shared(server_state_with_read_timeout(dir.path(), &uri));
+    let started = std::time::Instant::now();
+    let (status, _, _) = tokio::time::timeout(Duration::from_secs(15), server_get(&app, &blob_uri))
+        .await
+        .expect("本文の途中で止まった上流の取得が打ち切られなかった");
+    assert_eq!(status, axum::http::StatusCode::BAD_GATEWAY);
+    assert!(started.elapsed() < Duration::from_secs(10));
+
+    // 途中までの内容は blob として保存されない
+    let stored = dir
+        .path()
+        .join("blobs/sha256")
+        .join(digest.trim_start_matches("sha256:"));
+    assert!(!stored.exists(), "途中までの blob が保存された");
+
+    // 上流が回復したら、同じダイジェストをすぐ取得できる（ロックが残っていない）
+    healthy.store(true, Ordering::SeqCst);
+    let (status, _, body) =
+        tokio::time::timeout(Duration::from_secs(10), server_get(&app, &blob_uri))
+            .await
+            .expect("打ち切り後の同じダイジェストの取得がロックで止まった");
+    assert_eq!((status, body), (axum::http::StatusCode::OK, blob));
+    // 保存先の見方が正しいこと（回復後は同じ場所に保存される）
+    assert!(stored.exists(), "保存先の確認が実際の配置と合っていない");
+    server.abort();
 }
 
 // ---------------------------------------------------------------------------
