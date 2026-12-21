@@ -248,3 +248,85 @@ requirements:
         ref: tests/cache.rs::tag_state_is_discarded_on_restart_when_upstream_base_url_changed
       - kind: test
         ref: tests/cache.rs::legacy_second_based_tag_state_is_ignored
+
+  - id: REQ-0087
+    title: マニフェストの大きさの上限
+    statement: 上流レジストリから受け取るマニフェストの大きさが上限（既定 4 MiB、設定で変更できる）を超える時、システムはそれを保存も中継もしてはならない。上限は、本文を主記憶へ読み込み終える前に（読み進めながら）判定しなければならない
+    type: constraint
+    status: active
+    priority: must
+    stories: [US-008]
+    depends_on: [REQ-0010, REQ-0029]
+    terms: [マニフェスト, 上流レジストリ]
+    tags: [cache, security]
+    rationale:
+      why: マニフェストは本文を丸ごと主記憶に載せて解釈するため、大きさに上限が無いと、巨大な本文を返す上流（または上流を装う経路）によって主記憶を使い切られ、他のすべての利用者の取得が止まる。レジストリの実装も 4 MiB 程度で拒否するので、正当なマニフェストを妨げない。上限を超えたものは、保存も中継もせず、上流の失敗として扱う（クライアントへは HTTP 502）。本文の大きさは、宣言された長さの確認に加え、読み進めながらも数えて打ち切る（宣言された長さを偽る応答や長さを持たない分割転送でも超えさせない）。保存済みの内容を読む側（参照の追跡・回収）も同じ上限を超えるものを読まず、上限の中でも入れ子の深い本文で解析の資源を使い切られないよう、必要な項目だけを型付きで解釈する。上限は運用者が設定で変えられる（[cache] max_manifest_size）
+      source: 2026-12-21 運用者の承認（セキュリティ監査の対応）
+      decided_at: 2026-12-21
+      alternatives_rejected:
+        - 上限を設けず取得した後で大きさを確認する方式（確認の前に主記憶を使い切られる）
+        - 上限を固定して設定で変えられなくする方式（大きな Image Index を扱う配備を妨げる）
+        - 上限を超えた本文を先頭だけ切り詰めて保存する方式（壊れた内容が保存され、ダイジェストとも一致しない）
+    measures:
+      - subject: cache.max_manifest_size
+        op: "=="
+        value: 4
+        unit: MiB
+    verification:
+      - kind: server-test
+        ref: tests/cache.rs::oversized_tag_manifest_is_neither_stored_nor_relayed
+      - kind: server-test
+        ref: tests/cache.rs::oversized_digest_manifest_is_neither_stored_nor_relayed
+      - kind: server-test
+        ref: tests/cache.rs::oversized_manifest_with_chunked_body_is_cut_off_while_reading
+      - kind: server-test
+        ref: tests/cache.rs::manifest_exactly_at_the_limit_is_stored_and_relayed
+      - kind: server-test
+        ref: tests/cache.rs::manifest_limit_from_the_config_file_is_applied_to_the_server
+      - kind: server-test
+        ref: tests/cache.rs::deeply_nested_manifest_is_relayed_as_bytes_without_crashing
+      - kind: server-test
+        ref: tests/cache.rs::stored_manifest_over_a_lowered_limit_is_not_read
+      - kind: test
+        ref: tests/storage.rs::gc_is_not_stalled_by_an_oversized_child_listed_by_an_index
+      - kind: server-test
+        ref: tests/cache.rs::oversized_tag_revalidation_serves_the_stored_content_stale_and_stores_nothing_new
+      - kind: test
+        ref: tests/cache.rs::manifest_limit_defaults_to_4_mib_and_rejects_zero_or_garbage
+
+  - id: REQ-0088
+    title: マニフェストとして保存した内容だけの応答
+    statement: マニフェストの取得要求（manifests/<参照>）に対し、システムはマニフェストとして保存した内容だけを返さなければならない。blob として保存した内容を、マニフェストとして返してはならない
+    type: constraint
+    status: active
+    priority: must
+    stories: [US-008]
+    depends_on: [REQ-0012, REQ-0021, REQ-0087]
+    terms: [マニフェスト, blob, ダイジェスト]
+    tags: [cache, security]
+    rationale:
+      why: マニフェストと blob は同じダイジェスト方式の保存領域（REQ-0021 の共有）に置かれるため、保存先の有無だけで応答すると、blob として保存した任意の内容（巨大なレイヤーを含む）が manifests/<ダイジェスト> の経路で、マニフェストの Content-Type とマニフェストの扱い（主記憶への読み込みと解釈）のまま返ってしまう。マニフェストとして取得し保存した時にだけダイジェストを記録し（index.redb。再起動後も保持）、応答の前にその記録を確かめる。記録の無い保存済みの内容は、上流へマニフェストとして取り直して確かめる（上流が返せばその時に記録する。同じダイジェストへの同時の取り直しは上流への問い合わせ 1 回にまとめる）。外した記録を戻す時（退避の失敗・完全性検査）もこの記録を戻す。回収は、タグが直接指していない子のうち、この記録のあるものだけを読む。この要求より前に保存された内容は、起動時にタグが指すマニフェストと、そこから辿れる子のマニフェストを走査して記録する（上限以下で、マニフェストの形をしているものだけ）。内容の見かけ（JSON として解釈できるか）だけで判定する方式は、blob の内容がマニフェストに見える場合を排除できない
+      source: 2026-12-21 運用者の承認（セキュリティ監査の対応）
+      decided_at: 2026-12-21
+      alternatives_rejected:
+        - 保存済みの内容が JSON として解釈できるかだけで判定する方式（blob の内容が偶然または意図してマニフェストの形をしていると通る）
+        - マニフェストと blob の保存先を分ける方式（OCI Image Layout の共有（REQ-0021 / REQ-0020）を崩し、既存の保存領域の移行が要る）
+    verification:
+      - kind: server-test
+        ref: tests/cache.rs::stored_blob_is_not_served_as_a_manifest_by_digest
+      - kind: server-test
+        ref: tests/cache.rs::stored_blob_is_not_read_when_requested_as_a_manifest
+      - kind: server-test
+        ref: tests/cache.rs::manifest_record_survives_restart_through_the_server
+      - kind: server-test
+        ref: tests/cache.rs::legacy_stored_manifests_are_recorded_at_startup_and_served
+      - kind: server-test
+        ref: tests/cache.rs::stored_content_without_a_record_is_confirmed_with_the_upstream_as_a_manifest
+      - kind: server-test
+        ref: tests/cache.rs::concurrent_requests_for_an_unrecorded_digest_manifest_reach_the_upstream_once
+      - kind: test
+        ref: tests/storage.rs::gc_is_not_stalled_by_a_small_unrecorded_child_listed_by_an_index
+      - kind: test
+        ref: tests/storage.rs::restoring_a_taken_record_keeps_the_manifest_record
+      - kind: test
+        ref: tests/storage.rs::integrity_restore_keeps_the_manifest_record_when_removal_fails

@@ -76,6 +76,8 @@ pub struct Config {
     pub routing: RoutingConfig,
     /// REQ-0018: タグ参照マニフェストの有効期間（既定は REQ-0015 の 30 分）。
     pub tag_manifest_ttl: Duration,
+    /// REQ-0087: 上流から受け取るマニフェストの大きさの上限（バイト。既定 4 MiB）。
+    pub max_manifest_size: u64,
     /// REQ-0046: 強制再取得の抑止時間（既定 60 秒）。
     pub force_refresh_cooldown: Duration,
     /// REQ-0020: OCI Image Layout の保存先。
@@ -160,6 +162,7 @@ impl Config {
                 "cache.tag_manifest_ttl",
                 &raw.cache.tag_manifest_ttl,
             )?,
+            max_manifest_size: parse_size("cache.max_manifest_size", &raw.cache.max_manifest_size)?,
             force_refresh_cooldown: parse_duration(
                 "ui.force_refresh_cooldown",
                 &raw.ui.force_refresh_cooldown,
@@ -241,12 +244,15 @@ impl Default for RawRouting {
 #[serde(default)]
 struct RawCache {
     tag_manifest_ttl: String,
+    /// REQ-0087。
+    max_manifest_size: String,
 }
 
 impl Default for RawCache {
     fn default() -> Self {
         Self {
             tag_manifest_ttl: "30m".to_string(),
+            max_manifest_size: "4MiB".to_string(),
         }
     }
 }

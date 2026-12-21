@@ -375,6 +375,10 @@ async fn gc_preserves_layers_referenced_through_image_index() {
         .store_blob(&child_manifest_digest, &child_manifest_bytes)
         .await
         .unwrap();
+    // 子マニフェストは、取得した時にマニフェストとして記録される（REQ-0088）。
+    layout
+        .access_index()
+        .record_manifest(&child_manifest_digest);
     layout
         .store_blob(&index_digest, &index_bytes)
         .await
@@ -436,8 +440,9 @@ async fn store_oversized_index(layout: &Layout) -> (String, String) {
     (index_digest, child_digest)
 }
 
-/// REQ-0025: 拒否の導出のために掛ける読み込みの上限（4 MiB）は、GC には掛けない。
-/// 掛けると、上限を超える正常な Image Index の子が未参照に見えて回収される。
+/// REQ-0025 / REQ-0087: タグが直接指すマニフェストが読み込みの上限（4 MiB）を超える時、
+/// GC は読み飛ばさず、辿れないものとして回収を見送る。読み飛ばすと、上限を超える
+/// Image Index の子が未参照に見えて回収される。
 #[tokio::test]
 async fn gc_still_follows_an_image_index_larger_than_the_derivation_limit() {
     let root = tempdir().unwrap();
@@ -452,6 +457,143 @@ async fn gc_still_follows_an_image_index_larger_than_the_derivation_limit() {
             .join(child_digest.strip_prefix("sha256:").unwrap())
             .exists(),
         "上限を超える Image Index の子が GC で回収された"
+    );
+}
+
+/// REQ-0087: Image Index が子として挙げただけの、上限を超える実体（blob として保存された
+/// 大きな内容）は、マニフェストとして保存したものではない。読まず、参照を持たないものとして
+/// 扱い、それが理由で回収が止まらない（要求を送るだけで回収を止められないように）。
+#[tokio::test]
+async fn gc_is_not_stalled_by_an_oversized_child_listed_by_an_index() {
+    let root = tempdir().unwrap();
+    let layout = Layout::new(root.path(), Some(u64::MAX)).unwrap();
+    let big = vec![b'x'; 5 * 1024 * 1024];
+    let big_digest = digest_of(&big);
+    let index = serde_json::to_vec(&serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.index.v1+json",
+        "manifests": [{"digest": big_digest, "mediaType": "application/vnd.oci.image.manifest.v1+json", "size": 0}],
+    }))
+    .unwrap();
+    let index_digest = digest_of(&index);
+    let orphan = b"orphan blob".to_vec();
+    let orphan_digest = digest_of(&orphan);
+    layout.store_blob(&big_digest, &big).await.unwrap();
+    layout.store_blob(&index_digest, &index).await.unwrap();
+    layout.store_blob(&orphan_digest, &orphan).await.unwrap();
+    layout
+        .put_tag("docker.io", "library/big", "1", &index_digest)
+        .await
+        .unwrap();
+
+    let collected = layout.collect_garbage().await.unwrap();
+
+    assert!(
+        collected.contains(&orphan_digest),
+        "上限を超える子のために回収が止まっている"
+    );
+}
+
+/// REQ-0088: Image Index が子として挙げただけで、マニフェストとして保存した記録の無い
+/// 実体は、小さくても JSON でなくても、読まず、参照を持たないものとして扱う。
+/// 読んで解釈に失敗して「辿れない」とすると、要求を送るだけで回収を止められる。
+#[tokio::test]
+async fn gc_is_not_stalled_by_a_small_unrecorded_child_listed_by_an_index() {
+    let root = tempdir().unwrap();
+    let layout = Layout::new(root.path(), Some(u64::MAX)).unwrap();
+    let junk = b"not json at all".to_vec();
+    let junk_digest = digest_of(&junk);
+    let index = serde_json::to_vec(&serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.index.v1+json",
+        "manifests": [{"digest": junk_digest, "mediaType": "application/vnd.oci.image.manifest.v1+json", "size": 0}],
+    }))
+    .unwrap();
+    let index_digest = digest_of(&index);
+    let orphan = b"orphan blob".to_vec();
+    let orphan_digest = digest_of(&orphan);
+    layout.store_blob(&junk_digest, &junk).await.unwrap();
+    layout.store_blob(&index_digest, &index).await.unwrap();
+    layout.store_blob(&orphan_digest, &orphan).await.unwrap();
+    layout
+        .put_tag("docker.io", "library/junk", "1", &index_digest)
+        .await
+        .unwrap();
+
+    let collected = layout.collect_garbage().await.unwrap();
+
+    assert!(
+        collected.contains(&orphan_digest),
+        "記録の無い小さな子のために回収が止まっている"
+    );
+}
+
+/// REQ-0088: 退避や完全性検査で外した記録を戻す時、マニフェストとしての記録も戻す。
+/// 戻さないと、実体が残っているのに、保存済みの応答と stale 応答が返せなくなる。
+#[test]
+fn restoring_a_taken_record_keeps_the_manifest_record() {
+    use oci_cache::storage::AccessIndex;
+    let dir = tempdir().unwrap();
+    let index = AccessIndex::open(dir.path().join("index.redb")).unwrap();
+    index.touch("sha256:m", 10);
+    index.record_manifest("sha256:m");
+    index.touch("sha256:b", 20);
+
+    let taken = index.take("sha256:m").unwrap();
+    assert!(taken.manifest);
+    assert!(!index.is_manifest("sha256:m"));
+    index.restore("sha256:m", taken);
+    assert!(index.is_manifest("sha256:m"), "記録を戻していない");
+
+    // blob（記録なし）は、戻しても記録を増やさない。
+    let taken = index.take("sha256:b").unwrap();
+    assert!(!taken.manifest);
+    index.restore("sha256:b", taken);
+    assert!(!index.is_manifest("sha256:b"));
+
+    // 退避の経路（連番が変わっていなければ外す）も同じ。
+    let seq = index
+        .snapshot()
+        .into_iter()
+        .find(|r| r.digest == "sha256:m")
+        .unwrap()
+        .seq;
+    let taken = index.take_if_unchanged("sha256:m", seq).unwrap();
+    index.restore("sha256:m", taken);
+    assert!(index.is_manifest("sha256:m"));
+    // 永続化しても保たれる。
+    index.flush().unwrap();
+    drop(index);
+    let reopened = AccessIndex::open(dir.path().join("index.redb")).unwrap();
+    assert!(reopened.is_manifest("sha256:m"));
+}
+
+/// REQ-0088 / REQ-0077: 完全性検査が実体の削除に失敗して記録を戻す時、
+/// マニフェストとしての記録も戻る。
+#[tokio::test]
+async fn integrity_restore_keeps_the_manifest_record_when_removal_fails() {
+    use oci_cache::storage::IntegrityStage;
+
+    let root = tempdir().unwrap();
+    let mut layout = Layout::new(root.path(), Some(u64::MAX)).unwrap();
+    let content = b"manifest-like content whose removal fails".to_vec();
+    let digest = digest_of(&content);
+    layout.store_blob(&digest, &content).await.unwrap();
+    layout.access_index().record_manifest(&digest);
+    let path = layout.blob_path(&digest).unwrap();
+    std::fs::write(&path, b"bit rot").unwrap();
+    let blocked = path.clone();
+    layout.set_integrity_hook(hook_at(IntegrityStage::Removing, move |_| {
+        std::fs::remove_file(&blocked).unwrap();
+        std::fs::create_dir(&blocked).unwrap();
+        std::fs::write(blocked.join("keep"), b"x").unwrap();
+    }));
+
+    layout.verify_integrity_once(u64::MAX).await.unwrap();
+
+    assert!(
+        layout.access_index().is_manifest(&digest),
+        "外した記録を戻す時に、マニフェストの記録が失われた"
     );
 }
 

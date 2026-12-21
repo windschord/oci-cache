@@ -311,8 +311,8 @@ impl Layout {
             hook(IntegrityStage::Removing, digest);
         }
         let restore_record = || {
-            if let Some((size, seq)) = taken {
-                self.access.restore(digest, size, seq);
+            if let Some(record) = taken {
+                self.access.restore(digest, record);
             }
         };
         static QUARANTINE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
