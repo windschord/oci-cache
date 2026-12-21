@@ -5,13 +5,30 @@
 //! ようにしておかないと、上限に達する前に `accept` が失敗し、管理用と
 //! クライアント向けが共倒れになる。接続のほかに、上流との通信、blob の
 //! ファイル、索引も記述子を使うため、余裕（`RESERVE`）を見込む。
+//!
+//! h2 は 1 接続で複数の要求（最大 32 ストリーム）を同時に処理し、要求ごとに
+//! blob のファイルを開きうる。32 本すべてが同時に開く前提では見積もらず、
+//! 接続 1 本あたり `PER_CONNECTION_FILES` 本の追加を見込む（残りは
+//! `RESERVE` と、上流の同時取得の上限が受け持つ）。
 
 /// 接続以外（上流との通信・blob のファイル・索引など）に見込む記述子の数。
 pub const RESERVE: u64 = 256;
 
+/// 接続 1 本あたり、接続そのもののほかに見込む記述子の数（応答のために
+/// 開く blob のファイル。h2 で複数の要求が重なる分を含む）。
+pub const PER_CONNECTION_FILES: u64 = 2;
+
+/// macOS 系で hard が無制限と報告されたときに、soft として試す上限。
+/// 実際に設定できる値（`kern.maxfilesperproc`）はこれ以下のことがあり、
+/// 失敗したら `OPEN_MAX` まで下げて試す。
+#[cfg(unix)]
+const UNLIMITED_FALLBACKS: [u64; 2] = [65536, 10240];
+
 /// 必要な記述子の数に対して `soft` が足りなければ、その必要数を返す。
 pub fn shortfall(soft: Option<u64>, connections: u64) -> Option<u64> {
-    let needed = connections.saturating_add(RESERVE);
+    let needed = connections
+        .saturating_mul(1 + PER_CONNECTION_FILES)
+        .saturating_add(RESERVE);
     match soft {
         Some(soft) if soft < needed => Some(needed),
         _ => None,
@@ -33,15 +50,32 @@ pub fn raise_soft_limit() -> Option<u64> {
     let Some(target) = raise_target(current.current, current.maximum) else {
         return current.current;
     };
-    let mut raised = current;
-    raised.current = target;
-    match setrlimit(Resource::Nofile, raised) {
-        Ok(()) => getrlimit(Resource::Nofile).current,
-        Err(err) => {
-            tracing::debug!(%err, "ファイル記述子の上限（soft）を引き上げられませんでした");
-            current.current
+    // macOS 系は、hard が無制限でも soft をそれ以上にはできない（無制限を
+    // 指定すると EINVAL）ので、現実的な値を順に試す。Linux などでは hard が
+    // 無制限なら無制限へ引き上げられる。
+    let candidates: Vec<Option<u64>> = if target.is_none() && cfg!(target_vendor = "apple") {
+        UNLIMITED_FALLBACKS.iter().copied().map(Some).collect()
+    } else {
+        vec![target]
+    };
+    let mut last_err = None;
+    for candidate in candidates {
+        let mut raised = current;
+        raised.current = candidate;
+        match setrlimit(Resource::Nofile, raised) {
+            Ok(()) => return getrlimit(Resource::Nofile).current,
+            Err(err) => last_err = Some(err),
         }
     }
+    if let Some(err) = last_err {
+        tracing::warn!(
+            %err,
+            soft = ?current.current,
+            hard = ?current.maximum,
+            "ファイル記述子の上限（soft）を引き上げられませんでした"
+        );
+    }
+    current.current
 }
 
 #[cfg(not(unix))]
@@ -74,8 +108,9 @@ mod tests {
 
     #[test]
     fn shortfall_reports_needed_when_soft_is_too_small() {
-        assert_eq!(shortfall(Some(1024), 1088), Some(1088 + RESERVE));
-        assert_eq!(shortfall(Some(1088 + RESERVE), 1088), None);
+        let needed = 1088 * (1 + PER_CONNECTION_FILES) + RESERVE;
+        assert_eq!(shortfall(Some(1024), 1088), Some(needed));
+        assert_eq!(shortfall(Some(needed), 1088), None);
         assert_eq!(shortfall(None, 1_000_000), None);
     }
 

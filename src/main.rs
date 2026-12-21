@@ -34,8 +34,14 @@ async fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    // `RUST_LOG` が未設定なら info 以上を出す（未設定のままだと既定は ERROR だけで、
+    // ファイル記述子の不足や accept の失敗などの警告が運用者に見えない）。
+    // 値が不正なときも info にする。
     tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
         .init();
 
     let config_path = match parse_args(args.into_iter()) {

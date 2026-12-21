@@ -491,6 +491,30 @@ fn tls_connector(cert: &rcgen::Certificate, alpn: &[&[u8]]) -> tokio_rustls::Tls
 }
 
 fn spawn_tls_listener(limits: ListenerLimits, alpn: &[&[u8]]) -> TlsFixture {
+    spawn_tls_with_router(limits, alpn, |app| app)
+}
+
+/// 大きな応答（24 MiB。実際の blob の配信と同じく 64 KiB ずつの断片）を返す
+/// `/big` を足したルータで TLS の待ち受けを立てる。
+fn spawn_tls_big_listener(limits: ListenerLimits, alpn: &[&[u8]]) -> TlsFixture {
+    spawn_tls_with_router(limits, alpn, |app| {
+        app.route(
+            "/big",
+            axum::routing::get(|| async {
+                let chunks = futures_util::stream::iter((0..24 * 16).map(|_| {
+                    Ok::<_, std::convert::Infallible>(bytes::Bytes::from(vec![b'x'; 64 * 1024]))
+                }));
+                axum::body::Body::from_stream(chunks)
+            }),
+        )
+    })
+}
+
+fn spawn_tls_with_router(
+    limits: ListenerLimits,
+    alpn: &[&[u8]],
+    customize: impl FnOnce(axum::Router) -> axum::Router,
+) -> TlsFixture {
     let rcgen::CertifiedKey { cert, signing_key } =
         rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
     let cert_dir = tempfile::tempdir().unwrap();
@@ -499,7 +523,10 @@ fn spawn_tls_listener(limits: ListenerLimits, alpn: &[&[u8]]) -> TlsFixture {
     std::fs::write(&cert_path, cert.pem()).unwrap();
     std::fs::write(&key_path, signing_key.serialize_pem()).unwrap();
     let store_dir = tempfile::tempdir().unwrap();
-    let app = build_router(AppState::new(RoutingConfig::default(), store_dir.path()));
+    let app = customize(build_router(AppState::new(
+        RoutingConfig::default(),
+        store_dir.path(),
+    )));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(serve_with_limits(
@@ -718,16 +745,49 @@ async fn admin_listener_cuts_off_connection_with_stalled_request_body() {
 #[tokio::test]
 async fn slow_but_progressing_transfers_are_not_cut_off() {
     use axum::routing::get;
+    use std::sync::atomic::{AtomicBool, Ordering};
     let dir = tempfile::tempdir().unwrap();
     let state = Arc::new(AppState::new(RoutingConfig::default(), dir.path()));
-    // 管理用ルータに、ソケットの待ち行列を超える大きさの応答を返す経路を足す
+    let cut = Arc::new(AtomicBool::new(false));
+    // 管理用ルータに、ソケットの待ち行列を超える大きさ（64 MiB）の応答を、少しずつ
+    // 生成して返す経路を足す。接続が途中で閉じられると、本文は出し切る前に捨てられ、
+    // `cut` が立つ。
+    struct DropFlag {
+        finished: AtomicBool,
+        cut: Arc<AtomicBool>,
+    }
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            if !self.finished.load(Ordering::SeqCst) {
+                self.cut.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+    let route_cut = Arc::clone(&cut);
     let app = build_admin_router(state, "0123456789abcdef0123456789abcdef").route(
-        "/big",
-        get(|| async { axum::body::Body::from(vec![b'x'; 24 * 1024 * 1024]) }),
+        "/endless",
+        get(move || {
+            let guard = DropFlag {
+                finished: AtomicBool::new(false),
+                cut: Arc::clone(&route_cut),
+            };
+            async move {
+                let chunks =
+                    futures_util::stream::unfold((0usize, guard), |(i, guard)| async move {
+                        if i >= 64 {
+                            guard.finished.store(true, Ordering::SeqCst);
+                            return None;
+                        }
+                        let chunk = bytes::Bytes::from(vec![b'x'; 1024 * 1024]);
+                        Some((Ok::<_, std::convert::Infallible>(chunk), (i + 1, guard)))
+                    });
+                axum::body::Body::from_stream(chunks)
+            }
+        }),
     );
-    let addr = spawn_listener(app, stall_limits(Duration::from_secs(1)));
+    let addr = spawn_listener(app, stall_limits(Duration::from_secs(2)));
 
-    // 本文: 期限の 1 秒より短い間隔（0.4 秒）で 1 バイトずつ、合計 2.4 秒以上かけて送る
+    // 本文: 期限の 2 秒より短い間隔（0.4 秒）で 1 バイトずつ、合計 2.4 秒以上かけて送る
     let body = br#"{"kind":"digest","value":"sha256:0000000000000000000000000000000000000000000000000000000000000000"}"#;
     let mut stream = TcpStream::connect(addr).await.unwrap();
     stream
@@ -759,17 +819,22 @@ async fn slow_but_progressing_transfers_are_not_cut_off() {
         "進んでいる本文の要求が打ち切られた: {response}"
     );
 
-    // 応答: 大きな応答を、受信の待ち行列が空く程度の量ずつ、0.1 秒おきに読む
+    // 応答: 送信バッファに収まらない大きさの応答を、期限（2 秒）を何度もまたぐ間、
+    // ゆっくり（約 100 KB/s）読む。Linux は送信バッファの空きが戻るまで書き込み可能を
+    // 知らせないため、読み手が遅いと `poll_write` が期限より長く `Pending` のままになる。
+    // それでも読み手は進んでいるので、サーバは打ち切ってはならない。
+    // （ループバックの受信側は、MSS（約 64 KB）ずつしか窓を開けない。この読み速度は、
+    // 1 つの期限の間に窓が開く程度の遅さに選んである。）
     let mut stream = TcpStream::connect(addr).await.unwrap();
     stream
-        .write_all(b"GET /big HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .write_all(b"GET /endless HTTP/1.1\r\nHost: localhost\r\n\r\n")
         .await
         .unwrap();
     let started = Instant::now();
     let mut total = 0usize;
-    let mut chunk = vec![0u8; 256 * 1024];
-    while total < 24 * 1024 * 1024 {
-        tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut chunk = vec![0u8; 8 * 1024];
+    while started.elapsed() < Duration::from_secs(7) {
+        tokio::time::sleep(Duration::from_millis(80)).await;
         let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk))
             .await
             .expect("進んでいる転送が止まった")
@@ -777,8 +842,150 @@ async fn slow_but_progressing_transfers_are_not_cut_off() {
         assert!(n > 0, "進んでいる転送が途中で閉じられた（{total}）");
         total += n;
     }
-    // 期限（1 秒）より長い時間をかけても、全体が届いた
-    assert!(started.elapsed() > Duration::from_secs(2));
+    // 期限（2 秒）の 3 倍以上の時間をかけても、本文の生成が途中で捨てられていない
+    // （接続が閉じられると、本文は最後まで出し切らずに捨てられる）
+    assert!(
+        !cut.load(Ordering::SeqCst),
+        "遅くても進んでいる読み手の接続が打ち切られた（{total} バイト受信）"
+    );
+}
+
+/// REQ-0096: TLS でも、要求を重ねて送り続け、応答を読まない接続は、書き込みが進まなく
+/// なってから期限で打ち切られる（TLS の下のソケットへの書き込みが測られる）。
+#[tokio::test]
+async fn tls_listener_cuts_off_connection_that_never_reads_responses() {
+    let fixture = spawn_tls_listener(stall_limits(Duration::from_secs(1)), &[b"http/1.1"]);
+    const REQUESTS: usize = 300_000;
+
+    let tcp = TcpStream::connect(fixture.addr).await.unwrap();
+    let tls = fixture.connector.connect(localhost(), tcp).await.unwrap();
+    let (mut reader, mut writer) = tokio::io::split(tls);
+    let batch = REQUEST.repeat(1000);
+    let sender = tokio::spawn(async move {
+        for _ in 0..REQUESTS / 1000 {
+            if writer.write_all(&batch).await.is_err() {
+                return;
+            }
+        }
+        std::future::pending::<()>().await;
+    });
+
+    // 応答を読まないまま、期限を十分に過ぎるまで待つ
+    tokio::time::sleep(Duration::from_secs(4)).await;
+
+    let mut received = Vec::new();
+    let mut chunk = vec![0u8; 64 * 1024];
+    let outcome = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            match reader.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    received.extend_from_slice(&chunk[..n]);
+                    if received
+                        .windows(15)
+                        .filter(|w| *w == b"HTTP/1.1 200 OK")
+                        .count()
+                        >= REQUESTS
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+    })
+    .await;
+    sender.abort();
+    assert!(outcome.is_ok(), "接続が閉じられず、応答も尽きなかった");
+    let answered = received
+        .windows(15)
+        .filter(|w| *w == b"HTTP/1.1 200 OK")
+        .count();
+    assert!(
+        answered < REQUESTS,
+        "TLS で応答を読まない接続が打ち切られず、全件が応答された（{answered}）"
+    );
+}
+
+/// h2 のクライアントで、`/big` を `streams` 本要求する。応答の窓の初期値は `window`。
+async fn h2_client_requesting_big(
+    fixture: &TlsFixture,
+    window: u32,
+    streams: usize,
+) -> (
+    tokio::task::JoinHandle<Result<(), h2::Error>>,
+    Vec<h2::RecvStream>,
+) {
+    let tcp = TcpStream::connect(fixture.addr).await.unwrap();
+    let tls = fixture.connector.connect(localhost(), tcp).await.unwrap();
+    assert_eq!(tls.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
+    let (mut send, conn) = h2::client::Builder::new()
+        .initial_window_size(window)
+        .handshake::<_, bytes::Bytes>(tls)
+        .await
+        .unwrap();
+    let conn_task = tokio::spawn(conn);
+    let mut bodies = Vec::new();
+    for _ in 0..streams {
+        let request = http::Request::get("https://127.0.0.1/big")
+            .body(())
+            .unwrap();
+        send = send.ready().await.unwrap();
+        let (response, _) = send.send_request(request, true).unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(5), response)
+            .await
+            .expect("応答のヘッダが届かなかった")
+            .unwrap();
+        assert_eq!(response.status(), http::StatusCode::OK);
+        bodies.push(response.into_body());
+    }
+    // 要求を送る側は、接続の寿命を保つため手放さない
+    std::mem::forget(send);
+    (conn_task, bodies)
+}
+
+/// REQ-0096: h2 で、ストリームの窓を 0 にして応答を受け取らない接続は、応答が
+/// フロー制御で止まっていても（ソケットへの書き込みは止まらない）、期限で打ち切られる。
+/// 処理中の要求があるので、REQ-0089 のアイドルの期限（ここでは 60 秒）では切れない。
+#[tokio::test]
+async fn tls_h2_connection_whose_responses_are_blocked_by_flow_control_is_cut_off() {
+    let fixture = spawn_tls_big_listener(stall_limits(Duration::from_secs(1)), &[b"h2"]);
+
+    let started = Instant::now();
+    let (conn_task, _bodies) = h2_client_requesting_big(&fixture, 0, 8).await;
+    tokio::time::timeout(Duration::from_secs(8), conn_task)
+        .await
+        .expect("フロー制御で止まった応答の接続が期限内に閉じられなかった")
+        .unwrap()
+        .ok();
+    let elapsed = started.elapsed();
+    assert!(elapsed >= Duration::from_millis(700), "{elapsed:?}");
+    assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+}
+
+/// REQ-0096: h2 で、窓を少しずつ広げながら（約 30 KB/s）読む接続は、応答が期限を
+/// 何度もまたいでも打ち切られない。
+#[tokio::test]
+async fn tls_h2_slow_but_progressing_client_is_not_cut_off() {
+    let fixture = spawn_tls_big_listener(stall_limits(Duration::from_secs(1)), &[b"h2"]);
+
+    let (conn_task, mut bodies) = h2_client_requesting_big(&fixture, 8192, 1).await;
+    let mut body = bodies.pop().unwrap();
+    let mut flow = body.flow_control().clone();
+    let started = Instant::now();
+    let mut total = 0usize;
+    while started.elapsed() < Duration::from_secs(4) {
+        let data = tokio::time::timeout(Duration::from_secs(3), body.data())
+            .await
+            .expect("進んでいる h2 の転送が止まった")
+            .expect("応答が途中で終わった")
+            .expect("進んでいる h2 の転送が打ち切られた");
+        total += data.len();
+        flow.release_capacity(data.len()).unwrap();
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert!(!conn_task.is_finished(), "接続が閉じられた（{total}）");
+    assert!(total > 64 * 1024, "{total}");
+    conn_task.abort();
 }
 
 // ---------------------------------------------------------------------------

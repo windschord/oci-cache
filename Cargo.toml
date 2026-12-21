@@ -64,6 +64,9 @@ metrics-exporter-prometheus = "0.18"
 thiserror = "2"
 anyhow = "1"
 rustix = { version = "1.1.5", features = ["fs", "process"] }
+# 受け入れの失敗（errno）の分類と、TCP の確認応答済みバイト数（TCP_INFO）の取得（REQ-0089 / REQ-0096）。
+# rustix が公開していない getsockopt のため。rustix / tokio が既に依存しているので版は増えない
+libc = "0.2"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
