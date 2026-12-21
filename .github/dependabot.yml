@@ -1,0 +1,18 @@
+# 依存の更新を週 1 回、PR として自動で起こす。
+# 勧告への対応は audit.yml が検出し、更新の取り込みはここが受け持つ。
+version: 2
+updates:
+  # Rust の依存（Cargo.toml / Cargo.lock）
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    # 開いたままの PR が溜まるとレビューが追いつかないので上限を置く
+    open-pull-requests-limit: 5
+
+  # GitHub Actions。SHA 固定のままでは更新に気づけないため、ここで追随する
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
