@@ -32,7 +32,7 @@ hyper-util = { version = "0.1", features = ["tokio", "http1", "http2"] }
 tokio-rustls = { version = "0.26", default-features = false }
 
 # 上流レジストリとの通信（REQ-0051: ストリーム取得が必須要件）
-oci-client = "0.17"
+oci-client = "0.19"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
 # oci-client の SizedStream を読み進めるのに使う。oci-client 自体が依存している
 # ため、バージョンを追加で固定する必要はない
