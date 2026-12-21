@@ -579,7 +579,8 @@ async fn tls_h2_connection_idle_after_a_request_is_closed() {
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert!(!conn_task.is_finished(), "アイドルになる前に閉じられた");
     }
-    // 最後の要求から期限で閉じられる
+    // 最後の要求から期限（1 秒）で閉じられる。直前の待ち（0.5 秒）の分は経過済みなので、
+    // 残りは約 0.5 秒
     let idle_from = Instant::now();
     tokio::time::timeout(Duration::from_secs(8), conn_task)
         .await
@@ -587,7 +588,7 @@ async fn tls_h2_connection_idle_after_a_request_is_closed() {
         .unwrap()
         .ok();
     assert!(
-        idle_from.elapsed() >= Duration::from_millis(500),
+        idle_from.elapsed() >= Duration::from_millis(200),
         "{:?}",
         idle_from.elapsed()
     );
