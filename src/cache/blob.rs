@@ -1224,28 +1224,57 @@ impl Drop for SpaceReservation {
 pub(crate) fn withhold_last_chunk(
     stream: futures_util::stream::BoxStream<'static, std::io::Result<bytes::Bytes>>,
 ) -> futures_util::stream::BoxStream<'static, std::io::Result<bytes::Bytes>> {
-    futures_util::stream::try_unfold(
-        (Some(stream), None::<bytes::Bytes>),
-        |(mut inner, mut held)| async move {
-            // 読み終えた後のストリームは、もう一度読まない（検証がやり直される）。
-            let Some(mut source) = inner.take() else {
-                return Ok(None);
-            };
-            loop {
-                match source.next().await {
-                    Some(Ok(chunk)) if chunk.is_empty() => continue,
-                    Some(Ok(chunk)) => {
-                        if let Some(previous) = held.replace(chunk) {
-                            return Ok(Some((previous, (Some(source), held))));
-                        }
+    WithholdLast {
+        source: stream,
+        held: None,
+        finished: false,
+    }
+    .boxed()
+}
+
+/// [`withhold_last_chunk`] の実体。上流のストリーム（`source`）は、最後のチャンクを
+/// 送り終えた後も、この Stream が破棄されるまで持ち続ける。それが取得の枠（REQ-0091）の
+/// 持ち主で、最後のチャンクを送る前や、読み終えた時点で手放すと、本文を送り終える前に
+/// 枠が空いてしまう。読み終えた後の `source` は、もう一度は読まない（検証がやり直される）。
+struct WithholdLast {
+    source: futures_util::stream::BoxStream<'static, std::io::Result<bytes::Bytes>>,
+    held: Option<bytes::Bytes>,
+    finished: bool,
+}
+
+impl futures_util::Stream for WithholdLast {
+    type Item = std::io::Result<bytes::Bytes>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        use std::task::Poll;
+        let this = &mut *self;
+        if this.finished {
+            return Poll::Ready(None);
+        }
+        loop {
+            match this.source.poll_next_unpin(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Some(Ok(chunk))) if chunk.is_empty() => continue,
+                Poll::Ready(Some(Ok(chunk))) => {
+                    if let Some(previous) = this.held.replace(chunk) {
+                        return Poll::Ready(Some(Ok(previous)));
                     }
-                    Some(Err(err)) => return Err(err),
-                    None => return Ok(held.take().map(|last| (last, (None, None)))),
+                }
+                Poll::Ready(Some(Err(err))) => {
+                    this.finished = true;
+                    this.held = None;
+                    return Poll::Ready(Some(Err(err)));
+                }
+                Poll::Ready(None) => {
+                    this.finished = true;
+                    return Poll::Ready(this.held.take().map(Ok));
                 }
             }
-        },
-    )
-    .boxed()
+        }
+    }
 }
 
 /// 取得途中の一時ファイルの後始末。破棄された時（取得が失敗した時に加え、呼び出し側が
@@ -1589,10 +1618,13 @@ where
             Ok(free) => free,
             Err(err) => {
                 tracing::warn!(%err, "保存領域の空き容量を調べられないため、そのまま保存します");
+                // 判定はできないが、長さが分かっていれば、書く見込みは足す。足さないと、
+                // 空きを調べられるようになった後の判定が、この保存の書き込み中の分を数え落とす。
+                self.reserved_bytes.fetch_add(size, Ordering::SeqCst);
                 return Some(SpaceReservation {
                     pool: Arc::clone(&self.reserved_bytes),
                     lock: Arc::clone(&self.space_lock),
-                    remaining: 0,
+                    remaining: size,
                 });
             }
         };
@@ -1714,6 +1746,43 @@ async fn finalize_tmp_file(
         dir.sync_all().await.map_err(BlobFetchError::Io)?;
     }
     Ok(path.to_path_buf())
+}
+
+#[cfg(test)]
+mod withhold_tests {
+    use super::withhold_last_chunk;
+    use futures_util::StreamExt;
+    use std::sync::Arc;
+
+    /// REQ-0091 / REQ-0092: 保留していた最後のチャンクを送る時にも、上流のストリーム
+    /// （取得の枠の持ち主）は手放さない。送り終えて、ストリームが破棄された時に手放す。
+    #[tokio::test]
+    async fn withheld_stream_keeps_the_source_alive_until_it_is_dropped() {
+        let owner = Arc::new(());
+        let kept = Arc::clone(&owner);
+        let source = futures_util::stream::iter([
+            Ok(bytes::Bytes::from_static(b"first")),
+            Ok(bytes::Bytes::from_static(b"last")),
+        ])
+        .map(move |item| {
+            let _held = &kept;
+            item
+        })
+        .boxed();
+        let mut stream = withhold_last_chunk(source);
+
+        assert_eq!(stream.next().await.unwrap().unwrap(), "first");
+        assert_eq!(stream.next().await.unwrap().unwrap(), "last");
+        assert_eq!(
+            Arc::strong_count(&owner),
+            2,
+            "最後のチャンクを送る時に手放した"
+        );
+        assert!(stream.next().await.is_none());
+        assert_eq!(Arc::strong_count(&owner), 2, "読み終えても、破棄までは持つ");
+        drop(stream);
+        assert_eq!(Arc::strong_count(&owner), 1);
+    }
 }
 
 #[cfg(test)]

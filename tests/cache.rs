@@ -4890,6 +4890,215 @@ async fn blob_of_unknown_length_is_relayed_unless_there_is_a_margin_beyond_the_f
     );
 }
 
+/// 空き容量が下限を割る状態（中継のみ）で、`method` の要求を送る。
+async fn relay_request(
+    app: &axum::Router,
+    method: axum::http::Method,
+    uri: &str,
+) -> (axum::http::StatusCode, axum::http::HeaderMap, Vec<u8>) {
+    let response = app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method(method)
+                .uri(uri)
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .map(|b| b.to_vec())
+        .unwrap_or_default();
+    (status, headers, body)
+}
+
+/// REQ-0092: 長さ 0 の blob の中継でも、ダイジェストを検証する（本文が無いので、読まれない
+/// ストリームの検証が省かれてはならない）。一致する空の blob は成功、一致しなければ成功にしない。
+#[tokio::test]
+async fn relayed_empty_blob_is_verified_before_the_response_completes() {
+    let upstream = serving_upstream(&server_manifest(), b"").await;
+    let wanted = b"content that the digest was computed from".to_vec();
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/v2/{SERVER_REPO}/blobs/{}",
+            digest_of(&wanted)
+        )))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(Vec::<u8>::new()))
+        .mount(&upstream)
+        .await;
+    let dir = tempdir().unwrap();
+    let free = free_space(0);
+    let app = build_router_shared(free_space_state(dir.path(), &upstream.uri(), &free));
+
+    let (status, _, body) = relay_request(&app, axum::http::Method::GET, &blob_uri(b"")).await;
+    assert_eq!((status, body), (axum::http::StatusCode::OK, Vec::new()));
+
+    let (status, _, _) = relay_request(&app, axum::http::Method::GET, &blob_uri(&wanted)).await;
+    assert_ne!(
+        status,
+        axum::http::StatusCode::OK,
+        "ダイジェストが一致しない空の応答が成功として完結した"
+    );
+    assert!(!stored_blob_file(dir.path(), &wanted).exists());
+}
+
+/// REQ-0092: 中継のみの時の `HEAD` は、本文を送らないので、上流の内容を最後まで読んで
+/// 検証してから応答する（検証できていない内容に成功を返さない）。保存はしない。
+#[tokio::test]
+async fn head_in_relay_mode_is_verified_before_reporting_success() {
+    let genuine = multi_chunk_blob();
+    let mut tampered = genuine.clone();
+    tampered[0] ^= 0xff;
+    let upstream = serving_upstream(&server_manifest(), &genuine).await;
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/v2/{SERVER_REPO}/blobs/{}",
+            digest_of(&genuine)
+        )))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(tampered))
+        .with_priority(1)
+        .mount(&upstream)
+        .await;
+    let intact = b"a blob whose content matches its digest".to_vec();
+    mount_blob(&upstream, &intact).await;
+    let dir = tempdir().unwrap();
+    let free = free_space(0);
+    let app = build_router_shared(free_space_state(dir.path(), &upstream.uri(), &free));
+
+    let (status, _, _) = relay_request(&app, axum::http::Method::HEAD, &blob_uri(&genuine)).await;
+    assert_ne!(
+        status,
+        axum::http::StatusCode::OK,
+        "検証できていない内容に HEAD が成功を返した"
+    );
+
+    let (status, headers, body) =
+        relay_request(&app, axum::http::Method::HEAD, &blob_uri(&intact)).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(
+        headers.get("content-length").unwrap(),
+        &intact.len().to_string()
+    );
+    assert!(body.is_empty());
+    assert!(!stored_blob_file(dir.path(), &intact).exists());
+    assert!(temp_files(dir.path()).is_empty());
+}
+
+/// REQ-0091 / REQ-0092: 中継の間は、本文を受け取り終えて破棄するまで取得の枠（1 件）を持つ。
+/// 持っている間、別のダイジェストの取得は枠を待ち、手放した後に進む。
+#[tokio::test]
+async fn relayed_body_holds_the_fetch_slot_until_it_is_consumed() {
+    use futures_util::StreamExt;
+    let first = b"first blob that is relayed to the client".to_vec();
+    let second = b"second blob that waits for the slot".to_vec();
+    let upstream = serving_upstream(&server_manifest(), &first).await;
+    mount_blob(&upstream, &second).await;
+    let dir = tempdir().unwrap();
+    let free = free_space(0);
+    let state = Arc::new(
+        AppState::new(routing_to(&upstream.uri()), dir.path())
+            .with_storage_capacity(10 * GIB)
+            .with_free_space_provider_for_test({
+                let free = Arc::clone(&free);
+                Arc::new(move |_| Ok(free.load(std::sync::atomic::Ordering::SeqCst)))
+            })
+            .with_blob_fetch_limit_for_test(1),
+    );
+    let app = build_router_shared(state);
+
+    let response = app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri(blob_uri(&first))
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let waiting = tokio::spawn({
+        let (app, uri) = (app.clone(), blob_uri(&second));
+        async move { server_get(&app, &uri).await }
+    });
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(!waiting.is_finished(), "本文を読み終える前に枠が空いた");
+
+    let mut body = Box::pin(response.into_body().into_data_stream());
+    let mut received = Vec::new();
+    while let Some(item) = body.next().await {
+        received.extend_from_slice(&item.unwrap());
+    }
+    assert_eq!(received, first);
+    drop(body);
+    let (status, _, got) = tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .expect("本文を受け取り終えても枠が空かない")
+        .unwrap();
+    assert_eq!((status, got), (axum::http::StatusCode::OK, second));
+}
+
+/// REQ-0092: 空き容量を調べられない間に始まった保存の、書く見込みも足す。調べられるように
+/// なった後の判定が、書き込み中のその分を数え落とさない。
+#[tokio::test]
+async fn store_started_while_free_space_is_unmeasurable_stays_reserved() {
+    use oci_cache::cache::BlobSupply;
+    let big = vec![1u8; 1000];
+    let small = vec![2u8; 10];
+    let contents: std::collections::HashMap<String, Vec<u8>> = [&big, &small]
+        .into_iter()
+        .map(|content| (digest_of(content), content.clone()))
+        .collect();
+    let (release, gate) = tokio::sync::oneshot::channel();
+    let source = GatedSource {
+        gates: std::sync::Mutex::new([(digest_of(&big), gate)].into_iter().collect()),
+        contents,
+    };
+    let dir = tempdir().unwrap();
+    let floor = 5000u64;
+    let free = free_space(floor + 1005);
+    let failing = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let mut cache = BlobCache::new(dir.path(), source);
+    let (provider_free, provider_failing) = (Arc::clone(&free), Arc::clone(&failing));
+    cache.set_free_space(Arc::new(move |_| {
+        if provider_failing.load(std::sync::atomic::Ordering::SeqCst) {
+            Err(std::io::Error::other("statvfs に失敗"))
+        } else {
+            Ok(provider_free.load(std::sync::atomic::Ordering::SeqCst))
+        }
+    }));
+    let cache = Arc::new(cache);
+    let upstream = Upstream::new("docker.io", "http://127.0.0.1:1".to_string());
+
+    // 空きを調べられない間に、1000 バイトの保存が始まる（書き込みは止まっている）。
+    let big_fetch = tokio::spawn({
+        let (cache, upstream, digest) = (Arc::clone(&cache), upstream.clone(), digest_of(&big));
+        async move { cache.get_or_relay(&upstream, "r", &digest, floor).await }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // 調べられるようになった。空き = 下限 + 1005 では、書き込み中の 1000 と自身の 10 を
+    // 引くと下限に足りない。
+    failing.store(false, std::sync::atomic::Ordering::SeqCst);
+    let supply = cache
+        .get_or_relay(&upstream, "r", &digest_of(&small), floor)
+        .await
+        .unwrap();
+    assert!(
+        matches!(supply, BlobSupply::Relayed(_)),
+        "調べられない間に始まった保存の見込みを数え落としている"
+    );
+
+    release.send(()).unwrap();
+    assert!(matches!(
+        big_fetch.await.unwrap().unwrap(),
+        BlobSupply::Stored(_)
+    ));
+}
+
 /// REQ-0092: マニフェストはこの要求の対象にせず、空きが下限を割っていても保存する
 /// （タグの再検証・参照の追跡・回収が保存済みであることを前提とするため）。
 #[tokio::test]

@@ -332,6 +332,7 @@ async fn handle_v2_request(
     State(state): State<Arc<AppState>>,
     PathExtractor(rest): PathExtractor<String>,
     Query(params): Query<HashMap<String, String>>,
+    method: axum::http::Method,
     headers: HeaderMap,
 ) -> Response {
     let Some((repository, verb, reference)) = split_v2_path(&rest) else {
@@ -593,7 +594,8 @@ async fn handle_v2_request(
                     // REQ-0092: 空きが下限を割りそうなので、保存せず中継する。
                     Ok(BlobSupply::Relayed(relayed)) => {
                         state.stats.record_blob(false);
-                        break relay_response(relayed, range);
+                        break relay_response(relayed, range, method == axum::http::Method::HEAD)
+                            .await;
                     }
                     Err(err) => break upstream_error_status(&err).into_response(),
                 }
@@ -876,11 +878,29 @@ async fn serve_file(file: tokio::fs::File, range: Option<&str>) -> Response {
 ///
 /// 中継の間は、クライアントが受信を終えるまで取得の枠（REQ-0091）を持つ。本文を読まない
 /// 接続は、書き込み停止の期限（REQ-0096）と送信元ごとの接続数の上限（REQ-0097）で抑える。
-fn relay_response(relayed: crate::cache::RelayedBlob, range: Option<&str>) -> Response {
+async fn relay_response(
+    relayed: crate::cache::RelayedBlob,
+    range: Option<&str>,
+    head_only: bool,
+) -> Response {
     let crate::cache::RelayedBlob {
         content_length,
-        stream,
+        mut stream,
     } = relayed;
+    // 本文が 1 バイトも送られない応答（長さ 0 の blob、`HEAD`）は、hyper が本文を読まず、
+    // 上流のストリームも読まれないので、ダイジェストが検証されないまま成功として完結する。
+    // その場合は、応答を返す前に上流を最後まで読んで検証する（保存はしない）。不一致なら
+    // 成功とせず 502 を返す。`HEAD` は、保存する経路（取得して検証してから返す）と同じく、
+    // 検証できていない内容について成功を返さないために、この読み取りを行う（長さが
+    // 大きい blob の `HEAD` は、上流から全体を受信するぶん遅い）。
+    if head_only || content_length == Some(0) {
+        while let Some(item) = stream.next().await {
+            if item.is_err() {
+                return StatusCode::BAD_GATEWAY.into_response();
+            }
+        }
+        stream = futures_util::stream::empty().boxed();
+    }
     let ranged = content_length.zip(range.and_then(parse_range_header));
     match ranged {
         None => {
