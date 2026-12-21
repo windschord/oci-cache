@@ -886,23 +886,60 @@ static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(0);
 const WRITE_BUFFER_SIZE: usize = 64 * 1024;
 
 /// `path` を書き込み先として、まだ存在しない一時ファイルを予約して開く。
+///
+/// 開く処理は `spawn_blocking` で動き、この Future が途中で破棄されても止まらない。
+/// そのため、破棄の後に一時ファイルだけが作られて残る競合を、[`TmpFileGuard`] と開く側が
+/// 共有する状態で防ぐ（破棄の時に「作成中」なら「放棄」に変え、開く側が作成に成功した時に
+/// 放棄されていれば、自分で消す）。
 async fn create_unique_tmp_file(
     path: &Path,
-) -> Result<(PathBuf, BufWriter<tokio::fs::File>), BlobFetchError> {
-    loop {
-        let n = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
-        let candidate = path.with_extension(format!("tmp.{}.{n}", std::process::id()));
-        match tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-            .await
-        {
-            Ok(file) => return Ok((candidate, BufWriter::with_capacity(WRITE_BUFFER_SIZE, file))),
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(BlobFetchError::Io(err)),
+) -> Result<(TmpFileGuard, BufWriter<tokio::fs::File>), BlobFetchError> {
+    create_unique_tmp_file_with(path, || {}).await
+}
+
+/// [`create_unique_tmp_file`]。`before_open` は、開く直前に（ブロッキングの処理の中で）
+/// 呼ばれる。テストが、開く処理を遅らせて破棄との競合を作るために使う。
+async fn create_unique_tmp_file_with(
+    path: &Path,
+    before_open: impl FnOnce() + Send + 'static,
+) -> Result<(TmpFileGuard, BufWriter<tokio::fs::File>), BlobFetchError> {
+    let guard = TmpFileGuard::creating();
+    let state = Arc::clone(&guard.state);
+    let path = path.to_path_buf();
+    let opened = tokio::task::spawn_blocking(move || {
+        before_open();
+        loop {
+            let n = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
+            let candidate = path.with_extension(format!("tmp.{}.{n}", std::process::id()));
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(file) => {
+                    let mut state = state.lock().unwrap();
+                    if matches!(*state, TmpState::Abandoned) {
+                        // 開いている間に呼び出し側が破棄された。誰も消さないので、ここで消す。
+                        drop(file);
+                        let _ = std::fs::remove_file(&candidate);
+                        return Err(std::io::Error::other("一時ファイルの作成が放棄された"));
+                    }
+                    *state = TmpState::Created(candidate);
+                    return Ok(file);
+                }
+                // 他が作ったファイルは、所有せず（消さず）、別の名前でやり直す。
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
         }
-    }
+    })
+    .await
+    .map_err(|err| BlobFetchError::Io(std::io::Error::other(err)))?
+    .map_err(BlobFetchError::Io)?;
+    Ok((
+        guard,
+        BufWriter::with_capacity(WRITE_BUFFER_SIZE, tokio::fs::File::from_std(opened)),
+    ))
 }
 
 /// ダイジェストごとに進行中の取得を1件に絞るための予約。
@@ -1062,6 +1099,10 @@ pub struct BlobCache<S> {
     /// 取得中の保存が、これから書く見込みの量の合計（REQ-0092）。ファイルシステムの
     /// 空きには、まだ書かれていない分が反映されないため、判定で別に引く。
     reserved_bytes: Arc<AtomicU64>,
+    /// 空きの判定（空きの読み取りから見込みの加算まで）と、見込みの減算を直列にする錠。
+    /// 無いと、判定の途中で他の保存が書き終えて見込みを戻した時に、古い空きと
+    /// 新しい見込みを組み合わせて、空きを多く見積もる。
+    space_lock: Arc<std::sync::Mutex<()>>,
     /// 中継のみに切り替えた警告を最後に記録した時刻（頻発しても記録があふれないように）。
     last_relay_warning: Mutex<Option<std::time::Instant>>,
 }
@@ -1116,13 +1157,20 @@ pub struct RelayedBlob {
 /// 取得中の保存が確保した空き容量の見込み。書いた分だけ減らし、破棄時に残りを返す。
 struct SpaceReservation {
     pool: Arc<AtomicU64>,
+    /// 空きの判定と、見込みの増減を直列にする錠（[`BlobCache::space_lock`]）。
+    lock: Arc<std::sync::Mutex<()>>,
     remaining: u64,
 }
 
 impl SpaceReservation {
+    /// `written` バイトが、ファイルシステムへ書き込まれた（空きに反映された）ので、
+    /// その分の見込みを戻す。呼び出し側は、書き込みの完了（flush の後）にだけ呼ぶ。
+    /// 錠を取るのは、空きの判定が、空きの読み取りから見込みの加算までの間に、
+    /// 書き込み済みの分の見込みが戻される（古い空きと新しい見込みが混ざる）のを防ぐため。
     fn consume(&mut self, written: u64) {
         let released = written.min(self.remaining);
         if released > 0 {
+            let _serialized = self.lock.lock().unwrap();
             self.pool.fetch_sub(released, Ordering::SeqCst);
             self.remaining -= released;
         }
@@ -1132,6 +1180,7 @@ impl SpaceReservation {
 impl Drop for SpaceReservation {
     fn drop(&mut self) {
         if self.remaining > 0 {
+            let _serialized = self.lock.lock().unwrap();
             self.pool.fetch_sub(self.remaining, Ordering::SeqCst);
         }
     }
@@ -1178,16 +1227,40 @@ pub(crate) fn withhold_last_chunk(
 /// 取得途中の一時ファイルの後始末。破棄された時（取得が失敗した時に加え、呼び出し側が
 /// 接続を閉じて取得の Future ごと破棄された時も）に、一時ファイルを直ちに消す。
 /// 定期の掃除（古い一時ファイルの削除）は、これを逃れたものだけが対象になる。
-struct TmpFileGuard(Option<PathBuf>);
+struct TmpFileGuard {
+    state: Arc<std::sync::Mutex<TmpState>>,
+}
+
+/// 一時ファイルの作成と後始末の状態。作成を行う側（`spawn_blocking`）と
+/// [`TmpFileGuard`] が共有する。
+enum TmpState {
+    /// 作成中（まだ作られていないか、作られた直後）。
+    Creating,
+    /// 作成して、このガードが所有している（破棄で消す）。
+    Created(PathBuf),
+    /// 作成中に呼び出し側が破棄された。作成する側が、作れたら自分で消す。
+    Abandoned,
+    /// blob へ確定した（消してはならない）。
+    Disarmed,
+}
 
 impl TmpFileGuard {
-    fn path(&self) -> &Path {
-        self.0.as_deref().expect("確定前の一時ファイルのパス")
+    fn creating() -> Self {
+        Self {
+            state: Arc::new(std::sync::Mutex::new(TmpState::Creating)),
+        }
+    }
+
+    fn path(&self) -> PathBuf {
+        match &*self.state.lock().unwrap() {
+            TmpState::Created(path) => path.clone(),
+            _ => panic!("作成済みの一時ファイルのパス"),
+        }
     }
 
     /// 一時ファイルが blob へ確定した（もう消してはならない）。
     fn disarm(&mut self) {
-        self.0 = None;
+        *self.state.lock().unwrap() = TmpState::Disarmed;
     }
 }
 
@@ -1196,8 +1269,14 @@ impl Drop for TmpFileGuard {
     /// 短時間で終わる。`spawn_blocking` に移すと、ランタイムの終了時や、破棄の直後に
     /// 一時ファイルの有無を確かめる処理（REQ-0074）に対して後始末が遅れるため、そのままにしている。
     fn drop(&mut self) {
-        if let Some(path) = self.0.take() {
-            let _ = std::fs::remove_file(path);
+        let mut state = self.state.lock().unwrap();
+        match std::mem::replace(&mut *state, TmpState::Disarmed) {
+            TmpState::Created(path) => {
+                let _ = std::fs::remove_file(path);
+            }
+            // 作成中。作成する側が、作れたら消す。
+            TmpState::Creating => *state = TmpState::Abandoned,
+            TmpState::Abandoned | TmpState::Disarmed => {}
         }
     }
 }
@@ -1212,6 +1291,7 @@ impl<S> BlobCache<S> {
             fetch_limit: None,
             free_space: Arc::new(filesystem_free_space),
             reserved_bytes: Arc::new(AtomicU64::new(0)),
+            space_lock: Arc::new(std::sync::Mutex::new(())),
             last_relay_warning: Mutex::new(None),
         }
     }
@@ -1361,8 +1441,7 @@ where
 
         // 上流から取得する枠。一時ファイルを作る前に待つ（待っている間は何も確保しない）。
         let _slot = self.acquire_fetch_slot().await;
-        let (tmp_path, mut writer) = create_unique_tmp_file(path).await?;
-        let mut tmp = TmpFileGuard(Some(tmp_path));
+        let (mut tmp, mut writer) = create_unique_tmp_file(path).await?;
         self.source
             .fetch_into(upstream, repository, digest, &mut writer)
             .await?;
@@ -1432,17 +1511,25 @@ where
                 .await
                 .map_err(BlobFetchError::Io)?;
         }
-        let (tmp_path, mut writer) = create_unique_tmp_file(&path).await?;
-        let mut tmp = TmpFileGuard(Some(tmp_path));
+        let (mut tmp, mut writer) = create_unique_tmp_file(&path).await?;
         {
             use tokio::io::AsyncWriteExt;
+            // 緩衝（`BufWriter`）に入れただけの分は、まだファイルシステムの空きに反映されない。
+            // 見込みは、flush で書き込みが終わってから戻す（先に戻すと、空きの判定が、
+            // 書かれていない分を数え落とす）。
+            let mut unflushed = 0u64;
             while let Some(chunk) = stream.next().await {
                 // ダイジェストの不一致は最後の要素の `Err` として届く（REQ-0024）。
                 let chunk = chunk.map_err(BlobFetchError::Io)?;
                 writer.write_all(&chunk).await.map_err(BlobFetchError::Io)?;
-                space.consume(chunk.len() as u64);
+                unflushed += chunk.len() as u64;
+                if unflushed >= WRITE_BUFFER_SIZE as u64 {
+                    writer.flush().await.map_err(BlobFetchError::Io)?;
+                    space.consume(std::mem::take(&mut unflushed));
+                }
             }
             writer.flush().await.map_err(BlobFetchError::Io)?;
+            space.consume(unflushed);
         }
         drop(space);
         drop(slot);
@@ -1470,12 +1557,17 @@ where
             0
         };
         let size = size.unwrap_or(0);
+        // 空きの読み取りから見込みの加算までを、見込みの減算（`SpaceReservation::consume` /
+        // `drop`）と直列にする。間に他の保存が書き終えて見込みを戻すと、書く前の古い空きと
+        // 戻った後の見込みを組み合わせて、空きを多く見積もってしまう。
+        let serialized = self.space_lock.lock().unwrap();
         let free = match (self.free_space)(&self.root) {
             Ok(free) => free,
             Err(err) => {
                 tracing::warn!(%err, "保存領域の空き容量を調べられないため、そのまま保存します");
                 return Some(SpaceReservation {
                     pool: Arc::clone(&self.reserved_bytes),
+                    lock: Arc::clone(&self.space_lock),
                     remaining: 0,
                 });
             }
@@ -1487,11 +1579,13 @@ where
             .saturating_add(margin);
         if free < needed {
             self.reserved_bytes.fetch_sub(size, Ordering::SeqCst);
+            drop(serialized);
             self.warn_relay_only(free, floor);
             return None;
         }
         Some(SpaceReservation {
             pool: Arc::clone(&self.reserved_bytes),
+            lock: Arc::clone(&self.space_lock),
             remaining: size,
         })
     }
@@ -1548,8 +1642,7 @@ impl<S> BlobCache<S> {
                 .map_err(BlobFetchError::Io)?;
         }
 
-        let (tmp_path, mut writer) = create_unique_tmp_file(path).await?;
-        let mut tmp = TmpFileGuard(Some(tmp_path));
+        let (mut tmp, mut writer) = create_unique_tmp_file(path).await?;
         write_all_and_flush(&mut writer, content)
             .await
             .map_err(BlobFetchError::Io)?;
@@ -1597,6 +1690,67 @@ async fn finalize_tmp_file(
         dir.sync_all().await.map_err(BlobFetchError::Io)?;
     }
     Ok(path.to_path_buf())
+}
+
+#[cfg(test)]
+mod tmp_file_cancellation_tests {
+    use super::{create_unique_tmp_file, create_unique_tmp_file_with};
+    use std::time::Duration;
+
+    fn tmp_files(dir: &std::path::Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp."))
+            .collect()
+    }
+
+    /// REQ-0074: 一時ファイルを開いている最中に呼び出し側の Future が破棄されても、
+    /// 開く処理（`spawn_blocking`）はそのまま完了する。その結果の一時ファイルは残らない。
+    #[tokio::test]
+    async fn temp_file_opened_after_the_caller_was_dropped_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("blob");
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (proceed_tx, proceed_rx) = std::sync::mpsc::channel::<()>();
+
+        let creation = create_unique_tmp_file_with(&target, move || {
+            let _ = entered_tx.send(());
+            let _ = proceed_rx.recv_timeout(Duration::from_secs(10));
+        });
+        // 開く直前（ブロッキングの処理の中）で止まっている間に、呼び出し側を破棄する。
+        let timed_out = tokio::time::timeout(Duration::from_millis(200), creation)
+            .await
+            .is_err();
+        assert!(timed_out, "開く処理が止まっていない");
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("開く処理が始まっていない");
+        proceed_tx.send(()).unwrap();
+
+        // 開く処理が終わり、放棄を見て消すまで待つ。
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(tmp_files(dir.path()), Vec::<String>::new());
+    }
+
+    /// 作成に成功して受け取った後の破棄は、従来どおり一時ファイルを消す。確定したら消さない。
+    #[tokio::test]
+    async fn created_temp_file_is_removed_on_drop_unless_disarmed() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("blob");
+        let (guard, writer) = create_unique_tmp_file(&target).await.unwrap();
+        assert_eq!(tmp_files(dir.path()).len(), 1);
+        drop(writer);
+        drop(guard);
+        assert!(tmp_files(dir.path()).is_empty());
+
+        let (mut guard, writer) = create_unique_tmp_file(&target).await.unwrap();
+        drop(writer);
+        guard.disarm();
+        drop(guard);
+        assert_eq!(tmp_files(dir.path()).len(), 1, "確定した後は消さない");
+    }
 }
 
 #[cfg(test)]

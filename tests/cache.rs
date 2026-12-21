@@ -4179,6 +4179,185 @@ async fn relay_decision_counts_what_other_fetches_are_still_to_write() {
     );
 }
 
+/// REQ-0092: 空きの判定の途中（空きを読んだ後、見込みを足す前）で、他の保存が書き終えて
+/// 見込みを戻しても、古い空きと戻った後の見込みを組み合わせて、空きを多く見積もらない。
+/// 判定の途中で他の保存を終わらせるため、空きを返す関数の中で終わらせる。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn relay_decision_is_consistent_when_another_fetch_finishes_during_the_check() {
+    use oci_cache::cache::BlobSupply;
+    let big = vec![1u8; 1000];
+    let medium = vec![2u8; 500];
+    let contents: std::collections::HashMap<String, Vec<u8>> = [&big, &medium]
+        .into_iter()
+        .map(|content| (digest_of(content), content.clone()))
+        .collect();
+    let (release, gate) = tokio::sync::oneshot::channel();
+    let source = GatedSource {
+        gates: std::sync::Mutex::new([(digest_of(&big), gate)].into_iter().collect()),
+        contents,
+    };
+    let dir = tempdir().unwrap();
+    let floor = 5000u64;
+    let free = free_space(floor + 1000);
+    type Hook = Box<dyn FnOnce() + Send>;
+    let hook: Arc<std::sync::Mutex<Option<Hook>>> = Arc::new(std::sync::Mutex::new(None));
+    let mut cache = BlobCache::new(dir.path(), source);
+    let (provider_free, provider_hook) = (Arc::clone(&free), Arc::clone(&hook));
+    cache.set_free_space(Arc::new(move |_| {
+        let value = provider_free.load(std::sync::atomic::Ordering::SeqCst);
+        let armed = provider_hook.lock().unwrap().take();
+        if let Some(armed) = armed {
+            armed();
+        }
+        Ok(value)
+    }));
+    let cache = Arc::new(cache);
+    let upstream = Upstream::new("docker.io", "http://127.0.0.1:1".to_string());
+
+    // 1000 バイトの保存が進行中（まだ書かれていない）。
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let big_fetch = tokio::spawn({
+        let (cache, upstream, digest) = (Arc::clone(&cache), upstream.clone(), digest_of(&big));
+        async move {
+            let result = cache.get_or_relay(&upstream, "r", &digest, floor).await;
+            let _ = done_tx.send(());
+            result
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // 空きを読んだ（下限 + 1010。進行中の 1000 は未反映）直後に、進行中の保存が書き終える。
+    *hook.lock().unwrap() = Some(Box::new(move || {
+        let _ = release.send(());
+        let _ = done_rx.recv_timeout(Duration::from_millis(500));
+    }));
+    set_free_space(&free, floor + 1010);
+    let supply = cache
+        .get_or_relay(&upstream, "r", &digest_of(&medium), floor)
+        .await
+        .unwrap();
+    assert!(
+        matches!(supply, BlobSupply::Relayed(_)),
+        "古い空きと、戻った後の見込みを組み合わせて、空きを多く見積もっている"
+    );
+    assert!(matches!(
+        big_fetch.await.unwrap().unwrap(),
+        BlobSupply::Stored(_)
+    ));
+}
+
+/// 本文を 2 つに分け、2 つ目の前で止まる取得元（途中まで書いた状態を作る）。
+struct HalfGatedSource {
+    gate: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    contents: std::collections::HashMap<String, Vec<u8>>,
+    first_len: usize,
+}
+
+impl BlobSource for HalfGatedSource {
+    async fn fetch_into<W>(
+        &self,
+        _upstream: &Upstream,
+        _repository: &str,
+        _digest: &str,
+        _writer: W,
+    ) -> Result<(), BlobFetchError>
+    where
+        W: tokio::io::AsyncWrite + Send + Unpin,
+    {
+        unreachable!("この取得元は open だけを使う")
+    }
+}
+
+impl oci_cache::cache::BlobOpener for HalfGatedSource {
+    async fn open(
+        &self,
+        _upstream: &Upstream,
+        _repository: &str,
+        digest: &str,
+    ) -> Result<oci_cache::cache::OpenedBlob, BlobFetchError> {
+        use futures_util::StreamExt;
+        let content = self.contents[digest].clone();
+        let length = content.len() as u64;
+        let gate = self.gate.lock().unwrap().take();
+        let stream = match gate {
+            Some(gate) => {
+                let (head, tail) = content.split_at(self.first_len);
+                let (head, tail) = (
+                    bytes::Bytes::from(head.to_vec()),
+                    bytes::Bytes::from(tail.to_vec()),
+                );
+                futures_util::stream::once(async move { Ok(head) })
+                    .chain(futures_util::stream::once(async move {
+                        let _ = gate.await;
+                        Ok(tail)
+                    }))
+                    .boxed()
+            }
+            None => {
+                futures_util::stream::once(async move { Ok(bytes::Bytes::from(content)) }).boxed()
+            }
+        };
+        Ok(oci_cache::cache::OpenedBlob {
+            content_length: Some(length),
+            stream,
+        })
+    }
+}
+
+/// REQ-0092: 見込みは、書き込みがファイルシステムへ届いた後にだけ戻す。緩衝に入れただけの
+/// 分（まだ空きに反映されない）は、見込みに残す。
+#[tokio::test]
+async fn relay_decision_keeps_unflushed_bytes_reserved() {
+    use oci_cache::cache::BlobSupply;
+    let big = vec![1u8; 1000];
+    let small = vec![2u8; 10];
+    let contents: std::collections::HashMap<String, Vec<u8>> = [&big, &small]
+        .into_iter()
+        .map(|content| (digest_of(content), content.clone()))
+        .collect();
+    let (release, gate) = tokio::sync::oneshot::channel();
+    let source = HalfGatedSource {
+        gate: std::sync::Mutex::new(Some(gate)),
+        contents,
+        first_len: 100,
+    };
+    let dir = tempdir().unwrap();
+    let floor = 5000u64;
+    let free = free_space(floor + 1000);
+    let mut cache = BlobCache::new(dir.path(), source);
+    let provider_free = Arc::clone(&free);
+    cache.set_free_space(Arc::new(move |_| {
+        Ok(provider_free.load(std::sync::atomic::Ordering::SeqCst))
+    }));
+    let cache = Arc::new(cache);
+    let upstream = Upstream::new("docker.io", "http://127.0.0.1:1".to_string());
+
+    let big_fetch = tokio::spawn({
+        let (cache, upstream, digest) = (Arc::clone(&cache), upstream.clone(), digest_of(&big));
+        async move { cache.get_or_relay(&upstream, "r", &digest, floor).await }
+    });
+    // 最初の 100 バイトを受け取って、緩衝に入れた（flush はまだ）。
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // 見込みが 1000 のままなら、下限 + 950 の空きでは 10 バイトも保存できない
+    // （100 バイトを緩衝に入れた分だけ戻すと、残り 900 + 10 で足りてしまう）。
+    set_free_space(&free, floor + 950);
+    let supply = cache
+        .get_or_relay(&upstream, "r", &digest_of(&small), floor)
+        .await
+        .unwrap();
+    assert!(
+        matches!(supply, BlobSupply::Relayed(_)),
+        "緩衝に入れただけの分の見込みを戻している"
+    );
+
+    release.send(()).unwrap();
+    assert!(matches!(
+        big_fetch.await.unwrap().unwrap(),
+        BlobSupply::Stored(_)
+    ));
+}
+
 /// REQ-0092: 中継でも検証は省かない。内容がダイジェストと一致しない時は、本文を足りない
 /// まま異常終了させ（最後の 1 チャンクを検証の後まで送らない）、保存もしない。
 #[tokio::test]
