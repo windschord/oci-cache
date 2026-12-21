@@ -12,14 +12,14 @@
 //! 再検証状態を持つ。この状態の永続化（`index.redb`）は保存領域を扱う
 //! フェーズ（REQ-0020）で行う。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use oci_client::errors::{DigestError, OciDistributionError, OciErrorCode};
-use oci_client::secrets::RegistryAuth;
-use oci_client::{Reference, RegistryOperation};
+use oci_client::Reference;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 use crate::routing::Upstream;
@@ -86,14 +86,80 @@ pub enum ManifestFetchError {
     NotAcceptable,
 }
 
+/// REQ-0087: 受け取るマニフェストの大きさの既定の上限（バイト）。
+pub const DEFAULT_MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
+
+/// マニフェスト（Image Manifest / Image Index）のうち、このシステムが読む項目
+/// だけを持つ型。他の項目（annotations など）は読み飛ばす。値全体を汎用の木
+/// （`serde_json::Value`）へ展開すると、本文の大きさと入れ子の深さに比例して
+/// 解析の資源を使うため（REQ-0087）。
+#[derive(Debug, Default, serde::Deserialize)]
+pub(crate) struct ManifestDoc {
+    #[serde(rename = "schemaVersion")]
+    schema_version: Option<i64>,
+    #[serde(rename = "mediaType")]
+    media_type: Option<String>,
+    config: Option<DescriptorDoc>,
+    layers: Option<Vec<DescriptorDoc>>,
+    manifests: Option<Vec<DescriptorDoc>>,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct DescriptorDoc {
+    digest: Option<String>,
+}
+
+impl ManifestDoc {
+    /// 本文を解釈する。解釈できなければ `None`（入れ子が深すぎる本文を含む。
+    /// `serde_json` の再帰の上限が働く）。
+    pub(crate) fn parse(content: &[u8]) -> Option<Self> {
+        serde_json::from_slice(content).ok()
+    }
+
+    pub(crate) fn media_type(&self) -> Option<&str> {
+        self.media_type.as_deref()
+    }
+
+    /// config・layers が指すダイジェスト（マニフェストが指す葉）。
+    pub(crate) fn leaf_digests(&self) -> Vec<String> {
+        let config = self.config.iter();
+        let layers = self.layers.iter().flatten();
+        config
+            .chain(layers)
+            .filter_map(|descriptor| descriptor.digest.clone())
+            .collect()
+    }
+
+    /// Image Index の子マニフェストのダイジェスト。
+    pub(crate) fn child_digests(&self) -> Vec<String> {
+        self.manifests
+            .iter()
+            .flatten()
+            .filter_map(|descriptor| descriptor.digest.clone())
+            .collect()
+    }
+
+    /// マニフェストの形をしているか（REQ-0088 の既存内容の記録で、blob を
+    /// 取り込まないために使う）。`schemaVersion` が 2 で、既知のメディアタイプ
+    /// を持つか、config・layers・manifests のいずれかを持つもの。
+    pub(crate) fn looks_like_manifest(&self) -> bool {
+        self.schema_version == Some(2)
+            && (self.media_type().is_some_and(is_known_manifest_media_type)
+                || self.config.is_some()
+                || self.layers.is_some()
+                || self.manifests.is_some())
+    }
+}
+
+/// このシステムが応答の `Content-Type` に使ってよいマニフェストのメディアタイプか。
+pub(crate) fn is_known_manifest_media_type(media_type: &str) -> bool {
+    ACCEPTED_MEDIA_TYPES.contains(&media_type)
+}
+
 /// 本文から `mediaType` フィールドを取り出す。解釈できない、または
 /// フィールドが無ければ `None`（REQ-0033: 無ければ Accept で制限しない）。
 fn parse_media_type(content: &[u8]) -> Option<String> {
-    serde_json::from_slice::<serde_json::Value>(content)
-        .ok()?
-        .get("mediaType")?
-        .as_str()
-        .map(str::to_string)
+    ManifestDoc::parse(content)?.media_type
 }
 
 /// `media_type` が `accept`（クライアントが指定した Accept の範囲）に
@@ -112,11 +178,16 @@ fn is_acceptable(media_type: Option<&str>, accept: Option<&[&str]>) -> bool {
 /// クライアント・認証方式のキャッシュを共有するため、それを包んで使う。
 struct OciManifestSource {
     inner: Arc<OciBlobSource>,
+    /// REQ-0087: 受け取るマニフェストの大きさの上限（バイト）。
+    max_bytes: AtomicU64,
 }
 
 impl OciManifestSource {
     fn new(inner: Arc<OciBlobSource>) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            max_bytes: AtomicU64::new(DEFAULT_MAX_MANIFEST_BYTES),
+        }
     }
 
     async fn pull(
@@ -143,34 +214,19 @@ impl OciManifestSource {
                 Some(accepted_media_types),
             )
             .await?;
-        let (client, _registry) = self.inner.client_and_registry(upstream)?;
-
-        // `oci_client::Client` はトークンを `(registry, repository, operation)`
-        // で分けてキャッシュするが、`RegistryAuth::Bearer` を渡した場合の
-        // 内部の再交渉ロジックは、リポジトリを見ずに渡された値をそのまま
-        // 返す（`_auth` 参照）。`store_auth_if_needed` が保持する認証情報は
-        // レジストリ単位のため、ここで明示的に `client.auth` を呼んで
-        // このリポジトリのキーへ確実に登録しないと、同じ `Client`
-        // （＝同じ上流）で複数のリポジトリを扱った際、後発のリポジトリが
-        // 別のリポジトリ用のトークンを誤って使い回す（blob 取得
-        // （`OciBlobSource::fetch_into`）と同じ理由で必要）。
-        if !matches!(auth, RegistryAuth::Anonymous) {
-            client
-                .auth(reference, &auth, RegistryOperation::Pull)
-                .await
-                .map_err(|source| BlobFetchError::Auth {
-                    upstream: upstream.id.clone(),
-                    source,
-                })?;
-        }
-
-        client
-            .pull_manifest_raw(reference, &auth, accepted_media_types)
+        // REQ-0087: 本文は読み進めながら大きさを数え、上限を超えたら打ち切る
+        // （`oci-client` の `pull_manifest_raw` は本文を丸ごと読むため使わない）。
+        self.inner
+            .get_manifest_capped(
+                upstream,
+                repository,
+                object_ref,
+                reference.digest(),
+                &auth,
+                accepted_media_types,
+                self.max_bytes.load(Ordering::Relaxed),
+            )
             .await
-            .map_err(|source| BlobFetchError::Pull {
-                upstream: upstream.id.clone(),
-                source,
-            })
     }
 
     /// タグ参照で取得する（REQ-0011 の再検証で使う）。呼び出し側が結果を
@@ -355,6 +411,9 @@ pub struct ManifestCache {
     tag_ttl: Duration,
     /// 再検証状態の永続化先（REQ-0080）。`None` なら主記憶だけ。
     persist: Option<Arc<AccessIndex>>,
+    /// 永続化先が無い時の、マニフェストとして保存したダイジェストの記録
+    /// （REQ-0088）。永続化先がある時は、そちらが記録を持つ。
+    local_records: Mutex<HashSet<String>>,
 }
 
 impl ManifestCache {
@@ -379,6 +438,38 @@ impl ManifestCache {
             tag_state: Arc::new(Mutex::new(HashMap::new())),
             tag_ttl,
             persist: None,
+            local_records: Mutex::new(HashSet::new()),
+        }
+    }
+
+    /// REQ-0087: 受け取るマニフェストの大きさの上限（バイト）を差し替える。
+    pub fn set_max_manifest_bytes(&mut self, max_bytes: u64) {
+        self.source.max_bytes.store(max_bytes, Ordering::Relaxed);
+    }
+
+    /// REQ-0087: 受け取るマニフェストの大きさの上限（バイト）。
+    pub fn max_manifest_bytes(&self) -> u64 {
+        self.source.max_bytes.load(Ordering::Relaxed)
+    }
+
+    /// REQ-0088: `digest` がマニフェストとして保存した内容として記録されているか。
+    fn is_recorded(&self, digest: &str) -> bool {
+        match &self.persist {
+            Some(index) => index.is_manifest(digest),
+            None => self.local_records.lock().unwrap().contains(digest),
+        }
+    }
+
+    /// REQ-0088: マニフェストとして保存した内容として記録する。
+    fn record(&self, digest: &str) {
+        match &self.persist {
+            Some(index) => index.record_manifest(digest),
+            None => {
+                self.local_records
+                    .lock()
+                    .unwrap()
+                    .insert(digest.to_string());
+            }
         }
     }
 
@@ -512,16 +603,28 @@ impl ManifestCache {
                 // REQ-0042: 既存ファイルの有無を取得前に見ておくことで、
                 // 上流へ問い合わせずに済んだか（hit）を判定する。
                 // `BlobCache::get` 自身は命中・不命中を返り値で区別しない。
+                // REQ-0088: マニフェストとして記録されていない内容は命中にしない。
                 let hit = match self.digest_store.blob_path(digest) {
-                    Ok(path) => tokio::fs::try_exists(&path).await.unwrap_or(false),
+                    Ok(path) => {
+                        self.is_recorded(digest)
+                            && tokio::fs::try_exists(&path).await.unwrap_or(false)
+                    }
                     Err(_) => false,
                 };
                 // 取得（または命中）から読み込みまでの間に、定期的な退避が実体を
                 // 消すことがある。その時は取得し直す（blob の配信経路と同じ扱い）。
                 let mut attempt = 0;
                 let content = loop {
+                    if !self.is_recorded(digest) {
+                        // REQ-0088: マニフェストとして保存した記録が無い内容（blob として
+                        // 保存されたもの、記録を持たない旧い保存を含む）は読まず、上流へ
+                        // マニフェストとして取りに行く。上流が返せば、その時に記録する。
+                        break self
+                            .confirm_manifest_by_digest(upstream, repository, digest)
+                            .await?;
+                    }
                     let path = self.digest_store.get(upstream, repository, digest).await?;
-                    match tokio::fs::read(&path).await {
+                    match self.read_capped(&path).await {
                         Ok(content) => break content,
                         Err(err) if err.kind() == std::io::ErrorKind::NotFound && attempt < 2 => {
                             attempt += 1;
@@ -700,6 +803,8 @@ impl ManifestCache {
         {
             Ok((content, digest)) => {
                 self.digest_store.store(&digest, &content).await?;
+                // REQ-0088: マニフェストとして保存した内容として記録する。
+                self.record(&digest);
                 self.put_tag_state(
                     key,
                     TagState {
@@ -780,7 +885,12 @@ impl ManifestCache {
                 let Ok(path) = self.digest_store.blob_path(digest) else {
                     return Ok(None);
                 };
-                let Ok(content) = tokio::fs::read(&path).await else {
+                // REQ-0088: マニフェストとして記録された内容だけを返す。
+                if !self.is_recorded(digest) {
+                    return Ok(None);
+                }
+                // REQ-0087: 上限を超えるものは読まない。
+                let Ok(content) = self.read_capped(&path).await else {
                     return Ok(None);
                 };
                 let media_type = parse_media_type(&content);
@@ -892,9 +1002,60 @@ impl ManifestCache {
         (now.saturating_duration_since(fetched_at) < self.tag_ttl).then_some(state)
     }
 
+    /// 保存済みのマニフェストを読む。マニフェストとして記録された内容に限る
+    /// （REQ-0088）。上限を超えるものは読まない（REQ-0087）。
     async fn read_stored(&self, digest: &str) -> Result<Vec<u8>, BlobFetchError> {
         let path = self.digest_store.blob_path(digest)?;
-        tokio::fs::read(&path).await.map_err(BlobFetchError::Io)
+        if !self.is_recorded(digest) {
+            return Err(BlobFetchError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "マニフェストとして記録されていません",
+            )));
+        }
+        self.read_capped(&path).await.map_err(BlobFetchError::Io)
+    }
+
+    /// 大きさが上限（REQ-0087）以下のファイルだけを読む。開いたファイルの大きさを
+    /// 確かめ、読む量も上限で打ち切る（確認の後に差し替えられても超えさせない）。
+    async fn read_capped(&self, path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+        use tokio::io::AsyncReadExt;
+        let limit = self.max_manifest_bytes();
+        let file = tokio::fs::File::open(path).await?;
+        let too_large = || {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "保存済みの内容がマニフェストの大きさの上限を超えています",
+            )
+        };
+        if file.metadata().await?.len() > limit {
+            return Err(too_large());
+        }
+        let mut content = Vec::new();
+        file.take(limit.saturating_add(1))
+            .read_to_end(&mut content)
+            .await?;
+        if content.len() as u64 > limit {
+            return Err(too_large());
+        }
+        Ok(content)
+    }
+
+    /// ダイジェスト参照のマニフェストを、記録の有無にかかわらず上流から取り直して
+    /// 確かめ、保存して記録する（REQ-0088）。保存名がダイジェストなので、既に同じ名前の
+    /// 実体があれば内容は同一で、書き直さない。
+    async fn confirm_manifest_by_digest(
+        &self,
+        upstream: &Upstream,
+        repository: &str,
+        digest: &str,
+    ) -> Result<Vec<u8>, BlobFetchError> {
+        let content = self
+            .source
+            .fetch_by_digest(upstream, repository, digest)
+            .await?;
+        self.digest_store.store(digest, &content).await?;
+        self.record(digest);
+        Ok(content.to_vec())
     }
 }
 

@@ -37,6 +37,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use tokio::io::AsyncReadExt;
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::cache::{BlobCache, BlobFetchError, OciBlobSource};
@@ -50,9 +51,6 @@ const STALE_TEMP_FILE_AGE: std::time::Duration = std::time::Duration::from_secs(
 
 /// 退避で保存済みデータの合計サイズを下げる先（上限に対する割合）。
 const LOW_WATERMARK_PERCENT: u64 = 90;
-
-/// 参照を辿るために読み込むマニフェストの最大の大きさ（バイト）。
-const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 
 /// 保存領域全体を束ねる。blob の取得・保存（REQ-0010 / REQ-0051 は
 /// `crate::cache` が担う）に加えて、容量に基づく退避（REQ-0023）、
@@ -86,6 +84,8 @@ pub struct Layout {
     route_records: Option<Arc<dyn RouteRecords>>,
     /// 整理の節目で呼ぶ関数（テスト用）。
     prune_hook: Option<PruneHook>,
+    /// 参照を辿るために読み込むマニフェストの最大の大きさ（バイト。REQ-0087）。
+    max_manifest_bytes: u64,
 }
 
 impl Layout {
@@ -130,6 +130,7 @@ impl Layout {
             tag_state_records: None,
             route_records: None,
             prune_hook: None,
+            max_manifest_bytes: crate::cache::DEFAULT_MAX_MANIFEST_BYTES,
         })
     }
 
@@ -231,6 +232,12 @@ impl Layout {
             }
         }
         self.request_maintenance_if_over_capacity();
+    }
+
+    /// REQ-0087: 参照を辿るために読み込むマニフェストの最大の大きさを差し替える
+    /// （組み立て時の設定の反映に使う）。
+    pub fn set_max_manifest_bytes(&mut self, max_bytes: u64) {
+        self.max_manifest_bytes = max_bytes;
     }
 
     /// REQ-0027: 上限を差し替える（組み立て時の設定の反映に使う）。
@@ -823,10 +830,7 @@ impl Layout {
             }
         }
         while let Some(digest) = queue.pop() {
-            // タグから導出する範囲だけに、読み込みの上限を掛ける。
-            let referenced = self
-                .referenced_digests(&digest, Some(MAX_MANIFEST_BYTES))
-                .await;
+            let referenced = self.referenced_digests(&digest, true).await;
             // 読めない参照先があると、その子や config・layers が拒否から漏れる。
             // 部分的な結果を返さず、誤りにして運用者にやり直させる。
             // 子の保存が無いのは普通（選ばれたプラットフォームの分だけ保存される）。
@@ -849,6 +853,72 @@ impl Layout {
             manifests: manifests.into_iter().collect(),
             blobs: blobs.into_iter().collect(),
         }))
+    }
+
+    /// REQ-0088: この要求より前に保存された内容を、マニフェストとして記録する。
+    ///
+    /// それまでは、マニフェストとして保存した記録を持たなかった。タグ索引と
+    /// タグの再検証状態が指すダイジェストと、そこから Image Index の子として
+    /// 辿れるダイジェストのうち、記録が無く、実体があり、大きさが上限以下で、
+    /// マニフェストの形をしているものを記録する。記録済みのものは読まない。
+    /// 大きさを確かめてから読むので、巨大な実体を主記憶に載せない。
+    /// 記録した件数を返す。起動時（配信を始める前）に呼ぶ。
+    pub async fn backfill_manifest_records(&self) -> Result<usize, BlobFetchError> {
+        let mut roots = Vec::new();
+        for upstream_id in self.list_upstream_ids().await? {
+            roots.extend(
+                self.tag_index(&upstream_id)?
+                    .all_digests()
+                    .await
+                    .map_err(BlobFetchError::Io)?,
+            );
+        }
+        if let Some(records) = &self.tag_state_records {
+            roots.extend(records.tag_states().into_iter().map(|key| key.digest));
+        }
+        let mut seen = HashSet::new();
+        let mut queue: Vec<String> = roots
+            .into_iter()
+            .filter(|digest| seen.insert(digest.clone()))
+            .collect();
+        let mut recorded = 0;
+        while let Some(digest) = queue.pop() {
+            if self.access.is_manifest(&digest) {
+                continue;
+            }
+            let Some(doc) = self.read_manifest_doc(&digest).await else {
+                continue;
+            };
+            if !doc.looks_like_manifest() {
+                continue;
+            }
+            self.access.record_manifest(&digest);
+            recorded += 1;
+            for child in doc.child_digests() {
+                if seen.insert(child.clone()) {
+                    queue.push(child);
+                }
+            }
+        }
+        Ok(recorded)
+    }
+
+    /// 保存済みのダイジェストの内容を、大きさが上限以下の時だけ読んで解釈する。
+    async fn read_manifest_doc(&self, digest: &str) -> Option<crate::cache::ManifestDoc> {
+        let path = self.blobs.blob_path(digest).ok()?;
+        let file = tokio::fs::File::open(&path).await.ok()?;
+        if file.metadata().await.ok()?.len() > self.max_manifest_bytes {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        file.take(self.max_manifest_bytes.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .await
+            .ok()?;
+        if bytes.len() as u64 > self.max_manifest_bytes {
+            return None;
+        }
+        crate::cache::ManifestDoc::parse(&bytes)
     }
 
     /// 現在どの上流のどのタグからも（直接・間接に）辿れるダイジェストの集合。
@@ -885,8 +955,14 @@ impl Layout {
         }
 
         while let Some(digest) = queue.pop() {
-            // GC は上限を掛けない。読み飛ばすと、その子が未参照に見えて回収される。
-            let referenced = self.referenced_digests(&digest, None).await;
+            // タグが直接指すマニフェストが上限を超える場合は、辿れないものとして回収を
+            // 見送る（読み飛ばすと、その子が未参照に見えて回収される）。Image Index の
+            // 子として挙げられただけの、上限を超える実体（blob として保存された大きな
+            // 内容など）は、マニフェストとして保存したものではないので、参照を持たない
+            // ものとして扱う（辿れないとして回収を止めると、要求だけで回収を止められる）。
+            let referenced = self
+                .referenced_digests(&digest, direct.contains(&digest))
+                .await;
             // タグが直接指すマニフェストが無い場合も、辿れない（子が無いのは普通）。
             if referenced.unreadable || (referenced.missing && direct.contains(&digest)) {
                 live.unreadable.push(digest.clone());
@@ -915,72 +991,69 @@ impl Layout {
     /// マニフェストの内容が参照するダイジェストを、キューに積んでよいか
     /// どうかで分けて返す。読めない・解釈できない場合は両方とも空
     /// （そのマニフェスト自身は呼び出し元が既に live 集合へ加えている）。
+    ///
+    /// 読むのは [`Layout::max_manifest_bytes`] 以下のものだけで（REQ-0087）、
+    /// Image Index が子として巨大な blob を指していても、それを主記憶に載せない
+    /// （REQ-0051 の趣旨）。上限を超えるものは、`oversize_is_unreadable` なら
+    /// 参照を辿れないもの（`unreadable`）、そうでなければ参照を持たないものとして扱う。
     async fn referenced_digests(
         &self,
         manifest_digest: &str,
-        max_bytes: Option<u64>,
+        oversize_is_unreadable: bool,
     ) -> ReferencedDigests {
         let Ok(path) = self.blobs.blob_path(manifest_digest) else {
             return ReferencedDigests::unreadable();
         };
-        // マニフェストは小さい（レジストリは 4 MiB 程度で拒否する）。Image Index が
-        // 子として巨大な blob を指していても、それを丸ごと主記憶に載せない
-        // （REQ-0051 の趣旨）。上限を超えるものは、参照を辿れないものとして扱う。
-        // 上限を掛けるのは、辿れなくても害の小さい呼び出し（拒否の導出）だけ。
-        if let Some(max_bytes) = max_bytes {
-            match tokio::fs::metadata(&path).await {
-                Ok(meta) if meta.len() <= max_bytes => {}
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                    return ReferencedDigests {
-                        missing: true,
-                        ..ReferencedDigests::default()
-                    };
-                }
-                _ => return ReferencedDigests::unreadable(),
-            }
-        }
-        let bytes = match tokio::fs::read(&path).await {
-            Ok(bytes) => bytes,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return ReferencedDigests {
-                    missing: true,
-                    ..ReferencedDigests::default()
-                };
-            }
+        let missing = || ReferencedDigests {
+            missing: true,
+            ..ReferencedDigests::default()
+        };
+        let file = match tokio::fs::File::open(&path).await {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return missing(),
             Err(_) => return ReferencedDigests::unreadable(),
         };
-        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        let too_large = if file
+            .metadata()
+            .await
+            .is_ok_and(|meta| meta.len() <= self.max_manifest_bytes)
+        {
+            None
+        } else {
+            Some(if oversize_is_unreadable {
+                ReferencedDigests::unreadable()
+            } else {
+                ReferencedDigests::default()
+            })
+        };
+        if let Some(result) = too_large {
+            return result;
+        }
+        // 確認の後に差し替えられても超えて読まないよう、読む量も打ち切る。
+        let mut bytes = Vec::new();
+        if file
+            .take(self.max_manifest_bytes.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .await
+            .is_err()
+        {
+            return ReferencedDigests::unreadable();
+        }
+        if bytes.len() as u64 > self.max_manifest_bytes {
+            return if oversize_is_unreadable {
+                ReferencedDigests::unreadable()
+            } else {
+                ReferencedDigests::default()
+            };
+        }
+        // 必要な項目だけを型付きで解釈する（入れ子の深い本文は解釈に失敗し、
+        // 辿れないものとして扱う）。
+        let Some(doc) = crate::cache::ManifestDoc::parse(&bytes) else {
             return ReferencedDigests::unreadable();
         };
-
-        let mut leaves = Vec::new();
-        if let Some(digest) = value
-            .get("config")
-            .and_then(|c| c.get("digest"))
-            .and_then(|d| d.as_str())
-        {
-            leaves.push(digest.to_string());
-        }
-        if let Some(entries) = value.get("layers").and_then(|v| v.as_array()) {
-            for entry in entries {
-                if let Some(digest) = entry.get("digest").and_then(|d| d.as_str()) {
-                    leaves.push(digest.to_string());
-                }
-            }
-        }
-
-        let mut children = Vec::new();
-        if let Some(entries) = value.get("manifests").and_then(|v| v.as_array()) {
-            for entry in entries {
-                if let Some(digest) = entry.get("digest").and_then(|d| d.as_str()) {
-                    children.push(digest.to_string());
-                }
-            }
-        }
-
         ReferencedDigests {
-            leaves,
-            children,
+            leaves: doc.leaf_digests(),
+            children: doc.child_digests(),
             unreadable: false,
             missing: false,
         }

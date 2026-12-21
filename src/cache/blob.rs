@@ -66,6 +66,9 @@ pub enum BlobFetchError {
         #[source]
         source: OciDistributionError,
     },
+    /// 上流から受け取るマニフェストが大きさの上限を超えた（REQ-0087）。
+    #[error("上流レジストリ '{upstream}' のマニフェストが大きさの上限（{limit} バイト）を超えたため、保存も中継もしません")]
+    ManifestTooLarge { upstream: String, limit: u64 },
     #[error("blob の保存に失敗しました")]
     Io(#[source] std::io::Error),
 }
@@ -442,6 +445,87 @@ impl OciBlobSource {
         (hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then(|| digest.to_string())
     }
 
+    /// マニフェストを `GET` する（REQ-0087）。本文は読み進めながら大きさを数え、
+    /// `max_bytes` を超えた時点で読むのをやめる（宣言された長さの確認だけでは、
+    /// 長さを偽る応答や長さを持たない分割転送で主記憶を使い切られる）。
+    ///
+    /// 上流のエラー応答と受信内容のダイジェスト検証は、`oci-client` の
+    /// `pull_manifest_raw` と同じ誤りの型（[`OciDistributionError`]）で返す。
+    /// 認可の拒否・不存在・ダイジェストの不一致（REQ-0013 / REQ-0076）の判定が
+    /// その型に基づくため。リダイレクトは追わない（`probe_client`。SSRF 対策）。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn get_manifest_capped(
+        &self,
+        upstream: &Upstream,
+        repository: &str,
+        reference: &str,
+        reference_digest: Option<&str>,
+        auth: &RegistryAuth,
+        accept: &[&str],
+        max_bytes: u64,
+    ) -> Result<(bytes::Bytes, String), BlobFetchError> {
+        let url = format!(
+            "{}/v2/{repository}/manifests/{reference}",
+            upstream.base_url
+        );
+        let pull_err = |source: OciDistributionError| BlobFetchError::Pull {
+            upstream: upstream.id.clone(),
+            source,
+        };
+        let mut request = self
+            .probe_client
+            .get(&url)
+            .header(reqwest::header::ACCEPT, accept.join(","));
+        if let RegistryAuth::Bearer(token) = auth {
+            request = request.bearer_auth(token);
+        }
+        let mut response = request
+            .send()
+            .await
+            .map_err(|err| pull_err(OciDistributionError::RequestError(err)))?;
+        let status = response.status();
+        let digest_header = response
+            .headers()
+            .get("docker-content-digest")
+            .and_then(|value| value.to_str().ok())
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+
+        if status != reqwest::StatusCode::OK {
+            // エラー応答の本文は診断のためだけに読む。大きさは別に絞る。
+            let body = read_capped_body(&mut response, ERROR_BODY_LIMIT)
+                .await
+                .unwrap_or_default();
+            return Err(pull_err(registry_error(status, &body, &url)));
+        }
+
+        if response
+            .content_length()
+            .is_some_and(|length| length > max_bytes)
+        {
+            return Err(BlobFetchError::ManifestTooLarge {
+                upstream: upstream.id.clone(),
+                limit: max_bytes,
+            });
+        }
+        let body = match read_capped_body(&mut response, max_bytes).await {
+            Ok(body) => body,
+            Err(CappedReadError::TooLarge) => {
+                return Err(BlobFetchError::ManifestTooLarge {
+                    upstream: upstream.id.clone(),
+                    limit: max_bytes,
+                });
+            }
+            Err(CappedReadError::Request(err)) => {
+                return Err(pull_err(OciDistributionError::RequestError(err)));
+            }
+        };
+
+        let digest = validate_manifest_digest(&body, digest_header.as_deref(), reference_digest)
+            .map_err(|err| pull_err(OciDistributionError::DigestError(err)))?;
+        Ok((body, digest))
+    }
+
     /// 匿名トークンで、取得しようとしている対象（`object_path`）へ実際に
     /// 到達できるかを `HEAD` で確認する。`GET` ではなく `HEAD` を使うのは
     /// 本文を転送せずに済むうえ、ghcr.io は `GET` にだけリダイレクト
@@ -757,6 +841,108 @@ impl<S> Drop for InFlightReservation<'_, S> {
     fn drop(&mut self) {
         self.cache
             .release_in_flight(&self.digest, Arc::clone(&self.entry));
+    }
+}
+
+/// エラー応答の本文として読む量の上限（診断用。エラーの解釈に足りる大きさ）。
+const ERROR_BODY_LIMIT: u64 = 64 * 1024;
+
+enum CappedReadError {
+    TooLarge,
+    Request(reqwest::Error),
+}
+
+/// 応答の本文を `limit` バイトまで読む。超えたら `TooLarge`（残りは読まない）。
+async fn read_capped_body(
+    response: &mut reqwest::Response,
+    limit: u64,
+) -> Result<bytes::Bytes, CappedReadError> {
+    let mut body = bytes::BytesMut::new();
+    while let Some(chunk) = response.chunk().await.map_err(CappedReadError::Request)? {
+        if (body.len() as u64).saturating_add(chunk.len() as u64) > limit {
+            return Err(CappedReadError::TooLarge);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body.freeze())
+}
+
+/// 200 以外の応答を、`oci-client`（`validate_registry_response`）と同じ種類の
+/// 誤りへ写す。呼び出し側の分類（認可の拒否・不存在）がその型に依るため。
+fn registry_error(status: reqwest::StatusCode, body: &[u8], url: &str) -> OciDistributionError {
+    match status {
+        reqwest::StatusCode::UNAUTHORIZED => OciDistributionError::UnauthorizedError {
+            url: url.to_string(),
+        },
+        s if s.is_success() => OciDistributionError::SpecViolationError(format!(
+            "Expected HTTP Status {}, got {} instead",
+            reqwest::StatusCode::OK,
+            status
+        )),
+        s if s.is_client_error() => {
+            match serde_json::from_slice::<oci_client::errors::OciEnvelope>(body) {
+                Ok(envelope) => OciDistributionError::RegistryError {
+                    envelope,
+                    url: url.to_string(),
+                },
+                Err(_) => OciDistributionError::ServerError {
+                    code: s.as_u16(),
+                    url: url.to_string(),
+                    message: String::from_utf8_lossy(body).to_string(),
+                },
+            }
+        }
+        s => OciDistributionError::ServerError {
+            code: s.as_u16(),
+            url: url.to_string(),
+            message: String::from_utf8_lossy(body).to_string(),
+        },
+    }
+}
+
+/// 受信したマニフェスト本文のダイジェストを検証して返す（`oci-client` の
+/// `validate_digest` と同じ規則）。上流が付けた `Docker-Content-Digest` と要求の
+/// ダイジェストの双方があれば両方と照合し、どちらも無ければ sha256 を計算する。
+fn validate_manifest_digest(
+    body: &[u8],
+    header: Option<&str>,
+    reference: Option<&str>,
+) -> Result<String, oci_client::errors::DigestError> {
+    use oci_client::errors::DigestError;
+    use sha2::Digest as _;
+
+    fn calculate_and_validate(body: &[u8], expected: &str) -> Result<String, DigestError> {
+        let (algorithm, hex_value) = expected
+            .split_once(':')
+            .ok_or(DigestError::MissingAlgorithm)?;
+        let calculated = match algorithm {
+            "sha256" => hex::encode(sha2::Sha256::digest(body)),
+            "sha384" => hex::encode(sha2::Sha384::digest(body)),
+            "sha512" => hex::encode(sha2::Sha512::digest(body)),
+            other => return Err(DigestError::UnsupportedAlgorithm(other.to_string())),
+        };
+        if calculated != hex_value {
+            return Err(DigestError::VerificationError {
+                expected: expected.to_string(),
+                actual: format!("{algorithm}:{calculated}"),
+            });
+        }
+        Ok(expected.to_string())
+    }
+
+    match (header, reference) {
+        (Some(header), Some(reference)) if header == reference => {
+            calculate_and_validate(body, header)
+        }
+        (Some(header), Some(reference)) => {
+            calculate_and_validate(body, reference)?;
+            calculate_and_validate(body, header)
+        }
+        (Some(digest), None) | (None, Some(digest)) => calculate_and_validate(body, digest),
+        (None, None) => Ok(format!(
+            "sha256:{}",
+            hex::encode(sha2::Sha256::digest(body))
+        )),
     }
 }
 

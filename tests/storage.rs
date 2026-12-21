@@ -436,8 +436,9 @@ async fn store_oversized_index(layout: &Layout) -> (String, String) {
     (index_digest, child_digest)
 }
 
-/// REQ-0025: 拒否の導出のために掛ける読み込みの上限（4 MiB）は、GC には掛けない。
-/// 掛けると、上限を超える正常な Image Index の子が未参照に見えて回収される。
+/// REQ-0025 / REQ-0087: タグが直接指すマニフェストが読み込みの上限（4 MiB）を超える時、
+/// GC は読み飛ばさず、辿れないものとして回収を見送る。読み飛ばすと、上限を超える
+/// Image Index の子が未参照に見えて回収される。
 #[tokio::test]
 async fn gc_still_follows_an_image_index_larger_than_the_derivation_limit() {
     let root = tempdir().unwrap();
@@ -452,6 +453,40 @@ async fn gc_still_follows_an_image_index_larger_than_the_derivation_limit() {
             .join(child_digest.strip_prefix("sha256:").unwrap())
             .exists(),
         "上限を超える Image Index の子が GC で回収された"
+    );
+}
+
+/// REQ-0087: Image Index が子として挙げただけの、上限を超える実体（blob として保存された
+/// 大きな内容）は、マニフェストとして保存したものではない。読まず、参照を持たないものとして
+/// 扱い、それが理由で回収が止まらない（要求を送るだけで回収を止められないように）。
+#[tokio::test]
+async fn gc_is_not_stalled_by_an_oversized_child_listed_by_an_index() {
+    let root = tempdir().unwrap();
+    let layout = Layout::new(root.path(), Some(u64::MAX)).unwrap();
+    let big = vec![b'x'; 5 * 1024 * 1024];
+    let big_digest = digest_of(&big);
+    let index = serde_json::to_vec(&serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.index.v1+json",
+        "manifests": [{"digest": big_digest, "mediaType": "application/vnd.oci.image.manifest.v1+json", "size": 0}],
+    }))
+    .unwrap();
+    let index_digest = digest_of(&index);
+    let orphan = b"orphan blob".to_vec();
+    let orphan_digest = digest_of(&orphan);
+    layout.store_blob(&big_digest, &big).await.unwrap();
+    layout.store_blob(&index_digest, &index).await.unwrap();
+    layout.store_blob(&orphan_digest, &orphan).await.unwrap();
+    layout
+        .put_tag("docker.io", "library/big", "1", &index_digest)
+        .await
+        .unwrap();
+
+    let collected = layout.collect_garbage().await.unwrap();
+
+    assert!(
+        collected.contains(&orphan_digest),
+        "上限を超える子のために回収が止まっている"
     );
 }
 

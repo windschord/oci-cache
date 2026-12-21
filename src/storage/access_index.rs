@@ -35,6 +35,8 @@ const ROUTING_FINGERPRINT_KEY: &str = "routing_order_fingerprint";
 /// 秒で保存していた旧形式の表（`tag_state`）とは名前を分けてある。同じ名前で
 /// 単位だけ変えると、旧い値をミリ秒として読んでしまい、誤って「大昔」に解釈する。
 const TAG_TABLE: TableDefinition<&str, (&str, u64)> = TableDefinition::new("tag_state_ms");
+/// マニフェストとして取得し保存したダイジェスト（REQ-0088）。値は使わない。
+const MANIFEST_TABLE: TableDefinition<&str, u8> = TableDefinition::new("manifest_digests");
 /// 旧形式（秒）の表。起動時に捨てる（期限切れ扱いで再検証される）。
 const LEGACY_TAG_TABLE: TableDefinition<&str, (&str, u64)> = TableDefinition::new("tag_state");
 
@@ -118,6 +120,10 @@ struct State {
     /// 永続化されていない、設定順序の指紋の更新。
     routing_fingerprint: Option<String>,
     tags: Pending<(String, u64)>,
+    /// マニフェストとして保存したダイジェスト（REQ-0088）。
+    manifests: HashSet<String>,
+    /// 永続化されていない、マニフェストの記録の変更（`None` は削除）。
+    manifest_ops: HashMap<String, Option<u8>>,
 }
 
 impl State {
@@ -136,6 +142,10 @@ impl State {
                 self.total -= old.size;
                 self.dirty.remove(digest);
                 self.removed.insert(digest.to_string());
+                // 実体を消すので、マニフェストとしての記録も外す（取り直した時に記録し直す）。
+                if self.manifests.remove(digest) {
+                    self.manifest_ops.insert(digest.to_string(), None);
+                }
                 true
             }
             None => false,
@@ -170,6 +180,7 @@ impl AccessIndex {
             write_txn.open_table(ROUTING_TABLE)?;
             write_txn.open_table(META_TABLE)?;
             write_txn.open_table(TAG_TABLE)?;
+            write_txn.open_table(MANIFEST_TABLE)?;
         }
         // 秒で保存していた旧形式の表は読み捨てる。
         write_txn.delete_table(LEGACY_TAG_TABLE)?;
@@ -188,6 +199,12 @@ impl AccessIndex {
             state.entries.insert(digest, Entry { size, seq });
         }
         drop((sizes, access));
+        let manifests = read_txn.open_table(MANIFEST_TABLE)?;
+        for item in manifests.iter()? {
+            let (key, _) = item?;
+            state.manifests.insert(key.value().to_string());
+        }
+        drop(manifests);
         drop(read_txn);
 
         Ok(Self {
@@ -269,6 +286,20 @@ impl AccessIndex {
         match state.entries.get(digest) {
             Some(entry) if entry.seq == seq => state.remove(digest),
             _ => false,
+        }
+    }
+
+    /// `digest` がマニフェストとして保存した内容として記録されているか（REQ-0088）。
+    pub fn is_manifest(&self, digest: &str) -> bool {
+        self.lock().manifests.contains(digest)
+    }
+
+    /// `digest` をマニフェストとして保存した内容として記録する（REQ-0088）。
+    /// 次の `flush` で永続化する。
+    pub fn record_manifest(&self, digest: &str) {
+        let mut state = self.lock();
+        if state.manifests.insert(digest.to_string()) {
+            state.manifest_ops.insert(digest.to_string(), Some(1));
         }
     }
 
@@ -382,6 +413,7 @@ impl AccessIndex {
             || !state.routing.is_empty()
             || state.routing_fingerprint.is_some()
             || !state.tags.is_empty()
+            || !state.manifest_ops.is_empty()
     }
 
     pub fn contains(&self, digest: &str) -> bool {
@@ -416,26 +448,28 @@ impl AccessIndex {
             .flush_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (upserts, removals, routing, fingerprint, tags) = {
+        let (upserts, removals, routing, fingerprint, tags, manifest_ops) = {
             let mut state = self.lock();
             if state.dirty.is_empty()
                 && state.removed.is_empty()
                 && state.routing.is_empty()
                 && state.routing_fingerprint.is_none()
                 && state.tags.is_empty()
+                && state.manifest_ops.is_empty()
             {
                 return Ok(());
             }
             let routing = std::mem::take(&mut state.routing);
             let fingerprint = state.routing_fingerprint.take();
             let tags = std::mem::take(&mut state.tags);
+            let manifest_ops = std::mem::take(&mut state.manifest_ops);
             let dirty = std::mem::take(&mut state.dirty);
             let removed = std::mem::take(&mut state.removed);
             let upserts: Vec<(String, Entry)> = dirty
                 .into_iter()
                 .filter_map(|digest| state.entries.get(&digest).map(|entry| (digest, *entry)))
                 .collect();
-            (upserts, removed, routing, fingerprint, tags)
+            (upserts, removed, routing, fingerprint, tags, manifest_ops)
         };
 
         let result = (|| -> Result<(), redb::Error> {
@@ -481,6 +515,13 @@ impl AccessIndex {
                         None => tag_table.remove(key.as_str())?,
                     };
                 }
+                let mut manifest_table = write_txn.open_table(MANIFEST_TABLE)?;
+                for (digest, value) in &manifest_ops {
+                    match value {
+                        Some(marker) => manifest_table.insert(digest.as_str(), *marker)?,
+                        None => manifest_table.remove(digest.as_str())?,
+                    };
+                }
             }
             write_txn.commit()?;
             Ok(())
@@ -505,6 +546,10 @@ impl AccessIndex {
                 state.routing_fingerprint = fingerprint;
             }
             state.tags.restore(tags);
+            // 書けなかった分を戻す。その間に変更されたものは、新しい状態を優先する。
+            for (digest, value) in manifest_ops {
+                state.manifest_ops.entry(digest).or_insert(value);
+            }
         }
         result
     }
