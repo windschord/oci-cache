@@ -18,7 +18,10 @@ mod blob;
 mod manifest;
 
 pub(crate) use blob::read_capped_body;
-pub use blob::{BlobCache, BlobFetchError, BlobSource, OciBlobSource};
+pub use blob::{
+    filesystem_free_space, BlobCache, BlobFetchError, BlobOpener, BlobSource, BlobSupply,
+    FreeSpaceFn, OciBlobSource, OpenedBlob, RelayedBlob, MAX_CONCURRENT_BLOB_FETCHES,
+};
 pub(crate) use manifest::{is_known_manifest_media_type, ManifestDoc};
 pub use manifest::{
     CachedManifest, ManifestCache, ManifestFetchError, ManifestReference, ManifestResponse,

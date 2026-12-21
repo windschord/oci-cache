@@ -17,11 +17,13 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router as AxumRouter;
+use futures_util::StreamExt;
 use metrics_exporter_prometheus::PrometheusHandle;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use crate::cache::{
-    BlobFetchError, ManifestCache, ManifestFetchError, ManifestReference, OciBlobSource,
+    BlobFetchError, BlobSupply, FreeSpaceFn, ManifestCache, ManifestFetchError, ManifestReference,
+    OciBlobSource,
 };
 use crate::routing::{
     HttpUpstreamProbe, InMemoryRoutingMemo, Router as UpstreamRouter, RoutingConfig, RoutingError,
@@ -196,6 +198,26 @@ impl AppState {
         Arc::get_mut(&mut self.layout)
             .expect("組み立ての途中で保存領域が共有されている")
             .set_capacity_bytes(capacity_bytes);
+        self
+    }
+
+    /// 上流から同時に取得する blob の数の上限を差し替える（テスト用。本番は REQ-0091 の
+    /// 固定値 32 件で、設定項目は無い）。組み立ての途中で呼ぶこと。
+    #[doc(hidden)]
+    pub fn with_blob_fetch_limit_for_test(mut self, limit: usize) -> Self {
+        Arc::get_mut(&mut self.layout)
+            .expect("組み立ての途中で保存領域が共有されている")
+            .set_blob_fetch_limit(limit);
+        self
+    }
+
+    /// 保存先ファイルシステムの空き容量の取得方法を差し替える（テスト用。REQ-0092）。
+    /// 組み立ての途中で呼ぶこと。
+    #[doc(hidden)]
+    pub fn with_free_space_provider_for_test(mut self, provider: FreeSpaceFn) -> Self {
+        Arc::get_mut(&mut self.layout)
+            .expect("組み立ての途中で保存領域が共有されている")
+            .set_free_space_provider(provider);
         self
     }
 
@@ -538,8 +560,12 @@ async fn handle_v2_request(
             let mut attempts = 0;
             loop {
                 attempts += 1;
-                match state.layout.get_blob(upstream, repository, reference).await {
-                    Ok(path) => match tokio::fs::File::open(&path).await {
+                match state
+                    .layout
+                    .serve_blob(upstream, repository, reference)
+                    .await
+                {
+                    Ok(BlobSupply::Stored(path)) => match tokio::fs::File::open(&path).await {
                         Ok(file) => {
                             state.stats.record_blob(false);
                             break serve_file(file, range).await;
@@ -549,6 +575,11 @@ async fn handle_v2_request(
                         }
                         Err(_) => break StatusCode::INTERNAL_SERVER_ERROR.into_response(),
                     },
+                    // REQ-0092: 空きが下限を割りそうなので、保存せず中継する。
+                    Ok(BlobSupply::Relayed(relayed)) => {
+                        state.stats.record_blob(false);
+                        break relay_response(relayed, range);
+                    }
                     Err(err) => break upstream_error_status(&err).into_response(),
                 }
             }
@@ -815,9 +846,77 @@ async fn serve_file(file: tokio::fs::File, range: Option<&str>) -> Response {
     }
 }
 
+/// 保存せずに中継する blob の応答（REQ-0092）。
+///
+/// 本文は上流から読み進めながら返す。ダイジェストの不一致は、ストリームの最後の
+/// 要素の `Err` として届き、本文がそこで異常終了する（クライアントは成功として受け取らない）。
+/// 範囲指定（REQ-0035）は、全体の長さが分かる時だけ受け付け、全体を受信して検証しながら
+/// 指定された範囲だけを返す。長さが分からない時は、範囲指定を無視して全体を返す。
+fn relay_response(relayed: crate::cache::RelayedBlob, range: Option<&str>) -> Response {
+    let crate::cache::RelayedBlob {
+        content_length,
+        stream,
+    } = relayed;
+    let ranged = content_length.zip(range.and_then(parse_range_header));
+    match ranged {
+        None => {
+            let mut response = axum::body::Body::from_stream(stream).into_response();
+            let headers = response.headers_mut();
+            headers.insert(CONTENT_TYPE_HEADER, UNKNOWN_CONTENT_TYPE.parse().unwrap());
+            headers.insert(X_CONTENT_TYPE_OPTIONS, NOSNIFF.parse().unwrap());
+            if let Some(total) = content_length {
+                headers.insert(ACCEPT_RANGES, "bytes".parse().unwrap());
+                headers.insert(CONTENT_LENGTH, total.to_string().parse().unwrap());
+            }
+            response
+        }
+        Some((total, range)) => match range.resolve(total) {
+            None => (
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                [(CONTENT_RANGE, format!("bytes */{total}"))],
+            )
+                .into_response(),
+            Some((start, end)) => {
+                // 範囲の外も最後まで読む（読み終えた時にダイジェストが検証される）。
+                let mut position = 0u64;
+                let window = stream.filter_map(move |item| {
+                    let out = match item {
+                        Err(err) => Some(Err(err)),
+                        Ok(chunk) => {
+                            let chunk_start = position;
+                            position += chunk.len() as u64;
+                            let from = start.max(chunk_start);
+                            let to = (end + 1).min(position);
+                            (from < to).then(|| {
+                                Ok(chunk.slice(
+                                    (from - chunk_start) as usize..(to - chunk_start) as usize,
+                                ))
+                            })
+                        }
+                    };
+                    std::future::ready(out)
+                });
+                (
+                    StatusCode::PARTIAL_CONTENT,
+                    [
+                        (ACCEPT_RANGES, "bytes".to_string()),
+                        (CONTENT_RANGE, format!("bytes {start}-{end}/{total}")),
+                        (CONTENT_LENGTH, (end - start + 1).to_string()),
+                        (CONTENT_TYPE_HEADER, UNKNOWN_CONTENT_TYPE.to_string()),
+                        (X_CONTENT_TYPE_OPTIONS, NOSNIFF.to_string()),
+                    ],
+                    axum::body::Body::from_stream(window),
+                )
+                    .into_response()
+            }
+        },
+    }
+}
+
 const ACCEPT_RANGES: &str = "Accept-Ranges";
 const CONTENT_RANGE: &str = "Content-Range";
 const CONTENT_LENGTH: &str = "Content-Length";
+const CONTENT_TYPE_HEADER: &str = "Content-Type";
 
 /// `Range: bytes=<start>-<end>` 形式のヘッダから範囲を取り出す
 /// （REQ-0035）。複数範囲（コンマ区切り）や解釈できない値は非対応として
