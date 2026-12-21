@@ -16,7 +16,6 @@
 
 mod blob;
 mod manifest;
-mod relay;
 
 pub use blob::{
     filesystem_free_space, BlobCache, BlobFetchError, BlobOpener, BlobSource, BlobSupply,
