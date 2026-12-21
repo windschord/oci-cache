@@ -137,6 +137,26 @@ pub async fn fetch_bearer_token(
     token_response.token.or(token_response.access_token)
 }
 
+/// 上流との通信の期限（REQ-0090）。全体の期限は設けない。大きな層の取得を
+/// 途中で止めてしまうため、「接続の確立」と「読み取りが進まない時間」だけを
+/// 区切る。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UpstreamTimeouts {
+    /// 接続の確立にかける時間（既定 10 秒）。
+    pub connect: std::time::Duration,
+    /// 読み取りが進まないまま待つ時間（既定 60 秒）。受信のたびに数え直す。
+    pub read: std::time::Duration,
+}
+
+impl Default for UpstreamTimeouts {
+    fn default() -> Self {
+        Self {
+            connect: std::time::Duration::from_secs(10),
+            read: std::time::Duration::from_secs(60),
+        }
+    }
+}
+
 /// リダイレクトを追わない reqwest クライアントを作る（SSRF 対策）。
 ///
 /// `realm` の信頼はホスト名の一致で判定しているが、応答がリダイレクトを
@@ -144,9 +164,17 @@ pub async fn fetch_bearer_token(
 /// 設定済みの上流へ直接問い合わせる箇所（認証方式の確認など）でも、
 /// 悪意ある（または乗っ取られた）上流の設定1つで任意の宛先へ
 /// リクエストさせられるのを防ぐために使う。
-pub fn new_token_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
+///
+/// 上流との通信の期限（REQ-0090）も課す。`None` は期限なしで、仮想時計
+/// （`start_paused`）の下のテスト専用（`OciBlobSource::without_timeouts`）。
+pub fn new_token_client_with(timeouts: Option<UpstreamTimeouts>) -> reqwest::Client {
+    let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+    if let Some(timeouts) = timeouts {
+        builder = builder
+            .connect_timeout(timeouts.connect)
+            .read_timeout(timeouts.read);
+    }
+    builder
         .build()
         // リダイレクトを追う既定クライアントへフォールバックすると、SSRF
         // 対策の前提（リダイレクトを追わない）が崩れる。既定設定からの
@@ -194,7 +222,7 @@ mod tests {
             scope: None,
         };
         let credentials = UpstreamCredentials::new("produser", "s3cr3t");
-        let token_client = new_token_client();
+        let token_client = new_token_client_with(Some(UpstreamTimeouts::default()));
 
         let token =
             fetch_bearer_token(&token_client, &upstream, &challenge, Some(&credentials)).await;
@@ -229,7 +257,7 @@ mod tests {
             service: None,
             scope: None,
         };
-        let token_client = new_token_client();
+        let token_client = new_token_client_with(None);
 
         let oversized = fetch_bearer_token(&token_client, &upstream, &challenge("big"), None).await;
         let normal = fetch_bearer_token(&token_client, &upstream, &challenge("ok"), None).await;
