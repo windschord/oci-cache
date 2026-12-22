@@ -9,7 +9,7 @@
 //!   upstreams/<registry>/index.json  タグ空間は上流ごと（REQ-0022）
 //!   upstreams/<registry>/blobs       共有ストアへのシンボリックリンク
 //!   index.redb                      最終参照時刻・使用量（REQ-0023）
-//!   denylist.redb                   拒否リスト（REQ-0060 〜 0062）
+//!   denylist.redb                   拒否リスト（REQ-0093 / 0061 / 0062）
 //! ```
 //!
 //! `upstreams/<registry>/` 配下に `oci-layout` と、共有 `blobs/` への
@@ -24,7 +24,7 @@ mod maintenance;
 mod prune;
 mod tag_index;
 
-pub use access_index::{AccessIndex, AccessRecord, StoredRouting, StoredTagState};
+pub use access_index::{AccessIndex, AccessRecord, StoredRouting, StoredTagState, TakenRecord};
 pub use deny_index::{
     canonical_repository, tag_ref, validate_value, DenyEntry, DenyError, DenyIndex, DenyKind,
 };
@@ -37,9 +37,12 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use tokio::io::AsyncReadExt;
 use tokio::sync::Mutex as AsyncMutex;
 
-use crate::cache::{BlobCache, BlobFetchError, OciBlobSource};
+use crate::cache::{
+    BlobCache, BlobFetchError, BlobSupply, FreeSpaceFn, OciBlobSource, MAX_CONCURRENT_BLOB_FETCHES,
+};
 use crate::routing::Upstream;
 
 const IMAGE_LAYOUT_VERSION: &str = "1.0.0";
@@ -48,11 +51,12 @@ const IMAGE_LAYOUT_VERSION: &str = "1.0.0";
 /// blob でも、書き込みのたびに更新時刻が進むため、取得中のものは対象にならない。
 const STALE_TEMP_FILE_AGE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
+/// blob の保存先になるアルゴリズム（`blobs/<algorithm>/`）。OCI Image Specification が
+/// 定めるダイジェストのうち、このシステムが受け付けるもの（`crate::names::is_valid_digest`）。
+const BLOB_ALGORITHMS: [&str; 2] = ["sha256", "sha512"];
+
 /// 退避で保存済みデータの合計サイズを下げる先（上限に対する割合）。
 const LOW_WATERMARK_PERCENT: u64 = 90;
-
-/// 参照を辿るために読み込むマニフェストの最大の大きさ（バイト）。
-const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 
 /// 保存領域全体を束ねる。blob の取得・保存（REQ-0010 / REQ-0051 は
 /// `crate::cache` が担う）に加えて、容量に基づく退避（REQ-0023）、
@@ -86,6 +90,8 @@ pub struct Layout {
     route_records: Option<Arc<dyn RouteRecords>>,
     /// 整理の節目で呼ぶ関数（テスト用）。
     prune_hook: Option<PruneHook>,
+    /// 参照を辿るために読み込むマニフェストの最大の大きさ（バイト。REQ-0087）。
+    max_manifest_bytes: u64,
 }
 
 impl Layout {
@@ -113,9 +119,12 @@ impl Layout {
         let access = AccessIndex::open(root.join("index.redb")).map_err(redb_to_io)?;
         // 前回の終了時に取得の途中だった一時ファイルの残骸。`Layout` は起動時に
         // 1度だけ作られ、その時点では取得が始まっていないため、全て消してよい。
-        remove_stale_temp_files(&root.join("blobs").join("sha256"))?;
+        for algorithm in BLOB_ALGORITHMS {
+            remove_stale_temp_files(&root.join("blobs").join(algorithm))?;
+        }
         Ok(Self {
-            blobs: BlobCache::new(root.clone(), source),
+            blobs: BlobCache::new(root.clone(), source)
+                .with_fetch_limit(MAX_CONCURRENT_BLOB_FETCHES),
             root,
             access: Arc::new(access),
             capacity_bytes,
@@ -130,6 +139,7 @@ impl Layout {
             tag_state_records: None,
             route_records: None,
             prune_hook: None,
+            max_manifest_bytes: crate::cache::DEFAULT_MAX_MANIFEST_BYTES,
         })
     }
 
@@ -149,6 +159,12 @@ impl Layout {
     /// [`Layout::wait_for_maintenance_request`] を待つ側に知らせる。退避済み
     /// でも `BlobCache::get` が上流から再取得するため（REQ-0028）、ここでの
     /// 特別な処理は不要。
+    ///
+    /// 注意: これは保存領域の空き容量の下限（REQ-0092）を判定しない。クライアントへ
+    /// 配信する経路では使わず、[`Layout::serve_blob`] を使うこと（空きが下限を割って
+    /// いても保存してしまう）。同じダイジェストの錠を期限なしで待つので、配信経路で
+    /// [`Layout::serve_blob`] と併用してもならない（中継の後ろに入ると REQ-0091 の待ちの
+    /// 上限が効かない。[`BlobCache::get`] を参照）。
     pub async fn get_blob(
         &self,
         upstream: &Upstream,
@@ -169,7 +185,74 @@ impl Layout {
         }
     }
 
+    /// [`Layout::get_blob`] と同じだが、保存領域のファイルシステムの空きが下限を割りそうな時は、
+    /// 保存せず上流から受け取る内容を中継する（REQ-0092）。中継では最終参照時刻を
+    /// 記録しない（保存していないため、退避の対象にもならない）。
+    pub async fn serve_blob(
+        &self,
+        upstream: &Upstream,
+        repository: &str,
+        digest: &str,
+    ) -> Result<BlobSupply, BlobFetchError> {
+        let floor = free_space_floor(self.capacity_bytes);
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            match self
+                .blobs
+                .get_or_relay(upstream, repository, digest, floor)
+                .await?
+            {
+                BlobSupply::Stored(path) => match self.record_access(digest, &path).await {
+                    Err(BlobFetchError::Io(err))
+                        if err.kind() == std::io::ErrorKind::NotFound && attempts < 3 => {}
+                    other => return other.map(|()| BlobSupply::Stored(path)),
+                },
+                relayed @ BlobSupply::Relayed(_) => return Ok(relayed),
+            }
+        }
+    }
+
+    /// 中継の後ろで待つ時間の上限を差し替える（テスト用。本番は REQ-0091 の固定値）。
+    /// 組み立ての途中で呼ぶこと。
+    pub(crate) fn set_relay_wait_limit(&mut self, limit: std::time::Duration) {
+        self.blobs.set_relay_wait_limit(limit);
+    }
+
+    pub fn relay_wait_limit(&self) -> std::time::Duration {
+        self.blobs.relay_wait_limit()
+    }
+
+    /// `digest` の錠を持っている、または待っている blob の要求の数（テスト用）。
+    #[doc(hidden)]
+    pub fn blob_requests_in_flight(&self, digest: &str) -> usize {
+        self.blobs.in_flight_requests(digest)
+    }
+
+    /// 上流から同時に取得する blob の数の上限を差し替える（テスト用。本番は REQ-0091 の
+    /// 固定値）。組み立ての途中で呼ぶこと。
+    #[doc(hidden)]
+    pub fn set_blob_fetch_limit(&mut self, limit: usize) {
+        self.blobs.set_fetch_limit(limit);
+    }
+
+    /// 同時に取得する blob の数の上限。
+    pub fn blob_fetch_limit(&self) -> Option<usize> {
+        self.blobs.fetch_limit()
+    }
+
+    /// 保存先ファイルシステムの空き容量の取得方法を差し替える（テスト用）。
+    /// 組み立ての途中で呼ぶこと。
+    #[doc(hidden)]
+    pub fn set_free_space_provider(&mut self, provider: FreeSpaceFn) {
+        self.blobs.set_free_space(provider);
+    }
+
     /// 既に取得済みの内容（マニフェストを含む）をダイジェストを鍵として保存する。
+    ///
+    /// 注意: 同じダイジェストの錠を期限なしで待つので、クライアントへ配信する経路で
+    /// [`Layout::serve_blob`] と併用してはならない（中継の後ろに入ると REQ-0091 の待ちの
+    /// 上限が効かない。[`BlobCache::store`] を参照）。
     pub async fn store_blob(
         &self,
         digest: &str,
@@ -231,6 +314,12 @@ impl Layout {
             }
         }
         self.request_maintenance_if_over_capacity();
+    }
+
+    /// REQ-0087: 参照を辿るために読み込むマニフェストの最大の大きさを差し替える
+    /// （組み立て時の設定の反映に使う）。
+    pub fn set_max_manifest_bytes(&mut self, max_bytes: u64) {
+        self.max_manifest_bytes = max_bytes;
     }
 
     /// REQ-0027: 上限を差し替える（組み立て時の設定の反映に使う）。
@@ -389,64 +478,78 @@ impl Layout {
         self.gc_requested.notified().await;
     }
 
-    /// `blobs/sha256/` に残った一時ファイルのうち、`min_age` より古いものを
-    /// 削除する。取得中のもの（直近に更新されているもの）には触れない。
+    /// `blobs/sha256/` と `blobs/sha512/` に残った一時ファイルのうち、`min_age` より古いものを
+    /// 削除する。取得中のもの（このプロセスが所有しているもの）には、古くても触れない。
     ///
-    /// 上流が応答を途中で止めたまま `min_age` を超えた取得は、残骸と区別できず
-    /// 削除される。その取得は確定の rename が `NotFound` で失敗するだけで、内容は
-    /// 保存されず壊れもしない（再試行で成功する）。取得の追跡を清掃と共有する設計に
-    /// すると取得経路が複雑になるため、この限界を受け入れている。
+    /// 更新時刻だけでは取得中かを判断できない。書き込みは緩衝（64 KiB）にまとめるため、
+    /// 上流が読み取りの期限（REQ-0090）より短い間隔で少しずつ送り続けると、`min_age` を
+    /// 超えてもファイルが更新されない。消すと、取得の確定（rename）が失敗する。
     async fn remove_old_temp_files(
         &self,
         min_age: std::time::Duration,
     ) -> Result<usize, BlobFetchError> {
-        let blobs_dir = self.root.join("blobs").join("sha256");
-        let mut entries = match tokio::fs::read_dir(&blobs_dir).await {
-            Ok(entries) => entries,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-            Err(err) => return Err(BlobFetchError::Io(err)),
-        };
         let mut removed = 0;
-        while let Some(entry) = entries.next_entry().await.map_err(BlobFetchError::Io)? {
-            if !entry.file_name().to_string_lossy().contains(".tmp.") {
-                continue;
-            }
-            let Ok(meta) = entry.metadata().await else {
-                continue;
+        for algorithm in BLOB_ALGORITHMS {
+            let blobs_dir = self.root.join("blobs").join(algorithm);
+            let mut entries = match tokio::fs::read_dir(&blobs_dir).await {
+                Ok(entries) => entries,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(BlobFetchError::Io(err)),
             };
-            let age = meta
-                .modified()
-                .ok()
-                .and_then(|modified| modified.elapsed().ok())
-                .unwrap_or_default();
-            if age >= min_age && tokio::fs::remove_file(entry.path()).await.is_ok() {
-                removed += 1;
+            while let Some(entry) = entries.next_entry().await.map_err(BlobFetchError::Io)? {
+                if !entry.file_name().to_string_lossy().contains(".tmp.")
+                    || crate::cache::is_active_temp_file(&entry.file_name())
+                {
+                    continue;
+                }
+                let Ok(meta) = entry.metadata().await else {
+                    continue;
+                };
+                let age = meta
+                    .modified()
+                    .ok()
+                    .and_then(|modified| modified.elapsed().ok())
+                    .unwrap_or_default();
+                if age >= min_age && tokio::fs::remove_file(entry.path()).await.is_ok() {
+                    removed += 1;
+                }
             }
         }
         Ok(removed)
     }
 
-    /// 索引と `blobs/sha256/` の実体の食い違いを直す。索引が空のまま運用して
+    /// 取得途中の残骸（古い一時ファイル）だけを削除する。長い周期の維持管理
+    /// （[`Layout::run_housekeeping_once`]）とは別に、1 時間ごとに呼ばれる（REQ-0074）。
+    /// 削除した件数を返す。
+    pub async fn sweep_temp_files_once(&self) -> Result<usize, BlobFetchError> {
+        self.remove_old_temp_files(STALE_TEMP_FILE_AGE).await
+    }
+
+    /// 索引と `blobs/<algorithm>/`（sha256 と sha512）の実体の食い違いを直す。索引が空のまま運用して
     /// きた保存領域（実体だけがある）や、手作業で消された実体に備える。
     /// 実体だけがあるものは最も古い参照として登録する。
     async fn reconcile(&self) -> Result<(), BlobFetchError> {
-        let blobs_dir = self.root.join("blobs").join("sha256");
         let mut on_disk = Vec::new();
-        match tokio::fs::read_dir(&blobs_dir).await {
-            Ok(mut entries) => {
-                while let Some(entry) = entries.next_entry().await.map_err(BlobFetchError::Io)? {
-                    let digest = format!("sha256:{}", entry.file_name().to_string_lossy());
-                    if !crate::names::is_valid_digest(&digest) {
-                        continue;
-                    }
-                    // 読み出しの間に消えたものは数えない。
-                    if let Ok(meta) = entry.metadata().await {
-                        on_disk.push((digest, meta.len()));
+        for algorithm in BLOB_ALGORITHMS {
+            let blobs_dir = self.root.join("blobs").join(algorithm);
+            match tokio::fs::read_dir(&blobs_dir).await {
+                Ok(mut entries) => {
+                    while let Some(entry) =
+                        entries.next_entry().await.map_err(BlobFetchError::Io)?
+                    {
+                        let digest = format!("{algorithm}:{}", entry.file_name().to_string_lossy());
+                        if !crate::names::is_valid_digest(&digest) {
+                            continue;
+                        }
+                        // 読み出しの間に消えたものは数えない。
+                        if let Ok(meta) = entry.metadata().await {
+                            on_disk.push((digest, meta.len()));
+                        }
                     }
                 }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(BlobFetchError::Io(err)),
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(BlobFetchError::Io(err)),
         }
 
         // 実体の無い記録を消す。一覧の取得後に保存されたものを誤って消さない
@@ -514,9 +617,9 @@ impl Layout {
                 continue;
             }
             // 候補を選んでから消すまでの間に参照されたものは残す。
-            if !self.access.remove_if_unchanged(&record.digest, record.seq) {
+            let Some(taken) = self.access.take_if_unchanged(&record.digest, record.seq) else {
                 continue;
-            }
+            };
             let removed = match self.unlink_blob(&record.digest).await {
                 Ok(removed) => removed,
                 Err(err) => {
@@ -524,7 +627,7 @@ impl Layout {
                     // 戻すので、失敗が続いても参照の順序は失われない。ここで止まると
                     // 次の実行も同じ候補で失敗し、他に消せるものがあっても容量を
                     // 下げられないため、次の候補へ進む。
-                    self.access.restore(&record.digest, record.size, record.seq);
+                    self.access.restore(&record.digest, taken);
                     first_error.get_or_insert(err);
                     continue;
                 }
@@ -713,31 +816,33 @@ impl Layout {
             return Ok(removed);
         }
 
-        let blobs_dir = self.root.join("blobs").join("sha256");
-        let mut entries = match tokio::fs::read_dir(&blobs_dir).await {
-            Ok(entries) => entries,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(removed),
-            Err(err) => return Err(BlobFetchError::Io(err)),
-        };
-        while let Some(entry) = entries.next_entry().await.map_err(BlobFetchError::Io)? {
-            let hex = entry.file_name().to_string_lossy().into_owned();
-            let digest = format!("sha256:{hex}");
-            // 取得途中の一時ファイル（`<hex>.tmp.<pid>.<n>`）など、blob の
-            // 名前として正しくないものは回収の対象ではない。取得中のものを
-            // 消すと取得が壊れ、残骸の掃除は `remove_stale_temp_files` が担う。
-            if !crate::names::is_valid_digest(&digest) {
-                continue;
-            }
-            if !live.contains(&digest) {
-                self.remove_blob(&digest).await?;
-                removed.push(digest);
+        for algorithm in BLOB_ALGORITHMS {
+            let blobs_dir = self.root.join("blobs").join(algorithm);
+            let mut entries = match tokio::fs::read_dir(&blobs_dir).await {
+                Ok(entries) => entries,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(BlobFetchError::Io(err)),
+            };
+            while let Some(entry) = entries.next_entry().await.map_err(BlobFetchError::Io)? {
+                let hex = entry.file_name().to_string_lossy().into_owned();
+                let digest = format!("{algorithm}:{hex}");
+                // 取得途中の一時ファイル（`<hex>.tmp.<pid>.<n>`）など、blob の
+                // 名前として正しくないものは回収の対象ではない。取得中のものを
+                // 消すと取得が壊れ、残骸の掃除は `remove_stale_temp_files` が担う。
+                if !crate::names::is_valid_digest(&digest) {
+                    continue;
+                }
+                if !live.contains(&digest) {
+                    self.remove_blob(&digest).await?;
+                    removed.push(digest);
+                }
             }
         }
         Ok(removed)
     }
 
     /// `upstreams/` 配下に実在する上流 ID の一覧（ディレクトリ名）。
-    /// `compute_live_set` と `catalog` の双方が、記録済みのタグを
+    /// `compute_live_set`・`catalog`・`recorded_roots` が、記録済みのタグを
     /// 上流ごとに読むために使う。
     async fn list_upstream_ids(&self) -> Result<Vec<String>, BlobFetchError> {
         let upstreams_dir = self.root.join("upstreams");
@@ -766,26 +871,36 @@ impl Layout {
     pub async fn catalog(&self) -> Result<Vec<CatalogEntry>, BlobFetchError> {
         let mut entries = Vec::new();
         for upstream_id in self.list_upstream_ids().await? {
-            let tags = self
-                .tag_index(&upstream_id)?
-                .list()
-                .await
-                .map_err(BlobFetchError::Io)?;
-            for (repository, tag, digest) in tags {
-                entries.push(CatalogEntry {
-                    upstream_id: upstream_id.clone(),
-                    repository,
-                    tag,
-                    digest,
-                });
-            }
+            entries.extend(self.upstream_catalog(&upstream_id).await?);
         }
         Ok(entries)
     }
 
+    /// 1 つの上流のタグ索引の内容。
+    async fn upstream_catalog(
+        &self,
+        upstream_id: &str,
+    ) -> Result<Vec<CatalogEntry>, BlobFetchError> {
+        Ok(self
+            .tag_index(upstream_id)?
+            .list()
+            .await
+            .map_err(BlobFetchError::Io)?
+            .into_iter()
+            .map(|(repository, tag, digest)| CatalogEntry {
+                upstream_id: upstream_id.to_string(),
+                repository,
+                tag,
+                digest,
+            })
+            .collect())
+    }
+
     /// `repository:tag` が指す内容を、どの上流に記録されたものも合わせて辿る
     /// （REQ-0070 / REQ-0071 のタグ拒否が、止めるダイジェストを導出するのに
-    /// 使う）。どの上流にも記録が無ければ `None`。
+    /// 使う）。タグ索引に加えて、タグの再検証状態が指す内容も辿る（解決した内容が
+    /// 別の拒否で止まっていると、索引は古いままになる）。どの上流のタグ索引にも
+    /// 無く、再検証状態が指す内容も保存されていなければ `None`。
     ///
     /// マニフェスト（Image Index とその子を含む）と、config・layers を分けて
     /// 返す。後者は他のイメージと共有されやすく、止めると巻き添えが出る
@@ -806,49 +921,238 @@ impl Layout {
                 .await
                 .map_err(BlobFetchError::Io)?
             {
-                roots.push(digest);
+                roots.push(TagRoot {
+                    label: format!("{repository}:{tag}"),
+                    digest,
+                    indexed: true,
+                });
             }
         }
-        if roots.is_empty() {
+        let revalidated = self.revalidated_tag_roots(&[repository], tag);
+        let cached = !roots.is_empty()
+            || revalidated.iter().any(|root| {
+                self.blobs
+                    .blob_path(&root.digest)
+                    .is_ok_and(|path| path.exists())
+            });
+        if !cached {
             return Ok(None);
         }
-        let mut manifests = std::collections::BTreeSet::new();
-        let mut blobs = std::collections::BTreeSet::new();
-        let mut queue = Vec::new();
-        let mut direct = std::collections::HashSet::new();
-        for root in roots {
-            direct.insert(root.clone());
-            if manifests.insert(root.clone()) {
-                queue.push(root);
+        roots.extend(revalidated);
+        let (contents, unreadable) = self.walk_contents(roots).await;
+        // 読めない参照先があると、その子や config・layers が拒否から漏れる。
+        // 部分的な結果を返さず、誤りにして運用者にやり直させる。
+        if !unreadable.is_empty() {
+            return Err(BlobFetchError::Io(std::io::Error::other(format!(
+                "タグ '{repository}:{tag}' が指すマニフェストを読めません"
+            ))));
+        }
+        Ok(Some(contents))
+    }
+
+    /// `repositories` の `tag` の再検証状態（全上流）が指すマニフェスト。主記憶
+    /// だけを読む。
+    pub fn revalidated_tag_roots(&self, repositories: &[&str], tag: &str) -> Vec<TagRoot> {
+        let Some(records) = &self.tag_state_records else {
+            return Vec::new();
+        };
+        records
+            .tag_states()
+            .into_iter()
+            .filter(|state| state.tag == tag && repositories.contains(&state.repository.as_str()))
+            .map(|state| TagRoot {
+                label: format!("{}:{}", state.repository, state.tag),
+                digest: state.digest,
+                indexed: false,
+            })
+            .collect()
+    }
+
+    /// `repositories` の記録済みのタグが指すマニフェスト（REQ-0093）と、読めなかった
+    /// 記録。[`Layout::recorded_roots`] と同じく、読める分は返す。
+    pub async fn repository_roots(
+        &self,
+        repositories: &[&str],
+    ) -> (Vec<TagRoot>, Vec<UnreadableRecord>) {
+        let (roots, unreadable) = self.recorded_roots().await;
+        let roots = roots
+            .into_iter()
+            .filter(|(repository, _)| repositories.contains(&repository.as_str()))
+            .map(|(_, root)| root)
+            .collect();
+        (roots, unreadable)
+    }
+
+    /// 記録済みの全タグが指すマニフェストを、リポジトリ参照と組で返す。全上流の
+    /// タグ索引と、タグの再検証状態の両方を見る（応答の途中で打ち切られた取得は、
+    /// 再検証状態にだけ残ることがある）。
+    ///
+    /// 拒否の導出に使うので、一部を読めなくても全体を失敗にせず、読めた分と
+    /// 読めなかった記録を返す（1 つの上流の索引が壊れているだけで、他の上流の
+    /// 内容まで拒否から漏れないようにする）。再検証状態は、上流の一覧を読めなくても
+    /// 含める。削除の判断に使う [`Layout::catalog`] と `compute_live_set` は、部分的な
+    /// 結果を根拠に消さないよう、読めなければ誤りにする。
+    ///
+    /// タグ索引の排他は、一覧を読む間だけ持つ。判定を終えて書き込み中の記録を
+    /// 読み落とさないためで、マニフェストの内容は排他の外で読む。
+    pub async fn recorded_roots(&self) -> (Vec<(String, TagRoot)>, Vec<UnreadableRecord>) {
+        let mut roots = Vec::new();
+        let mut unreadable = Vec::new();
+        {
+            let _guard = self.tag_write_lock.lock().await;
+            let upstream_ids = self.list_upstream_ids().await.unwrap_or_else(|error| {
+                unreadable.push(UnreadableRecord {
+                    upstream: None,
+                    error,
+                });
+                Vec::new()
+            });
+            for upstream_id in upstream_ids {
+                let entries = match self.upstream_catalog(&upstream_id).await {
+                    Ok(entries) => entries,
+                    Err(error) => {
+                        unreadable.push(UnreadableRecord {
+                            upstream: Some(upstream_id),
+                            error,
+                        });
+                        continue;
+                    }
+                };
+                for entry in entries {
+                    let root = TagRoot {
+                        label: format!("{}:{}", entry.repository, entry.tag),
+                        digest: entry.digest,
+                        indexed: true,
+                    };
+                    roots.push((entry.repository, root));
+                }
             }
         }
-        while let Some(digest) = queue.pop() {
-            // タグから導出する範囲だけに、読み込みの上限を掛ける。
-            let referenced = self
-                .referenced_digests(&digest, Some(MAX_MANIFEST_BYTES))
-                .await;
-            // 読めない参照先があると、その子や config・layers が拒否から漏れる。
-            // 部分的な結果を返さず、誤りにして運用者にやり直させる。
-            // 子の保存が無いのは普通（選ばれたプラットフォームの分だけ保存される）。
-            if referenced.unreadable || (referenced.missing && direct.contains(&digest)) {
-                return Err(BlobFetchError::Io(std::io::Error::other(format!(
-                    "タグ '{repository}:{tag}' が指すマニフェスト '{digest}' を読めません"
-                ))));
+        if let Some(records) = &self.tag_state_records {
+            for state in records.tag_states() {
+                let root = TagRoot {
+                    label: format!("{}:{}", state.repository, state.tag),
+                    digest: state.digest,
+                    indexed: false,
+                };
+                roots.push((state.repository, root));
+            }
+        }
+        (roots, unreadable)
+    }
+
+    /// `roots` から辿れる内容と、内容を読めず先を辿れなかったタグの一覧。読めない
+    /// ものがあっても、辿れた分は返す（根のダイジェストは読めなくても含む）。
+    ///
+    /// 子の保存が無いのは普通（選ばれたプラットフォームの分だけ保存される）。
+    /// 根の保存が無いのは、タグ索引に載っているものだけを読めないものとする。
+    /// 再検証状態にだけ残る内容は、退避されていることがある。
+    pub async fn walk_contents(&self, roots: Vec<TagRoot>) -> (TagContents, Vec<String>) {
+        let mut manifests = std::collections::BTreeSet::new();
+        let mut blobs = std::collections::BTreeSet::new();
+        let mut unreadable = std::collections::BTreeSet::new();
+        let mut queue = Vec::new();
+        // 根のダイジェスト → (タグの表示名, タグ索引に載っているか)
+        let mut direct: std::collections::HashMap<String, (String, bool)> = Default::default();
+        for root in roots {
+            let known = direct
+                .entry(root.digest.clone())
+                .or_insert((root.label, false));
+            known.1 |= root.indexed;
+            if manifests.insert(root.digest.clone()) {
+                queue.push((root.digest.clone(), root.digest));
+            }
+        }
+        while let Some((digest, root)) = queue.pop() {
+            let referenced = self.referenced_digests(&digest, true).await;
+            let missing_root =
+                referenced.missing && direct.get(&digest).is_some_and(|(_, indexed)| *indexed);
+            if referenced.unreadable || missing_root {
+                unreadable.insert(direct[&root].0.clone());
             }
             blobs.extend(referenced.leaves);
             for child in referenced.children {
                 if manifests.insert(child.clone()) {
-                    queue.push(child);
+                    queue.push((child, root.clone()));
                 }
             }
         }
         // マニフェストと config・layers が同じダイジェストになることは
         // ないが、万一重なっても、止める範囲を広げないよう前者を優先する。
         blobs.retain(|digest| !manifests.contains(digest));
-        Ok(Some(TagContents {
-            manifests: manifests.into_iter().collect(),
-            blobs: blobs.into_iter().collect(),
-        }))
+        (
+            TagContents {
+                manifests: manifests.into_iter().collect(),
+                blobs: blobs.into_iter().collect(),
+            },
+            unreadable.into_iter().collect(),
+        )
+    }
+
+    /// REQ-0088: この要求より前に保存された内容を、マニフェストとして記録する。
+    ///
+    /// それまでは、マニフェストとして保存した記録を持たなかった。タグ索引と
+    /// タグの再検証状態が指すダイジェストと、そこから Image Index の子として
+    /// 辿れるダイジェストのうち、記録が無く、実体があり、大きさが上限以下で、
+    /// マニフェストの形をしているものを記録する。記録済みのものは読まない。
+    /// 大きさを確かめてから読むので、巨大な実体を主記憶に載せない。
+    /// 記録した件数を返す。起動時（配信を始める前）に呼ぶ。
+    pub async fn backfill_manifest_records(&self) -> Result<usize, BlobFetchError> {
+        let mut roots = Vec::new();
+        for upstream_id in self.list_upstream_ids().await? {
+            roots.extend(
+                self.tag_index(&upstream_id)?
+                    .all_digests()
+                    .await
+                    .map_err(BlobFetchError::Io)?,
+            );
+        }
+        if let Some(records) = &self.tag_state_records {
+            roots.extend(records.tag_states().into_iter().map(|key| key.digest));
+        }
+        let mut seen = HashSet::new();
+        let mut queue: Vec<String> = roots
+            .into_iter()
+            .filter(|digest| seen.insert(digest.clone()))
+            .collect();
+        let mut recorded = 0;
+        while let Some(digest) = queue.pop() {
+            if self.access.is_manifest(&digest) {
+                continue;
+            }
+            let Some(doc) = self.read_manifest_doc(&digest).await else {
+                continue;
+            };
+            if !doc.looks_like_manifest() {
+                continue;
+            }
+            self.access.record_manifest(&digest);
+            recorded += 1;
+            for child in doc.child_digests() {
+                if seen.insert(child.clone()) {
+                    queue.push(child);
+                }
+            }
+        }
+        Ok(recorded)
+    }
+
+    /// 保存済みのダイジェストの内容を、大きさが上限以下の時だけ読んで解釈する。
+    async fn read_manifest_doc(&self, digest: &str) -> Option<crate::cache::ManifestDoc> {
+        let path = self.blobs.blob_path(digest).ok()?;
+        let file = tokio::fs::File::open(&path).await.ok()?;
+        if file.metadata().await.ok()?.len() > self.max_manifest_bytes {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        file.take(self.max_manifest_bytes.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .await
+            .ok()?;
+        if bytes.len() as u64 > self.max_manifest_bytes {
+            return None;
+        }
+        crate::cache::ManifestDoc::parse(&bytes)
     }
 
     /// 現在どの上流のどのタグからも（直接・間接に）辿れるダイジェストの集合。
@@ -885,8 +1189,14 @@ impl Layout {
         }
 
         while let Some(digest) = queue.pop() {
-            // GC は上限を掛けない。読み飛ばすと、その子が未参照に見えて回収される。
-            let referenced = self.referenced_digests(&digest, None).await;
+            // タグが直接指すマニフェストが上限を超える場合は、辿れないものとして回収を
+            // 見送る（読み飛ばすと、その子が未参照に見えて回収される）。Image Index の
+            // 子として挙げられただけの、上限を超える実体（blob として保存された大きな
+            // 内容など）は、マニフェストとして保存したものではないので、参照を持たない
+            // ものとして扱う（辿れないとして回収を止めると、要求だけで回収を止められる）。
+            let referenced = self
+                .referenced_digests(&digest, direct.contains(&digest))
+                .await;
             // タグが直接指すマニフェストが無い場合も、辿れない（子が無いのは普通）。
             if referenced.unreadable || (referenced.missing && direct.contains(&digest)) {
                 live.unreadable.push(digest.clone());
@@ -915,72 +1225,76 @@ impl Layout {
     /// マニフェストの内容が参照するダイジェストを、キューに積んでよいか
     /// どうかで分けて返す。読めない・解釈できない場合は両方とも空
     /// （そのマニフェスト自身は呼び出し元が既に live 集合へ加えている）。
+    ///
+    /// 読むのは [`Layout::max_manifest_bytes`] 以下のものだけで（REQ-0087）、
+    /// Image Index が子として巨大な blob を指していても、それを主記憶に載せない
+    /// （REQ-0051 の趣旨）。上限を超えるものは、`oversize_is_unreadable` なら
+    /// 参照を辿れないもの（`unreadable`）、そうでなければ参照を持たないものとして扱う。
     async fn referenced_digests(
         &self,
         manifest_digest: &str,
-        max_bytes: Option<u64>,
+        oversize_is_unreadable: bool,
     ) -> ReferencedDigests {
+        // タグが直接指していない子は、マニフェストとして保存した記録（REQ-0088）が
+        // あるものだけを読む。記録の無いもの（blob として保存された内容など）は、
+        // 小さくても JSON でなくても、参照を持たないものとして扱う。読んで解釈に
+        // 失敗した内容が「辿れない」として回収を止めるのを避ける。
+        if !oversize_is_unreadable && !self.access.is_manifest(manifest_digest) {
+            return ReferencedDigests::default();
+        }
         let Ok(path) = self.blobs.blob_path(manifest_digest) else {
             return ReferencedDigests::unreadable();
         };
-        // マニフェストは小さい（レジストリは 4 MiB 程度で拒否する）。Image Index が
-        // 子として巨大な blob を指していても、それを丸ごと主記憶に載せない
-        // （REQ-0051 の趣旨）。上限を超えるものは、参照を辿れないものとして扱う。
-        // 上限を掛けるのは、辿れなくても害の小さい呼び出し（拒否の導出）だけ。
-        if let Some(max_bytes) = max_bytes {
-            match tokio::fs::metadata(&path).await {
-                Ok(meta) if meta.len() <= max_bytes => {}
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                    return ReferencedDigests {
-                        missing: true,
-                        ..ReferencedDigests::default()
-                    };
-                }
-                _ => return ReferencedDigests::unreadable(),
-            }
-        }
-        let bytes = match tokio::fs::read(&path).await {
-            Ok(bytes) => bytes,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return ReferencedDigests {
-                    missing: true,
-                    ..ReferencedDigests::default()
-                };
-            }
+        let missing = || ReferencedDigests {
+            missing: true,
+            ..ReferencedDigests::default()
+        };
+        let file = match tokio::fs::File::open(&path).await {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return missing(),
             Err(_) => return ReferencedDigests::unreadable(),
         };
-        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        let too_large = if file
+            .metadata()
+            .await
+            .is_ok_and(|meta| meta.len() <= self.max_manifest_bytes)
+        {
+            None
+        } else {
+            Some(if oversize_is_unreadable {
+                ReferencedDigests::unreadable()
+            } else {
+                ReferencedDigests::default()
+            })
+        };
+        if let Some(result) = too_large {
+            return result;
+        }
+        // 確認の後に差し替えられても超えて読まないよう、読む量も打ち切る。
+        let mut bytes = Vec::new();
+        if file
+            .take(self.max_manifest_bytes.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .await
+            .is_err()
+        {
+            return ReferencedDigests::unreadable();
+        }
+        if bytes.len() as u64 > self.max_manifest_bytes {
+            return if oversize_is_unreadable {
+                ReferencedDigests::unreadable()
+            } else {
+                ReferencedDigests::default()
+            };
+        }
+        // 必要な項目だけを型付きで解釈する（入れ子の深い本文は解釈に失敗し、
+        // 辿れないものとして扱う）。
+        let Some(doc) = crate::cache::ManifestDoc::parse(&bytes) else {
             return ReferencedDigests::unreadable();
         };
-
-        let mut leaves = Vec::new();
-        if let Some(digest) = value
-            .get("config")
-            .and_then(|c| c.get("digest"))
-            .and_then(|d| d.as_str())
-        {
-            leaves.push(digest.to_string());
-        }
-        if let Some(entries) = value.get("layers").and_then(|v| v.as_array()) {
-            for entry in entries {
-                if let Some(digest) = entry.get("digest").and_then(|d| d.as_str()) {
-                    leaves.push(digest.to_string());
-                }
-            }
-        }
-
-        let mut children = Vec::new();
-        if let Some(entries) = value.get("manifests").and_then(|v| v.as_array()) {
-            for entry in entries {
-                if let Some(digest) = entry.get("digest").and_then(|d| d.as_str()) {
-                    children.push(digest.to_string());
-                }
-            }
-        }
-
         ReferencedDigests {
-            leaves,
-            children,
+            leaves: doc.leaf_digests(),
+            children: doc.child_digests(),
             unreadable: false,
             missing: false,
         }
@@ -1047,6 +1361,35 @@ impl ReferencedDigests {
     }
 }
 
+/// 読めなかったタグの記録（[`Layout::recorded_roots`]）。
+#[derive(Debug)]
+pub struct UnreadableRecord {
+    /// タグ索引を読めなかった上流。`None` は上流の一覧そのもの。
+    pub upstream: Option<String>,
+    /// 原因。内部のパスを含みうるので、応答には出さずログにだけ残す。
+    pub error: BlobFetchError,
+}
+
+impl UnreadableRecord {
+    /// 応答にも出せる呼び名。
+    pub fn label(&self) -> String {
+        match &self.upstream {
+            Some(upstream) => format!("上流 {upstream} のタグの記録"),
+            None => "上流のタグの記録の一覧".to_string(),
+        }
+    }
+}
+
+/// タグが直接指すマニフェスト（[`Layout::walk_contents`] の起点）。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TagRoot {
+    /// `リポジトリ参照:タグ`。読めない時の知らせに使う。
+    pub label: String,
+    pub digest: String,
+    /// タグ索引に載っているか（`false` は再検証状態だけ）。
+    pub indexed: bool,
+}
+
 /// [`Layout::tag_contents`] の戻り値。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TagContents {
@@ -1065,27 +1408,38 @@ pub struct CatalogEntry {
     pub digest: String,
 }
 
+/// 空き容量の下限の最小値（REQ-0092）。
+const FREE_SPACE_FLOOR_MINIMUM: u64 = 1024 * 1024 * 1024;
+
+/// 保存先ファイルシステムの空き容量の下限（バイト）。保存領域の上限の 5%、ただし最低 1 GiB
+/// （REQ-0092）。空きがこれを割りそうな時、新しい blob は保存せず中継だけ行う。
+pub fn free_space_floor(capacity_bytes: u64) -> u64 {
+    (capacity_bytes / 20).max(FREE_SPACE_FLOOR_MINIMUM)
+}
+
 /// 保存先ファイルシステムの全容量（バイト）。
 pub fn filesystem_capacity(path: &Path) -> std::io::Result<u64> {
     let stat = rustix::fs::statvfs(path).map_err(std::io::Error::from)?;
     Ok(stat.f_blocks * stat.f_frsize)
 }
 
-/// 共有 blob ストア（`<root>/blobs/sha256/`）が実際に使っている容量
+/// 共有 blob ストア（`<root>/blobs/sha256/` と `blobs/sha512/`）が実際に使っている容量
 /// （バイト）。REQ-0042 の保存領域の使用量表示に使う。`AccessIndex`
 /// の合計（`touch` された blob だけを数える）とは異なり、ディスク上の
 /// 実体をそのまま数える。`crate::cache` 経由の取得（`Layout` を経由
 /// しない）で保存された blob も正しく数えるため。
 pub async fn blobs_disk_usage(root: &Path) -> std::io::Result<u64> {
-    let blobs_dir = root.join("blobs").join("sha256");
-    let mut entries = match tokio::fs::read_dir(&blobs_dir).await {
-        Ok(entries) => entries,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-        Err(err) => return Err(err),
-    };
     let mut total = 0u64;
-    while let Some(entry) = entries.next_entry().await? {
-        total += entry.metadata().await?.len();
+    for algorithm in BLOB_ALGORITHMS {
+        let blobs_dir = root.join("blobs").join(algorithm);
+        let mut entries = match tokio::fs::read_dir(&blobs_dir).await {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        while let Some(entry) = entries.next_entry().await? {
+            total += entry.metadata().await?.len();
+        }
     }
     Ok(total)
 }
@@ -1099,7 +1453,13 @@ fn default_capacity_bytes(root: &Path) -> std::io::Result<u64> {
 /// `BlobCache` が作る）を消す。blob の名前（ダイジェストの16進表記）だけの
 /// ファイルには触れない。
 fn remove_stale_temp_files(blobs_dir: &Path) -> std::io::Result<()> {
-    for entry in std::fs::read_dir(blobs_dir)? {
+    let entries = match std::fs::read_dir(blobs_dir) {
+        Ok(entries) => entries,
+        // sha512 の保存先は、sha512 の blob を最初に保存する時まで無い。
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    for entry in entries {
         let entry = entry?;
         let name = entry.file_name();
         if name.to_string_lossy().contains(".tmp.") {

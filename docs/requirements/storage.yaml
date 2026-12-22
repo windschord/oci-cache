@@ -136,6 +136,8 @@ requirements:
       - kind: test
         ref: tests/storage.rs::startup_removes_leftover_temp_files
       - kind: test
+        ref: tests/storage.rs::gc_collects_unreferenced_sha512_blobs
+      - kind: test
         ref: tests/storage.rs::tag_replacement_collects_only_what_the_old_manifest_released
       - kind: test
         ref: tests/storage.rs::removed_tag_releases_its_blobs
@@ -255,7 +257,7 @@ requirements:
     terms: [blob, マニフェスト]
     tags: [storage]
     rationale:
-      why: 退避や回収を要求の処理の中で同期的に行うと、保存領域全体の走査や索引の書き込みが応答の遅延に直結するため。また要求が途絶えている間も、容量や残骸を放置せず整えておく必要があるため
+      why: 退避や回収を要求の処理の中で同期的に行うと、保存領域全体の走査や索引の書き込みが応答の遅延に直結するため。また要求が途絶えている間も、容量や残骸を放置せず整えておく必要があるため。取得途中の残骸の削除（古い一時ファイルの掃除）は、回収などの長い周期の作業（6 時間）とは別に 1 時間ごとに行う（取得が中断されて残った一時ファイルが、次の周期まで保存領域の空きを使い続けないため。1 時間より新しいものは取得中かもしれないので消さない。このプロセスが取得中の一時ファイルは、1 時間より古くても消さない。上流が少しずつ送り続けると、緩衝が満ちるまで更新時刻が進まないため）。取得の途中で呼び出し側が接続を閉じた時は、その取得の一時ファイルを直ちに消す（周期の掃除に任せない）。掃除・索引の再構成・使用量の計算は sha256 に加えて sha512 の保存先（blobs/sha512/）も対象にする
       source: 2026-12-15 #14 の設計相談。運用者の指示（マニフェストの回収は blob の退避と同じ周期でなくてよく、メンテナンスを定期的に行いたい）
       decided_at: 2026-12-15
       alternatives_rejected:
@@ -273,6 +275,10 @@ requirements:
         op: "=="
         value: 6
         unit: h
+      - subject: storage.maintenance.temp_sweep_interval
+        op: "=="
+        value: 1
+        unit: h
       - subject: storage.maintenance.notification_min_gap
         op: "=="
         value: 10
@@ -286,6 +292,8 @@ requirements:
         value: 60
         unit: min
     verification:
+      - kind: server-test
+        ref: tests/cache.rs::temp_sweep_keeps_the_temp_file_of_an_active_fetch_even_when_old
       - kind: test
         ref: tests/storage.rs::maintenance_default_schedule_matches_the_requirement
       - kind: test
@@ -320,6 +328,20 @@ requirements:
         ref: tests/storage.rs::exceeding_capacity_wakes_the_maintenance_waiter
       - kind: test
         ref: tests/storage.rs::within_capacity_does_not_wake_the_maintenance_waiter
+      - kind: test
+        ref: tests/storage.rs::temp_file_sweep_runs_on_its_own_hourly_schedule
+      - kind: server-test
+        ref: tests/cache.rs::client_disconnect_removes_the_temp_file_immediately
+      - kind: test
+        ref: src/cache/blob.rs::temp_file_opened_after_the_caller_was_dropped_is_removed
+      - kind: test
+        ref: src/cache/blob.rs::created_temp_file_is_removed_on_drop_unless_disarmed
+      - kind: test
+        ref: tests/storage.rs::sha512_temp_files_are_removed_at_startup_and_by_the_sweep
+      - kind: test
+        ref: tests/storage.rs::maintenance_reconciles_sha512_blobs_with_the_index
+      - kind: test
+        ref: tests/storage.rs::blob_disk_usage_counts_sha512_blobs
 
   # --- 墓標: 索引の最適化は、保持内容が増えたため REQ-0081 へ置換された ---
   - id: REQ-0075
@@ -446,3 +468,69 @@ requirements:
         ref: tests/storage.rs::pruning_keeps_a_tag_state_whose_manifest_was_stored_again_after_the_judgement
       - kind: server-test
         ref: tests/storage.rs::pruning_keeps_a_routing_memo_recorded_again_after_the_judgement
+
+  - id: REQ-0092
+    title: 保存領域の空き容量の下限と中継のみの応答
+    statement: 保存領域のファイルシステムの空き容量が下限（保存領域の上限（REQ-0027）の 5%、ただし最低 1 GiB）を割りそうな時、システムは新しい blob を保存せず、上流レジストリから受け取る内容をクライアントへ中継するだけにしなければならない（REQ-0010 の例外）。中継でも、受信した内容のダイジェストが要求と一致しない場合は、成功として終えず、応答を異常終了させなければならない
+    type: constraint
+    status: active
+    priority: must
+    stories: [US-005, US-008]
+    depends_on: [REQ-0010, REQ-0024, REQ-0027, REQ-0051]
+    terms: [blob, 上流レジストリ, ダイジェスト]
+    tags: [storage, security]
+    rationale:
+      why: 保存領域の上限（REQ-0027）はこのシステムが使う量の上限であり、同じファイルシステムを使う他のサービスの空きは守らない。保存領域の上限を大きく設定した場合や、他のサービスが先に容量を使った場合に、新しい blob の保存でファイルシステムを使い切ると、同居する他のサービスを巻き込んで停止させる（US-005）。空きが下限を割りそうな時は保存を見送り、取得の応答だけは返す（中継のみ）ことで、取得の可用性を保ったまま空きを守る。「割りそう」の判定は、保存を始める前に、ファイルシステムの空き（利用者が使える量）から、取得中の他の保存がこれから書く見込みの量と、これから保存する blob の大きさ（上流が長さを示した時）を引いた残りが、下限に満たないかで行う。大きさが示されない時は、書く量が分からず、取得の途中で保存から中継へは切り替えられないため、保守的に、下限に加えて max(下限, 1 GiB) の余裕（長さの分からない blob が書く量の見込み）が残らなければ中継にする（余裕は見込むだけで予約はしない）。空きの読み取りから見込みの加算までは、見込みの減算と直列にし（途中で他の保存が書き終えて見込みを戻すと、古い空きと新しい見込みを組み合わせて空きを多く見積もるため）、見込みは書き込みがファイルシステムへ届いた（flush した）後にだけ戻す（緩衝に入れただけの分は空きに反映されないため）。書き込みの途中で取得が破棄された時は見込みをすぐ戻すので、進行中の書き込み 1 回分（高々 2 MiB）だけ一時的に少なく数えうるが、一時ファイルは削除され、書き込みの完了で全て解放されるため受け入れる。判定は保存を始める時の 1 回で、取得の途中では切り替えない（途中で切り替えると、すでに書いた内容を捨てて取り直すことになる）。空き容量を調べられない時は、従来どおり保存する（長さが分かっていれば、書く見込みは足す。調べられるようになった後の判定が、書き込み中の分を数え落とさないため）。中継では、REQ-0024 と同じ検証を受信内容に対して行い、一致しなければ応答を異常終了させる（保存しないだけで、検証は省かない）。検証は全てを読み終えた時に行われるため、クライアントへ送り出す側の最後の 1 チャンクは、上流が正常に終わる（検証が通る）まで送らず、不一致の時に本文が必ず足りないまま終わる（応答が成功として完結しない）ようにする。本文が送られない応答（長さ 0 の blob、HEAD）は、hyper が本文を読まず検証が走らないため、応答を返す前に上流を最後まで読んで検証する（保存はしない。HEAD は、保存する経路と同じく、検証できていない内容に成功を返さないための選択で、大きい blob では上流から全体を受信するぶん遅い）。保留するのは 1 チャンクだけで、blob 全体は主記憶に載せない（REQ-0051）。範囲指定（REQ-0035）つきの中継は、全体を受信して検証しながら、指定された範囲だけをクライアントへ返す（長さが示されない時は範囲指定を無視して全体を返す）。この場合の保留は、上流のストリームの末尾ではなく、範囲で切り出した後の最後の出力片にかける（上流の末尾だけを保留すると、範囲が手前に収まる時に、検証の前に範囲の全体を送り切ってしまう）。中継の開始は、頻発しても記録があふれないよう、警告を一定の間隔で 1 件にまとめて記録する。マニフェストは、上限（REQ-0087）で小さく抑えられ、下限（最低 1 GiB）に比べて無視できる量で、タグの再検証・参照の追跡・回収（REQ-0012 / REQ-0025 / REQ-0088）が保存済みであることを前提とするため、この要求の対象にせず、従来どおり保存する
+      source: 2026-12-21 運用者の承認（セキュリティ監査の対応）
+      decided_at: 2026-12-21
+      alternatives_rejected:
+        - 空きが下限を割る時は取得を失敗させる方式（保存できないだけで、取得そのものは可能なのに可用性を落とす）
+        - 空きが下限を割った時に古い blob を退避して空けてから保存する方式（退避は保存領域の上限に基づく REQ-0023 の責務で、他のサービスが使った容量を埋め合わせる目的に使うと、キャッシュ全体を失わせる）
+        - 保存を始めてから空きが尽きた時点で失敗させる方式（同居する他のサービスが先に容量を使い切られる）
+        - 下限を設定で変えられるようにする方式（運用者が承認した固定の計算式とした）
+    measures:
+      - subject: storage.free_space.floor_percent
+        op: "=="
+        value: 5
+        unit: percent
+      - subject: storage.free_space.floor_minimum
+        op: "=="
+        value: 1
+        unit: GiB
+    verification:
+      - kind: server-test
+        ref: tests/cache.rs::blob_is_relayed_without_being_stored_when_free_space_is_below_the_floor
+      - kind: server-test
+        ref: tests/cache.rs::relay_decision_counts_the_expected_size_of_the_blob
+      - kind: test
+        ref: tests/cache.rs::relay_decision_counts_what_other_fetches_are_still_to_write
+      - kind: server-test
+        ref: tests/cache.rs::relayed_blob_with_a_wrong_digest_aborts_the_response_and_stores_nothing
+      - kind: server-test
+        ref: tests/cache.rs::relayed_range_request_returns_only_the_requested_window
+      - kind: server-test
+        ref: tests/cache.rs::relayed_range_with_a_wrong_digest_never_completes_as_a_success
+      - kind: server-test
+        ref: tests/cache.rs::relayed_range_with_the_correct_digest_delivers_the_whole_window
+      - kind: test
+        ref: tests/cache.rs::blob_of_unknown_length_is_relayed_unless_there_is_a_margin_beyond_the_floor
+      - kind: test
+        ref: tests/cache.rs::relay_decision_is_consistent_when_another_fetch_finishes_during_the_check
+      - kind: test
+        ref: tests/cache.rs::relay_decision_keeps_unflushed_bytes_reserved
+      - kind: test
+        ref: tests/cache.rs::store_started_while_free_space_is_unmeasurable_stays_reserved
+      - kind: server-test
+        ref: tests/cache.rs::relayed_empty_blob_is_verified_before_the_response_completes
+      - kind: server-test
+        ref: tests/cache.rs::head_in_relay_mode_is_verified_before_reporting_success
+      - kind: server-test
+        ref: tests/cache.rs::relayed_body_holds_the_fetch_slot_until_it_is_consumed
+      - kind: test
+        ref: src/cache/blob.rs::withheld_stream_keeps_the_source_alive_until_it_is_dropped
+      - kind: server-test
+        ref: tests/cache.rs::manifests_are_still_stored_when_free_space_is_below_the_floor
+      - kind: server-test
+        ref: tests/cache.rs::blob_is_stored_when_free_space_is_enough
+      - kind: test
+        ref: tests/storage.rs::free_space_floor_is_five_percent_of_capacity_with_a_one_gib_minimum

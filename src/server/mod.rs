@@ -17,12 +17,15 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router as AxumRouter;
+use futures_util::StreamExt;
 use metrics_exporter_prometheus::PrometheusHandle;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use crate::cache::{
-    BlobFetchError, ManifestCache, ManifestFetchError, ManifestReference, OciBlobSource,
+    BlobFetchError, BlobSupply, FreeSpaceFn, ManifestCache, ManifestFetchError, ManifestReference,
+    OciBlobSource,
 };
+use crate::registry_auth::UpstreamTimeouts;
 use crate::routing::{
     HttpUpstreamProbe, InMemoryRoutingMemo, Router as UpstreamRouter, RoutingConfig, RoutingError,
 };
@@ -32,10 +35,14 @@ use oci_client::errors::{OciDistributionError, OciErrorCode};
 
 mod admin;
 pub mod admin_guard;
+pub mod fd_limit;
+mod repository_denial;
 mod tls;
 
 pub use admin::{build_admin_router, build_admin_router_with_sources};
-pub use tls::{serve, serve_tls_on};
+pub(crate) use repository_denial::deny_resolved;
+pub use repository_denial::RepositoryDenialHook;
+pub use tls::{serve, serve_tls_on, serve_with_limits, ListenerLimits};
 
 /// マニフェスト応答が本文の内容から計算したダイジェストを示すヘッダ
 /// （REQ-0032）。`ManifestResponse::digest` は `oci-client` が本文から計算
@@ -52,6 +59,13 @@ const CONTENT_TYPE: &str = "Content-Type";
 /// 既定として定める値と揃える。
 const DEFAULT_MANIFEST_MEDIA_TYPE: &str = oci_client::manifest::OCI_IMAGE_MEDIA_TYPE;
 
+/// 既知のマニフェストの種別ではない `mediaType` を持つ本文の応答 `Content-Type`。
+const UNKNOWN_CONTENT_TYPE: &str = "application/octet-stream";
+
+/// 応答の内容を、宣言された `Content-Type` 以外として解釈させない。
+const X_CONTENT_TYPE_OPTIONS: &str = "X-Content-Type-Options";
+const NOSNIFF: &str = "nosniff";
+
 /// クライアントからの要求を捌くのに必要な状態一式。
 ///
 /// `layout`（REQ-0020〜0029）は blob の取得・保存、参照の記録（REQ-0023 の
@@ -63,12 +77,16 @@ pub struct AppState {
     upstreams: RoutingConfig,
     manifest_cache: ManifestCache,
     layout: Arc<Layout>,
-    /// REQ-0060 〜 0062: 運用者が登録した拒否リスト。
+    /// REQ-0093 / 0061 / 0062: 運用者が登録した拒否リスト。
     deny: DenyIndex,
     stats: CacheStats,
     refresh_gate: RefreshGate,
     prometheus_handle: PrometheusHandle,
     root: PathBuf,
+    fail_second_denial_write: bool,
+    panic_in_denial_extend: bool,
+    repository_denial_hook: Option<RepositoryDenialHook>,
+    tag_denial_hook: Option<RepositoryDenialHook>,
 }
 
 /// 起動時の組み立てで保存先を開けなかったときのエラー。別のプロセスが
@@ -97,10 +115,19 @@ impl AppState {
     }
 
     pub fn try_new(config: RoutingConfig, root: impl Into<PathBuf>) -> Result<Self, StartupError> {
+        Self::try_new_with_timeouts(config, root, UpstreamTimeouts::default())
+    }
+
+    /// REQ-0090: 上流との通信の期限を指定して組み立てる。
+    pub fn try_new_with_timeouts(
+        config: RoutingConfig,
+        root: impl Into<PathBuf>,
+        timeouts: UpstreamTimeouts,
+    ) -> Result<Self, StartupError> {
         let root = root.into();
-        let probe = HttpUpstreamProbe::new(reqwest::Client::new());
+        let probe = HttpUpstreamProbe::with_timeouts(timeouts);
         // 上流ごとの認証状態は取得元が持つため、3つの取得経路で1つを共有する。
-        let source = Arc::new(OciBlobSource::new());
+        let source = Arc::new(OciBlobSource::with_timeouts(timeouts));
         let mut layout =
             crate::ui::new_layout(root.clone(), Arc::clone(&source)).map_err(|source| {
                 StartupError::Storage {
@@ -132,6 +159,10 @@ impl AppState {
             refresh_gate: RefreshGate::default(),
             prometheus_handle: crate::ui::prometheus_handle(),
             root,
+            repository_denial_hook: None,
+            tag_denial_hook: None,
+            fail_second_denial_write: false,
+            panic_in_denial_extend: false,
         })
     }
 
@@ -139,9 +170,14 @@ impl AppState {
     /// 経路を通るようにする）。保存領域の上限は、設定が無ければ REQ-0026 の
     /// 既定（全容量の 50 パーセント）のまま。
     pub fn from_config(config: &crate::config::Config) -> Result<Self, StartupError> {
-        let mut state = Self::try_new(config.routing.clone(), config.storage_path.clone())?
-            .with_tag_manifest_ttl(config.tag_manifest_ttl)
-            .with_refresh_cooldown(config.force_refresh_cooldown);
+        let mut state = Self::try_new_with_timeouts(
+            config.routing.clone(),
+            config.storage_path.clone(),
+            config.upstream_timeouts,
+        )?
+        .with_tag_manifest_ttl(config.tag_manifest_ttl)
+        .with_refresh_cooldown(config.force_refresh_cooldown)
+        .with_max_manifest_size(config.max_manifest_size);
         if let Some(capacity) = config.storage_capacity {
             state = state.with_storage_capacity(capacity);
         }
@@ -163,6 +199,90 @@ impl AppState {
         self
     }
 
+    /// REQ-0087: 既定値（4 MiB）ではなく、運用者が設定した、上流から受け取る
+    /// マニフェストの大きさの上限を使う。取得（`ManifestCache`）と、保存済みの内容を
+    /// 読む側（`Layout`）の双方へ反映する。組み立ての途中（保存領域を共有する操作より
+    /// 前）で呼ぶこと。
+    pub fn with_max_manifest_size(mut self, max_bytes: u64) -> Self {
+        self.manifest_cache.set_max_manifest_bytes(max_bytes);
+        Arc::get_mut(&mut self.layout)
+            .expect("組み立ての途中で保存領域が共有されている")
+            .set_max_manifest_bytes(max_bytes);
+        self
+    }
+
+    /// REQ-0088: この要求より前に保存された内容を、マニフェストとして記録する
+    /// （[`Layout::backfill_manifest_records`]）。配信を始める前に呼ぶ。
+    pub async fn backfill_manifest_records(&self) -> Result<usize, BlobFetchError> {
+        self.layout.backfill_manifest_records().await
+    }
+
+    /// REQ-0093: 登録済みのリポジトリの拒否について、タグから辿れる内容の拒否を
+    /// 揃える（導出を持たない版で登録した拒否を含む）。配信を始める前に、
+    /// [`AppState::backfill_manifest_records`] の後で呼ぶ。
+    pub async fn derive_repository_denials(
+        self: &Arc<Self>,
+    ) -> Result<(), crate::storage::DenyError> {
+        repository_denial::reconcile(self).await
+    }
+
+    /// リポジトリの拒否の登録の節目で呼ぶ関数を差し込む（テスト用）。
+    #[doc(hidden)]
+    pub fn with_repository_denial_hook_for_test(mut self, hook: RepositoryDenialHook) -> Self {
+        self.repository_denial_hook = Some(hook);
+        self
+    }
+
+    /// タグの拒否の登録が、タグの記録を読んでから拒否を確定するまでの間に呼ぶ関数を
+    /// 差し込む（テスト用）。
+    #[doc(hidden)]
+    pub fn with_tag_denial_hook_for_test(mut self, hook: RepositoryDenialHook) -> Self {
+        self.tag_denial_hook = Some(hook);
+        self
+    }
+
+    pub(crate) fn tag_denial_hook(&self) -> Option<&RepositoryDenialHook> {
+        self.tag_denial_hook.as_ref()
+    }
+
+    /// 拒否の登録で、2 回目の書き込みを失敗させる（テスト用）。
+    #[doc(hidden)]
+    pub fn with_second_denial_write_failure_for_test(mut self) -> Self {
+        self.fail_second_denial_write = true;
+        self
+    }
+
+    pub(crate) fn check_second_write_failure(&self) -> Result<(), crate::storage::DenyError> {
+        if self.fail_second_denial_write {
+            let err = std::io::Error::other("テスト用の書き込み失敗");
+            return Err(redb::Error::Io(err).into());
+        }
+        Ok(())
+    }
+
+    /// リポジトリの拒否に内容を加える書き込みのタスクを、異常終了させる（テスト用）。
+    #[doc(hidden)]
+    pub fn with_denial_extend_panic_for_test(mut self) -> Self {
+        self.panic_in_denial_extend = true;
+        self
+    }
+
+    pub(crate) fn check_denial_extend_panic(&self) {
+        if self.panic_in_denial_extend {
+            panic!("テスト用の異常終了");
+        }
+    }
+
+    /// 拒否リストの、開いた後の書き込みの回数（テスト用）。
+    #[doc(hidden)]
+    pub fn deny_write_count_for_test(&self) -> u64 {
+        self.deny.write_count_for_test()
+    }
+
+    pub(crate) fn repository_denial_hook(&self) -> Option<&RepositoryDenialHook> {
+        self.repository_denial_hook.as_ref()
+    }
+
     /// REQ-0027: 既定値（保存先ファイルシステムの全容量の50%）ではなく、運用者が
     /// 設定した保存領域の上限を使う。組み立ての途中（`spawn_maintenance` など、
     /// 保存領域を共有する操作より前）で呼ぶこと。
@@ -170,6 +290,36 @@ impl AppState {
         Arc::get_mut(&mut self.layout)
             .expect("組み立ての途中で保存領域が共有されている")
             .set_capacity_bytes(capacity_bytes);
+        self
+    }
+
+    /// 上流から同時に取得する blob の数の上限を差し替える（テスト用。本番は REQ-0091 の
+    /// 固定値 32 件で、設定項目は無い）。組み立ての途中で呼ぶこと。
+    #[doc(hidden)]
+    pub fn with_blob_fetch_limit_for_test(mut self, limit: usize) -> Self {
+        Arc::get_mut(&mut self.layout)
+            .expect("組み立ての途中で保存領域が共有されている")
+            .set_blob_fetch_limit(limit);
+        self
+    }
+
+    /// 中継中の blob の後ろで待つ時間の上限を差し替える（テスト用。本番は REQ-0091 の
+    /// 固定値 60 秒で、設定項目は無い）。組み立ての途中で呼ぶこと。
+    #[doc(hidden)]
+    pub fn with_relay_wait_limit_for_test(mut self, limit: std::time::Duration) -> Self {
+        Arc::get_mut(&mut self.layout)
+            .expect("組み立ての途中で保存領域が共有されている")
+            .set_relay_wait_limit(limit);
+        self
+    }
+
+    /// 保存先ファイルシステムの空き容量の取得方法を差し替える（テスト用。REQ-0092）。
+    /// 組み立ての途中で呼ぶこと。
+    #[doc(hidden)]
+    pub fn with_free_space_provider_for_test(mut self, provider: FreeSpaceFn) -> Self {
+        Arc::get_mut(&mut self.layout)
+            .expect("組み立ての途中で保存領域が共有されている")
+            .set_free_space_provider(provider);
         self
     }
 
@@ -269,6 +419,7 @@ async fn handle_v2_request(
     State(state): State<Arc<AppState>>,
     PathExtractor(rest): PathExtractor<String>,
     Query(params): Query<HashMap<String, String>>,
+    method: axum::http::Method,
     headers: HeaderMap,
 ) -> Response {
     let Some((repository, verb, reference)) = split_v2_path(&rest) else {
@@ -278,7 +429,7 @@ async fn handle_v2_request(
     // リポジトリ参照とタグの形式を、拒否リストの照合や上流への問い合わせより前に
     // 検証する。上流への取得は URL を組み立てる際に `.` / `..` / `%2e` の区切りを
     // 畳み、`\` を `/` に読み替え、タブや改行を除くため、文字列のまま照合
-    // すると、拒否したリポジトリやタグを別の書き方で指せてしまう（REQ-0060）。
+    // すると、拒否したリポジトリやタグを別の書き方で指せてしまう（REQ-0093）。
     // ダイジェスト参照は正規形（小文字 16 進）だけを通す。拒否リストの照合は文字列の
     // 完全一致なので、大文字の 16 進などの別の書き方で照合をすり抜けさせない。
     let valid_reference = if is_digest(reference) {
@@ -300,7 +451,7 @@ async fn handle_v2_request(
         return StatusCode::NOT_FOUND.into_response();
     }
 
-    // REQ-0060 / REQ-0061: 拒否リストに登録された対象は、保存済みでも、
+    // REQ-0093 / REQ-0061: 拒否リストに登録された対象は、保存済みでも、
     // 上流へ問い合わせる前に止める。照合は主記憶だけで済む。
     // REQ-0069: タグ名での取得も、拒否リストのタグに該当すれば止める。
     // タグが指す先が後から変わっても、タグ名の拒否は続く。
@@ -512,8 +663,12 @@ async fn handle_v2_request(
             let mut attempts = 0;
             loop {
                 attempts += 1;
-                match state.layout.get_blob(upstream, repository, reference).await {
-                    Ok(path) => match tokio::fs::File::open(&path).await {
+                match state
+                    .layout
+                    .serve_blob(upstream, repository, reference)
+                    .await
+                {
+                    Ok(BlobSupply::Stored(path)) => match tokio::fs::File::open(&path).await {
                         Ok(file) => {
                             state.stats.record_blob(false);
                             break serve_file(file, range).await;
@@ -523,6 +678,12 @@ async fn handle_v2_request(
                         }
                         Err(_) => break StatusCode::INTERNAL_SERVER_ERROR.into_response(),
                     },
+                    // REQ-0092: 空きが下限を割りそうなので、保存せず中継する。
+                    Ok(BlobSupply::Relayed(relayed)) => {
+                        state.stats.record_blob(false);
+                        break relay_response(relayed, range, method == axum::http::Method::HEAD)
+                            .await;
+                    }
                     Err(err) => break upstream_error_status(&err).into_response(),
                 }
             }
@@ -558,9 +719,27 @@ async fn manifest_response(
     reference: &ManifestReference,
     response: crate::cache::ManifestResponse,
 ) -> Response {
-    // REQ-0060: タグ参照が拒否リストに登録されたダイジェストのマニフェストを
+    // REQ-0093: 取得している間にリポジトリが拒否されたら返さない。タグで解決した
+    // 内容は拒否に加える。取得の記録からここまで `await` を挟まないこと。
+    if state.deny.is_repository_denied(repository) {
+        if let ManifestReference::Tag(tag) = reference {
+            repository_denial::deny_resolved(state, repository, tag, &response.digest).await;
+        }
+        return denied_response();
+    }
+    // REQ-0093: タグ参照が拒否リストに登録されたダイジェストのマニフェストを
     // 指す場合も止める。一覧（カタログ）や統計には記録しない。
     if state.deny.is_digest_denied(&response.digest) {
+        // 取得している間にタグが拒否され、内容は別の拒否で既に止まっている場合も、
+        // タグの由来を記録する。記録しないと、別の拒否の解除で配信が再開する。
+        if let ManifestReference::Tag(tag) = reference {
+            if state
+                .deny
+                .needs_tag_source(repository, tag, &response.digest)
+            {
+                repository_denial::deny_resolved(state, repository, tag, &response.digest).await;
+            }
+        }
         return denied_response();
     }
     // REQ-0042: 命中・不命中を記録する。
@@ -576,10 +755,11 @@ async fn manifest_response(
             .layout
             .put_tag_unless(upstream_id, repository, tag, &response.digest, || {
                 state.deny.is_tag_denied(repository, tag)
+                    || state.deny.is_repository_denied(repository)
             })
             .await;
         if matches!(recorded, Ok(false)) {
-            deny_resolved_digest(state, repository, tag, &response.digest).await;
+            repository_denial::deny_resolved(state, repository, tag, &response.digest).await;
             return denied_response();
         }
     }
@@ -590,14 +770,20 @@ async fn manifest_response(
         .layout
         .record_hit(&response.digest, response.content.len() as u64)
         .await;
-    let content_type = response
-        .media_type
-        .unwrap_or_else(|| DEFAULT_MANIFEST_MEDIA_TYPE.to_string());
+    // 本文の `mediaType` は上流が書いた任意の文字列なので、そのまま `Content-Type`
+    // に使わない（ブラウザが別の種類として扱うおそれがある）。既知のマニフェストの
+    // 種別だけを通し、それ以外は種別を持たない扱いにする。
+    let content_type = match response.media_type {
+        None => DEFAULT_MANIFEST_MEDIA_TYPE.to_string(),
+        Some(media_type) if crate::cache::is_known_manifest_media_type(&media_type) => media_type,
+        Some(_) => UNKNOWN_CONTENT_TYPE.to_string(),
+    };
     let mut http = (
         StatusCode::OK,
         [
             (DOCKER_CONTENT_DIGEST, response.digest),
             (CONTENT_TYPE, content_type),
+            (X_CONTENT_TYPE_OPTIONS, NOSNIFF.to_string()),
         ],
         response.content,
     )
@@ -693,29 +879,7 @@ fn split_v2_path(rest: &str) -> Option<(&str, &str, &str)> {
     Some((repository, verb, reference))
 }
 
-/// 取得している間に拒否されたタグが解決した内容のダイジェストを、そのタグの拒否に
-/// 加える。登録の前に取得を始めた要求が、登録が導出した内容とは別の（新しい）内容を
-/// 解決した場合に、その内容が別の名前とダイジェストで取得されないようにする。
-pub(crate) async fn deny_resolved_digest(
-    state: &Arc<AppState>,
-    repository: &str,
-    tag: &str,
-    digest: &str,
-) {
-    let state = state.clone();
-    let (repository, tag, digest) = (repository.to_string(), tag.to_string(), digest.to_string());
-    let result = tokio::task::spawn_blocking(move || {
-        state
-            .deny
-            .extend_tag(&repository, &tag, std::slice::from_ref(&digest))
-    })
-    .await;
-    if !matches!(result, Ok(Ok(_))) {
-        tracing::error!("拒否されたタグが解決した内容を拒否へ加えられませんでした");
-    }
-}
-
-/// REQ-0060: 拒否リストに該当する要求への応答。OCI Distribution
+/// REQ-0093: 拒否リストに該当する要求への応答。OCI Distribution
 /// Specification のエラー封筒（コード `DENIED`）を HTTP 403 で返す。理由や
 /// 登録の内容は利用者へ明かさない。
 pub(crate) fn denied_response() -> Response {
@@ -747,6 +911,8 @@ async fn serve_file(file: tokio::fs::File, range: Option<&str>) -> Response {
             [
                 (ACCEPT_RANGES, "bytes".to_string()),
                 (CONTENT_LENGTH, total.to_string()),
+                (CONTENT_TYPE, UNKNOWN_CONTENT_TYPE.to_string()),
+                (X_CONTENT_TYPE_OPTIONS, NOSNIFF.to_string()),
             ],
             axum::body::Body::from_stream(tokio_util::io::ReaderStream::new(file)),
         )
@@ -770,8 +936,108 @@ async fn serve_file(file: tokio::fs::File, range: Option<&str>) -> Response {
                         (ACCEPT_RANGES, "bytes".to_string()),
                         (CONTENT_RANGE, format!("bytes {start}-{end}/{total}")),
                         (CONTENT_LENGTH, len.to_string()),
+                        (CONTENT_TYPE, UNKNOWN_CONTENT_TYPE.to_string()),
+                        (X_CONTENT_TYPE_OPTIONS, NOSNIFF.to_string()),
                     ],
                     axum::body::Body::from_stream(stream),
+                )
+                    .into_response()
+            }
+        },
+    }
+}
+
+/// 保存せずに中継する blob の応答（REQ-0092）。
+///
+/// 本文は上流から読み進めながら返す。ダイジェストの不一致は、ストリームの最後の
+/// 要素の `Err` として届き、本文がそこで異常終了する（クライアントは成功として受け取らない）。
+/// 範囲指定（REQ-0035）は、全体の長さが分かる時だけ受け付け、全体を受信して検証しながら
+/// 指定された範囲だけを返す。長さが分からない時は、範囲指定を無視して全体を返す。
+///
+/// 検証は上流を最後まで読み終えた時に行われる。そのため、送り出す側（範囲で切り出した後）の
+/// 最後の 1 チャンクを、上流が `Ok` で終わるまで保留する。上流のストリームの末尾を保留する
+/// だけでは、範囲が手前に収まる時に、検証の前に範囲の全体を送り切ってしまう。不一致なら
+/// 保留した分は送らず、本文が足りないまま異常終了する（REQ-0092）。保留は 1 チャンクだけで、
+/// blob 全体は主記憶に載せない（REQ-0051）。
+///
+/// 中継の間は、クライアントが受信を終えるまで取得の枠（REQ-0091）と、同じダイジェストの
+/// 錠を持つ（同じ blob への後続の要求は、その間待たされ、終わった後に保存済みかの確認と
+/// 空きの判定をやり直す）。本文を読まない接続は、書き込み停止の期限（REQ-0096）と
+/// 送信元ごとの接続数の上限（REQ-0097）で抑える。
+async fn relay_response(
+    relayed: crate::cache::RelayedBlob,
+    range: Option<&str>,
+    head_only: bool,
+) -> Response {
+    let crate::cache::RelayedBlob {
+        content_length,
+        mut stream,
+    } = relayed;
+    // 本文が 1 バイトも送られない応答（長さ 0 の blob、`HEAD`）は、hyper が本文を読まず、
+    // 上流のストリームも読まれないので、ダイジェストが検証されないまま成功として完結する。
+    // その場合は、応答を返す前に上流を最後まで読んで検証する（保存はしない）。不一致なら
+    // 成功とせず 502 を返す。`HEAD` は、保存する経路（取得して検証してから返す）と同じく、
+    // 検証できていない内容について成功を返さないために、この読み取りを行う（長さが
+    // 大きい blob の `HEAD` は、上流から全体を受信するぶん遅い）。
+    if head_only || content_length == Some(0) {
+        while let Some(item) = stream.next().await {
+            if item.is_err() {
+                return StatusCode::BAD_GATEWAY.into_response();
+            }
+        }
+        stream = futures_util::stream::empty().boxed();
+    }
+    let ranged = content_length.zip(range.and_then(parse_range_header));
+    match ranged {
+        None => {
+            let stream = crate::cache::withhold_last_chunk(stream);
+            let mut response = axum::body::Body::from_stream(stream).into_response();
+            let headers = response.headers_mut();
+            headers.insert(CONTENT_TYPE_HEADER, UNKNOWN_CONTENT_TYPE.parse().unwrap());
+            headers.insert(X_CONTENT_TYPE_OPTIONS, NOSNIFF.parse().unwrap());
+            if let Some(total) = content_length {
+                headers.insert(ACCEPT_RANGES, "bytes".parse().unwrap());
+                headers.insert(CONTENT_LENGTH, total.to_string().parse().unwrap());
+            }
+            response
+        }
+        Some((total, range)) => match range.resolve(total) {
+            None => (
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                [(CONTENT_RANGE, format!("bytes */{total}"))],
+            )
+                .into_response(),
+            Some((start, end)) => {
+                // 範囲の外も最後まで読む（読み終えた時にダイジェストが検証される）。
+                let mut position = 0u64;
+                let window = stream.filter_map(move |item| {
+                    let out = match item {
+                        Err(err) => Some(Err(err)),
+                        Ok(chunk) => {
+                            let chunk_start = position;
+                            position += chunk.len() as u64;
+                            let from = start.max(chunk_start);
+                            let to = (end + 1).min(position);
+                            (from < to).then(|| {
+                                Ok(chunk.slice(
+                                    (from - chunk_start) as usize..(to - chunk_start) as usize,
+                                ))
+                            })
+                        }
+                    };
+                    std::future::ready(out)
+                });
+                let window = crate::cache::withhold_last_chunk(window.boxed());
+                (
+                    StatusCode::PARTIAL_CONTENT,
+                    [
+                        (ACCEPT_RANGES, "bytes".to_string()),
+                        (CONTENT_RANGE, format!("bytes {start}-{end}/{total}")),
+                        (CONTENT_LENGTH, (end - start + 1).to_string()),
+                        (CONTENT_TYPE_HEADER, UNKNOWN_CONTENT_TYPE.to_string()),
+                        (X_CONTENT_TYPE_OPTIONS, NOSNIFF.to_string()),
+                    ],
+                    axum::body::Body::from_stream(window),
                 )
                     .into_response()
             }
@@ -782,6 +1048,7 @@ async fn serve_file(file: tokio::fs::File, range: Option<&str>) -> Response {
 const ACCEPT_RANGES: &str = "Accept-Ranges";
 const CONTENT_RANGE: &str = "Content-Range";
 const CONTENT_LENGTH: &str = "Content-Length";
+const CONTENT_TYPE_HEADER: &str = "Content-Type";
 
 /// `Range: bytes=<start>-<end>` 形式のヘッダから範囲を取り出す
 /// （REQ-0035）。複数範囲（コンマ区切り）や解釈できない値は非対応として

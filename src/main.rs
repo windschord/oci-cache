@@ -18,7 +18,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use oci_cache::config::Config;
-use oci_cache::server::{build_admin_router_with_sources, build_router_shared, serve, AppState};
+use oci_cache::server::{
+    build_admin_router_with_sources, build_router_shared, serve_with_limits, AppState,
+    ListenerLimits,
+};
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -31,8 +34,14 @@ async fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    // `RUST_LOG` が未設定なら info 以上を出す（未設定のままだと既定は ERROR だけで、
+    // ファイル記述子の不足や accept の失敗などの警告が運用者に見えない）。
+    // 値が不正なときも info にする。
     tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
         .init();
 
     let config_path = match parse_args(args.into_iter()) {
@@ -101,8 +110,33 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<PathBuf, String>
 }
 
 async fn run(config: Config) -> std::io::Result<()> {
+    // REQ-0089: 接続数の上限が、ファイル記述子の上限（soft）より先に尽きるよう、
+    // 起動時に soft を hard まで引き上げ、なお足りなければ警告する。
+    oci_cache::server::fd_limit::prepare(
+        config.listener.max_connections
+            + config
+                .admin
+                .as_ref()
+                .map_or(0, |admin| admin.max_connections),
+    );
     let state = AppState::from_config(&config).map_err(std::io::Error::other)?;
+    // REQ-0088: この版より前に保存された内容を、マニフェストとして記録する。
+    // 配信を始める前に済ませる（記録が無いと、保存済みでも上流へ取り直しになる）。
+    match state.backfill_manifest_records().await {
+        Ok(0) => {}
+        Ok(recorded) => tracing::info!(recorded, "保存済みのマニフェストを記録しました"),
+        Err(err) => tracing::warn!(
+            %err,
+            "保存済みのマニフェストを記録できませんでした。該当する内容は上流から取り直します"
+        ),
+    }
     let state = std::sync::Arc::new(state);
+    // REQ-0093: 登録済みのリポジトリの拒否（導出を持たない版で登録したものを含む）
+    // について、タグから辿れる内容の拒否を、配信を始める前に揃える。
+    state
+        .derive_repository_denials()
+        .await
+        .map_err(std::io::Error::other)?;
     // REQ-0074 / REQ-0081: 退避・回収・索引の最適化を、要求の処理とは別に定期実行する。
     let _maintenance = state.spawn_maintenance(oci_cache::storage::MaintenanceSchedule::default());
     let app = build_router_shared(state.clone());
@@ -139,7 +173,17 @@ async fn run(config: Config) -> std::io::Result<()> {
                 admin_config.allowed_sources.clone(),
                 admin_config.ipv6_prefix,
             );
-            Some((admin_listener, admin_app))
+            // REQ-0089 / 0097: 管理用の接続数の上限は別。期限は共通。送信元の単位は
+            // 締め出し（REQ-0083 / 0084）と同じ `ipv6_prefix`、許可範囲（REQ-0086）は
+            // 受け入れた直後の判定にも使う。
+            let admin_limits = ListenerLimits {
+                max_connections: admin_config.max_connections,
+                max_connections_per_source: admin_config.max_connections_per_source,
+                source_ipv6_prefix: admin_config.ipv6_prefix,
+                allowed_sources: admin_config.allowed_sources.clone(),
+                ..config.listener.clone()
+            };
+            Some((admin_listener, admin_app, admin_limits))
         }
         None => {
             tracing::info!("oci-cache: 管理用トークンが未設定のため、管理用待ち受けは開始しません");
@@ -149,14 +193,14 @@ async fn run(config: Config) -> std::io::Result<()> {
 
     let serving = async {
         match admin {
-            Some((admin_listener, admin_app)) => {
+            Some((admin_listener, admin_app, admin_limits)) => {
                 tokio::try_join!(
-                    serve(listener, config.tls.clone(), app),
-                    serve(admin_listener, config.tls, admin_app),
+                    serve_with_limits(listener, config.tls.clone(), app, config.listener.clone()),
+                    serve_with_limits(admin_listener, config.tls, admin_app, admin_limits),
                 )?;
                 Ok(())
             }
-            None => serve(listener, config.tls, app).await,
+            None => serve_with_limits(listener, config.tls, app, config.listener).await,
         }
     };
 

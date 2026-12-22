@@ -46,12 +46,17 @@ async function api(method, url, body) {
   }
   if (!response.ok) {
     let detail = "";
+    let registered = false;
     try {
-      detail = (await response.json()).error || "";
+      const failure = await response.json();
+      detail = failure.error || "";
+      registered = failure.registered === true;
     } catch (_) {
       // 本文が JSON でなければ状態番号だけを示す
     }
-    throw new Error(detail || `失敗しました（HTTP ${response.status}）`);
+    const error = new Error(detail || `失敗しました（HTTP ${response.status}）`);
+    error.registered = registered;
+    throw error;
   }
   return response;
 }
@@ -65,11 +70,13 @@ function cell(text) {
 function renderRow(entry, derivedCount) {
   const tr = document.createElement("tr");
   const target = cell(entry.value);
-  if (entry.kind === "tag") {
-    // 導出したダイジェストは個別には並べず、件数だけを示す（解除はタグ単位）
+  if (entry.kind === "tag" || entry.kind === "repository") {
+    // 導出したダイジェストは個別には並べず、件数だけを示す（解除は由来の単位）
     target.append(document.createElement("br"));
     const note = document.createElement("small");
-    note.textContent = `関連するダイジェスト ${derivedCount} 件も止めています`;
+    note.textContent = `関連するダイジェスト ${derivedCount} 件も止めています${
+      entry.include_layers ? "（config と層を含む）" : ""
+    }`;
     target.append(note);
   }
   tr.append(
@@ -88,8 +95,8 @@ function renderRow(entry, derivedCount) {
   return tr;
 }
 
-// REQ-0072: タグの拒否に由来するだけのダイジェスト（manual が false）は、
-// タグを解除すれば外れるので、一覧には並べない。
+// REQ-0072 / REQ-0093: タグ・リポジトリの拒否に由来するだけのダイジェスト
+// （manual が false）は、由来を解除すれば外れるので、一覧には並べない。
 function visibleEntries(entries) {
   return entries.filter((entry) => entry.kind !== "digest" || entry.manual);
 }
@@ -169,11 +176,14 @@ function setReloadFailedMessage(done) {
 }
 
 async function removeEntry(entry, button) {
-  // 直接登録とタグ由来を兼ねるダイジェストは、直接登録の分だけが外れ、タグの
-  // 拒否が続く間は止まったままになる。操作の前に知らせる。
+  // 直接登録と由来を兼ねるダイジェストは、直接登録の分だけが外れ、由来の拒否が
+  // 続く間は止まったままになる。操作の前に知らせる。由来のうち `:` を含むものが
+  // タグ、含まないものがリポジトリ参照。
   const alsoBy =
     entry.kind === "digest" && entry.sources.length > 0
-      ? `\nこのダイジェストは次のタグの拒否にも由来するため、拒否は続きます: ${entry.sources.join(", ")}`
+      ? `\nこのダイジェストは次の${
+          entry.sources.every((s) => s.includes(":")) ? "タグ" : "タグ・リポジトリ"
+        }の拒否にも由来するため、拒否は続きます: ${entry.sources.join(", ")}`
       : "";
   if (!window.confirm(`拒否を解除します。${entry.value}${alsoBy}`)) return;
   button.disabled = true;
@@ -197,16 +207,25 @@ form.addEventListener("submit", async (event) => {
   const kind = form.querySelector('[data-role="denylist-kind"]').value;
   const valueInput = form.querySelector('[data-role="denylist-value"]');
   const reasonInput = form.querySelector('[data-role="denylist-reason"]');
+  const layersInput = form.querySelector('[data-role="denylist-include-layers"]');
   try {
     await api("POST", API, {
       kind,
       value: valueInput.value.trim(),
       reason: reasonInput.value,
+      include_layers: kind === "repository" && layersInput.checked,
     });
     valueInput.value = "";
     reasonInput.value = "";
+    layersInput.checked = false;
   } catch (err) {
-    setMessage(err.message);
+    const failure = err.registered
+      ? `拒否リストには登録されています（この時点から配信されません）。ただし次の問題があります: ${err.message}`
+      : err.message;
+    // リポジトリの拒否は、導出し切れず失敗と応答しても登録されていることがある
+    // ので、一覧を更新してから理由を示す。
+    await reload();
+    setMessage(failure);
     return;
   }
   if (await reload()) {

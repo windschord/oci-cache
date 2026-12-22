@@ -80,6 +80,9 @@ fn uses_https(upstream: &Upstream, realm: &str) -> bool {
     base.scheme() == "https" && realm_url.scheme() == "https"
 }
 
+/// トークン発行元の応答として読む量の上限（トークンは通常 数 KiB）。
+const TOKEN_RESPONSE_LIMIT: u64 = 1024 * 1024;
+
 #[derive(Debug, Deserialize)]
 struct TokenResponse {
     token: Option<String>,
@@ -121,13 +124,37 @@ pub async fn fetch_bearer_token(
     if let Some(credentials) = credentials {
         request = request.basic_auth(&credentials.username, Some(&credentials.password));
     }
-    let response = request.send().await.ok()?;
+    let mut response = request.send().await.ok()?;
     if !response.status().is_success() {
         return None;
     }
-    let body = response.text().await.ok()?;
-    let token_response: TokenResponse = serde_json::from_str(&body).ok()?;
+    // トークン発行元の応答も上限つきで読む。上限を超えるものは認証の失敗として扱い、
+    // 巨大な本文を主記憶に載せない。
+    let body = crate::cache::read_capped_body(&mut response, TOKEN_RESPONSE_LIMIT)
+        .await
+        .ok()?;
+    let token_response: TokenResponse = serde_json::from_slice(&body).ok()?;
     token_response.token.or(token_response.access_token)
+}
+
+/// 上流との通信の期限（REQ-0090）。全体の期限は設けない。大きな層の取得を
+/// 途中で止めてしまうため、「接続の確立」と「読み取りが進まない時間」だけを
+/// 区切る。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UpstreamTimeouts {
+    /// 接続の確立にかける時間（既定 10 秒）。
+    pub connect: std::time::Duration,
+    /// 読み取りが進まないまま待つ時間（既定 60 秒）。受信のたびに数え直す。
+    pub read: std::time::Duration,
+}
+
+impl Default for UpstreamTimeouts {
+    fn default() -> Self {
+        Self {
+            connect: std::time::Duration::from_secs(10),
+            read: std::time::Duration::from_secs(60),
+        }
+    }
 }
 
 /// リダイレクトを追わない reqwest クライアントを作る（SSRF 対策）。
@@ -137,9 +164,17 @@ pub async fn fetch_bearer_token(
 /// 設定済みの上流へ直接問い合わせる箇所（認証方式の確認など）でも、
 /// 悪意ある（または乗っ取られた）上流の設定1つで任意の宛先へ
 /// リクエストさせられるのを防ぐために使う。
-pub fn new_token_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
+///
+/// 上流との通信の期限（REQ-0090）も課す。`None` は期限なしで、仮想時計
+/// （`start_paused`）の下のテスト専用（`OciBlobSource::without_timeouts`）。
+pub fn new_token_client_with(timeouts: Option<UpstreamTimeouts>) -> reqwest::Client {
+    let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+    if let Some(timeouts) = timeouts {
+        builder = builder
+            .connect_timeout(timeouts.connect)
+            .read_timeout(timeouts.read);
+    }
+    builder
         .build()
         // リダイレクトを追う既定クライアントへフォールバックすると、SSRF
         // 対策の前提（リダイレクトを追わない）が崩れる。既定設定からの
@@ -187,12 +222,47 @@ mod tests {
             scope: None,
         };
         let credentials = UpstreamCredentials::new("produser", "s3cr3t");
-        let token_client = new_token_client();
+        let token_client = new_token_client_with(Some(UpstreamTimeouts::default()));
 
         let token =
             fetch_bearer_token(&token_client, &upstream, &challenge, Some(&credentials)).await;
 
         assert!(token.is_none());
         assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    /// トークン発行元が上限（1 MiB）を超える応答を返したら、トークンは得られず
+    /// （認証の失敗）、パニックもしない。上限ちょうどまでの応答は受け入れる。
+    #[tokio::test]
+    async fn oversized_token_response_is_treated_as_authentication_failure() {
+        let server = MockServer::start().await;
+        let padding = "a".repeat(TOKEN_RESPONSE_LIMIT as usize + 1);
+        Mock::given(method("GET"))
+            .and(path("/big"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "token": "t", "padding": padding,
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/ok"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"token": "t"})),
+            )
+            .mount(&server)
+            .await;
+        let upstream = Upstream::new("docker.io", server.uri());
+        let challenge = |name: &str| BearerChallenge {
+            realm: format!("{}/{name}", server.uri()),
+            service: None,
+            scope: None,
+        };
+        let token_client = new_token_client_with(None);
+
+        let oversized = fetch_bearer_token(&token_client, &upstream, &challenge("big"), None).await;
+        let normal = fetch_bearer_token(&token_client, &upstream, &challenge("ok"), None).await;
+
+        assert!(oversized.is_none(), "上限を超える応答からトークンを得た");
+        assert_eq!(normal.as_deref(), Some("t"));
     }
 }

@@ -375,6 +375,10 @@ async fn gc_preserves_layers_referenced_through_image_index() {
         .store_blob(&child_manifest_digest, &child_manifest_bytes)
         .await
         .unwrap();
+    // 子マニフェストは、取得した時にマニフェストとして記録される（REQ-0088）。
+    layout
+        .access_index()
+        .record_manifest(&child_manifest_digest);
     layout
         .store_blob(&index_digest, &index_bytes)
         .await
@@ -436,8 +440,9 @@ async fn store_oversized_index(layout: &Layout) -> (String, String) {
     (index_digest, child_digest)
 }
 
-/// REQ-0025: 拒否の導出のために掛ける読み込みの上限（4 MiB）は、GC には掛けない。
-/// 掛けると、上限を超える正常な Image Index の子が未参照に見えて回収される。
+/// REQ-0025 / REQ-0087: タグが直接指すマニフェストが読み込みの上限（4 MiB）を超える時、
+/// GC は読み飛ばさず、辿れないものとして回収を見送る。読み飛ばすと、上限を超える
+/// Image Index の子が未参照に見えて回収される。
 #[tokio::test]
 async fn gc_still_follows_an_image_index_larger_than_the_derivation_limit() {
     let root = tempdir().unwrap();
@@ -452,6 +457,143 @@ async fn gc_still_follows_an_image_index_larger_than_the_derivation_limit() {
             .join(child_digest.strip_prefix("sha256:").unwrap())
             .exists(),
         "上限を超える Image Index の子が GC で回収された"
+    );
+}
+
+/// REQ-0087: Image Index が子として挙げただけの、上限を超える実体（blob として保存された
+/// 大きな内容）は、マニフェストとして保存したものではない。読まず、参照を持たないものとして
+/// 扱い、それが理由で回収が止まらない（要求を送るだけで回収を止められないように）。
+#[tokio::test]
+async fn gc_is_not_stalled_by_an_oversized_child_listed_by_an_index() {
+    let root = tempdir().unwrap();
+    let layout = Layout::new(root.path(), Some(u64::MAX)).unwrap();
+    let big = vec![b'x'; 5 * 1024 * 1024];
+    let big_digest = digest_of(&big);
+    let index = serde_json::to_vec(&serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.index.v1+json",
+        "manifests": [{"digest": big_digest, "mediaType": "application/vnd.oci.image.manifest.v1+json", "size": 0}],
+    }))
+    .unwrap();
+    let index_digest = digest_of(&index);
+    let orphan = b"orphan blob".to_vec();
+    let orphan_digest = digest_of(&orphan);
+    layout.store_blob(&big_digest, &big).await.unwrap();
+    layout.store_blob(&index_digest, &index).await.unwrap();
+    layout.store_blob(&orphan_digest, &orphan).await.unwrap();
+    layout
+        .put_tag("docker.io", "library/big", "1", &index_digest)
+        .await
+        .unwrap();
+
+    let collected = layout.collect_garbage().await.unwrap();
+
+    assert!(
+        collected.contains(&orphan_digest),
+        "上限を超える子のために回収が止まっている"
+    );
+}
+
+/// REQ-0088: Image Index が子として挙げただけで、マニフェストとして保存した記録の無い
+/// 実体は、小さくても JSON でなくても、読まず、参照を持たないものとして扱う。
+/// 読んで解釈に失敗して「辿れない」とすると、要求を送るだけで回収を止められる。
+#[tokio::test]
+async fn gc_is_not_stalled_by_a_small_unrecorded_child_listed_by_an_index() {
+    let root = tempdir().unwrap();
+    let layout = Layout::new(root.path(), Some(u64::MAX)).unwrap();
+    let junk = b"not json at all".to_vec();
+    let junk_digest = digest_of(&junk);
+    let index = serde_json::to_vec(&serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.index.v1+json",
+        "manifests": [{"digest": junk_digest, "mediaType": "application/vnd.oci.image.manifest.v1+json", "size": 0}],
+    }))
+    .unwrap();
+    let index_digest = digest_of(&index);
+    let orphan = b"orphan blob".to_vec();
+    let orphan_digest = digest_of(&orphan);
+    layout.store_blob(&junk_digest, &junk).await.unwrap();
+    layout.store_blob(&index_digest, &index).await.unwrap();
+    layout.store_blob(&orphan_digest, &orphan).await.unwrap();
+    layout
+        .put_tag("docker.io", "library/junk", "1", &index_digest)
+        .await
+        .unwrap();
+
+    let collected = layout.collect_garbage().await.unwrap();
+
+    assert!(
+        collected.contains(&orphan_digest),
+        "記録の無い小さな子のために回収が止まっている"
+    );
+}
+
+/// REQ-0088: 退避や完全性検査で外した記録を戻す時、マニフェストとしての記録も戻す。
+/// 戻さないと、実体が残っているのに、保存済みの応答と stale 応答が返せなくなる。
+#[test]
+fn restoring_a_taken_record_keeps_the_manifest_record() {
+    use oci_cache::storage::AccessIndex;
+    let dir = tempdir().unwrap();
+    let index = AccessIndex::open(dir.path().join("index.redb")).unwrap();
+    index.touch("sha256:m", 10);
+    index.record_manifest("sha256:m");
+    index.touch("sha256:b", 20);
+
+    let taken = index.take("sha256:m").unwrap();
+    assert!(taken.manifest);
+    assert!(!index.is_manifest("sha256:m"));
+    index.restore("sha256:m", taken);
+    assert!(index.is_manifest("sha256:m"), "記録を戻していない");
+
+    // blob（記録なし）は、戻しても記録を増やさない。
+    let taken = index.take("sha256:b").unwrap();
+    assert!(!taken.manifest);
+    index.restore("sha256:b", taken);
+    assert!(!index.is_manifest("sha256:b"));
+
+    // 退避の経路（連番が変わっていなければ外す）も同じ。
+    let seq = index
+        .snapshot()
+        .into_iter()
+        .find(|r| r.digest == "sha256:m")
+        .unwrap()
+        .seq;
+    let taken = index.take_if_unchanged("sha256:m", seq).unwrap();
+    index.restore("sha256:m", taken);
+    assert!(index.is_manifest("sha256:m"));
+    // 永続化しても保たれる。
+    index.flush().unwrap();
+    drop(index);
+    let reopened = AccessIndex::open(dir.path().join("index.redb")).unwrap();
+    assert!(reopened.is_manifest("sha256:m"));
+}
+
+/// REQ-0088 / REQ-0077: 完全性検査が実体の削除に失敗して記録を戻す時、
+/// マニフェストとしての記録も戻る。
+#[tokio::test]
+async fn integrity_restore_keeps_the_manifest_record_when_removal_fails() {
+    use oci_cache::storage::IntegrityStage;
+
+    let root = tempdir().unwrap();
+    let mut layout = Layout::new(root.path(), Some(u64::MAX)).unwrap();
+    let content = b"manifest-like content whose removal fails".to_vec();
+    let digest = digest_of(&content);
+    layout.store_blob(&digest, &content).await.unwrap();
+    layout.access_index().record_manifest(&digest);
+    let path = layout.blob_path(&digest).unwrap();
+    std::fs::write(&path, b"bit rot").unwrap();
+    let blocked = path.clone();
+    layout.set_integrity_hook(hook_at(IntegrityStage::Removing, move |_| {
+        std::fs::remove_file(&blocked).unwrap();
+        std::fs::create_dir(&blocked).unwrap();
+        std::fs::write(blocked.join("keep"), b"x").unwrap();
+    }));
+
+    layout.verify_integrity_once(u64::MAX).await.unwrap();
+
+    assert!(
+        layout.access_index().is_manifest(&digest),
+        "外した記録を戻す時に、マニフェストの記録が失われた"
     );
 }
 
@@ -995,6 +1137,7 @@ fn only_notifications() -> MaintenanceSchedule {
         flush_interval: Duration::from_secs(3600),
         evict_interval: Duration::from_secs(3600),
         housekeeping_interval: Duration::from_secs(3600),
+        temp_sweep_interval: Duration::from_secs(3600),
         integrity_interval: Duration::from_secs(3600),
         min_gap: Duration::ZERO,
     }
@@ -1007,6 +1150,7 @@ fn only_ticks() -> MaintenanceSchedule {
         flush_interval: Duration::from_millis(50),
         evict_interval: Duration::from_millis(50),
         housekeeping_interval: Duration::from_millis(50),
+        temp_sweep_interval: Duration::from_secs(3600),
         integrity_interval: Duration::from_secs(3600),
         min_gap: Duration::from_secs(3600),
     }
@@ -1064,6 +1208,7 @@ async fn background_maintenance_flushes_access_records_periodically() {
     let schedule = MaintenanceSchedule {
         evict_interval: Duration::from_secs(3600),
         housekeeping_interval: Duration::from_secs(3600),
+        temp_sweep_interval: Duration::from_secs(3600),
         ..only_ticks()
     };
     let content = vec![5u8; 10];
@@ -1413,6 +1558,11 @@ fn maintenance_default_schedule_matches_the_requirement() {
     assert_eq!(
         schedule.housekeeping_interval,
         Duration::from_secs(6 * 60 * 60)
+    );
+    assert_eq!(
+        schedule.temp_sweep_interval,
+        Duration::from_secs(60 * 60),
+        "取得途中の残骸の掃除は 1 時間ごと"
     );
     assert_eq!(schedule.min_gap, Duration::from_secs(10));
 }
@@ -1854,6 +2004,7 @@ async fn integrity_sampling_does_not_block_other_maintenance() {
         flush_interval: Duration::from_millis(50),
         evict_interval: Duration::from_secs(3600),
         housekeeping_interval: Duration::from_secs(3600),
+        temp_sweep_interval: Duration::from_secs(3600),
         integrity_interval: Duration::from_millis(20),
         min_gap: Duration::from_secs(3600),
     };
@@ -2616,4 +2767,156 @@ async fn pruning_keeps_a_routing_memo_recorded_again_after_the_judgement() {
         .unwrap()
         .entries;
     assert_eq!(routes, vec![(repo.to_string(), "docker.io".to_string())]);
+}
+
+fn sha512_digest_of(content: &[u8]) -> String {
+    use sha2::Sha512;
+    format!("sha512:{}", hex::encode(Sha512::digest(content)))
+}
+
+/// 更新時刻を 2 時間前にした一時ファイルを作る（1 時間を超えた残骸）。
+fn write_old_temp_file(path: &std::path::Path) {
+    std::fs::write(path, b"partial").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(2 * 60 * 60))
+        .unwrap();
+}
+
+/// REQ-0074: 取得途中の残骸の掃除は、長い周期（回収などの 6 時間ごと）を待たず、
+/// 自身の周期（既定は 1 時間）で行う。長い周期の作業を止めても（3600 秒）、掃除の周期だけが
+/// 働けば古い一時ファイルは消え、1 時間以内のものは残る。
+#[tokio::test]
+async fn temp_file_sweep_runs_on_its_own_hourly_schedule() {
+    let root = tempdir().unwrap();
+    let layout = Arc::new(Layout::new(root.path(), Some(u64::MAX)).unwrap());
+    let schedule = MaintenanceSchedule {
+        temp_sweep_interval: Duration::from_millis(50),
+        ..only_notifications()
+    };
+    let task = spawn_maintenance(Arc::clone(&layout), schedule);
+    let blobs = root.path().join("blobs/sha256");
+    let hex = |seed: &[u8]| hex::encode(Sha256::digest(seed));
+    let old_temp = blobs.join(format!("{}.tmp.1.0", hex(b"old")));
+    let fresh_temp = blobs.join(format!("{}.tmp.1.1", hex(b"fresh")));
+    write_old_temp_file(&old_temp);
+    std::fs::write(&fresh_temp, b"fresh partial").unwrap();
+
+    eventually(
+        "掃除の周期が古い一時ファイルを削除しない",
+        || !old_temp.exists(),
+    )
+    .await;
+    assert!(
+        fresh_temp.exists(),
+        "取得中かもしれない一時ファイルを消した"
+    );
+    task.abort();
+}
+
+/// REQ-0074: 一時ファイルの掃除（起動時・周期）は sha512 の保存先も対象にする。
+/// 完成した blob には触れず、1 時間以内のものは残す。
+#[tokio::test]
+async fn sha512_temp_files_are_removed_at_startup_and_by_the_sweep() {
+    let root = tempdir().unwrap();
+    let dir = root.path().join("blobs/sha512");
+    std::fs::create_dir_all(&dir).unwrap();
+    let hex512 = |seed: &[u8]| hex::encode(sha2::Sha512::digest(seed));
+    let kept_content = b"completed sha512 blob".to_vec();
+    let kept = dir.join(hex512(&kept_content));
+    std::fs::write(&kept, &kept_content).unwrap();
+    let leftover = dir.join(format!("{}.tmp.7.3", hex512(b"interrupted")));
+    std::fs::write(&leftover, b"interrupted download").unwrap();
+
+    let layout = Layout::new(root.path(), Some(u64::MAX)).unwrap();
+    assert!(!leftover.exists(), "起動時に sha512 の残骸が残っている");
+    assert!(kept.exists(), "完成した sha512 の blob を消してはならない");
+
+    let old_temp = dir.join(format!("{}.tmp.1.0", hex512(b"old")));
+    let fresh_temp = dir.join(format!("{}.tmp.1.1", hex512(b"fresh")));
+    write_old_temp_file(&old_temp);
+    std::fs::write(&fresh_temp, b"fresh partial").unwrap();
+
+    let removed = layout.sweep_temp_files_once().await.unwrap();
+
+    assert_eq!(removed, 1);
+    assert!(!old_temp.exists(), "古い sha512 の一時ファイルが残っている");
+    assert!(
+        fresh_temp.exists(),
+        "取得中かもしれない一時ファイルを消した"
+    );
+    assert!(kept.exists());
+}
+
+/// REQ-0074: 索引の再構成は sha512 の実体も数える。数えないと、容量の合計にも退避にも
+/// 入らず、保存領域の上限を超えて使い続ける。
+#[tokio::test]
+async fn maintenance_reconciles_sha512_blobs_with_the_index() {
+    let root = tempdir().unwrap();
+    let content = vec![9u8; 300];
+    let digest = sha512_digest_of(&content);
+    let dir = root.path().join("blobs/sha512");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(digest.strip_prefix("sha512:").unwrap()), &content).unwrap();
+
+    let layout = Layout::new(root.path(), Some(u64::MAX)).unwrap();
+    assert_eq!(layout.stored_bytes(), 0, "再構成の前は索引が空");
+    layout.run_maintenance_once().await.unwrap();
+
+    assert_eq!(
+        layout.stored_bytes(),
+        300,
+        "実体だけにあった sha512 の blob が再構成で数えられる"
+    );
+}
+
+/// REQ-0025: 参照されない blob の回収は sha512 の実体も対象にする。
+#[tokio::test]
+async fn gc_collects_unreferenced_sha512_blobs() {
+    let root = tempdir().unwrap();
+    let layout = Layout::new(root.path(), Some(u64::MAX)).unwrap();
+    let content = b"orphan sha512 blob".to_vec();
+    let digest = sha512_digest_of(&content);
+    layout.store_blob(&digest, &content).await.unwrap();
+
+    let removed = layout.collect_garbage().await.unwrap();
+
+    assert_eq!(removed, vec![digest.clone()]);
+    assert!(!layout.blob_path(&digest).unwrap().exists());
+}
+
+/// REQ-0074: 保存領域の使用量（管理画面の表示）は sha512 の実体も数える。
+#[tokio::test]
+async fn blob_disk_usage_counts_sha512_blobs() {
+    let root = tempdir().unwrap();
+    let layout = Layout::new(root.path(), Some(u64::MAX)).unwrap();
+    let a = vec![1u8; 10];
+    let b = vec![2u8; 25];
+    layout.store_blob(&digest_of(&a), &a).await.unwrap();
+    layout.store_blob(&sha512_digest_of(&b), &b).await.unwrap();
+
+    let usage = oci_cache::storage::blobs_disk_usage(root.path())
+        .await
+        .unwrap();
+
+    assert_eq!(usage, 35, "sha256 の 10 バイトと sha512 の 25 バイト");
+}
+
+/// REQ-0092: 空き容量の下限は保存領域の上限の 5%、ただし最低 1 GiB。
+#[test]
+fn free_space_floor_is_five_percent_of_capacity_with_a_one_gib_minimum() {
+    use oci_cache::storage::free_space_floor;
+    const GIB: u64 = 1024 * 1024 * 1024;
+    assert_eq!(free_space_floor(0), GIB);
+    assert_eq!(free_space_floor(20 * GIB), GIB, "5% がちょうど 1 GiB");
+    assert_eq!(
+        free_space_floor(19 * GIB),
+        GIB,
+        "5% が 1 GiB 未満なら最低値"
+    );
+    assert_eq!(free_space_floor(100 * GIB), 5 * GIB);
+    assert_eq!(free_space_floor(1000 * GIB), 50 * GIB);
+    assert_eq!(free_space_floor(u64::MAX), u64::MAX / 20);
 }

@@ -607,3 +607,83 @@ async fn range_request_returns_partial_content() {
         .unwrap();
     assert_eq!(body.as_ref(), &content[2..=5]);
 }
+
+/// REQ-0033（Content-Type の安全側の扱い）: 応答の `Content-Type` に使うのは既知の
+/// マニフェストの種別だけ。本文の `mediaType` が既知でない時は
+/// `application/octet-stream` にし、マニフェストと blob の応答には
+/// `X-Content-Type-Options: nosniff` を付ける。
+#[tokio::test]
+async fn manifest_content_type_is_limited_to_known_media_types() {
+    let server = MockServer::start().await;
+    let repo = "library/nginx";
+    register_anonymous_v2(&server).await;
+
+    let known = br#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:0000000000000000000000000000000000000000000000000000000000000000","size":0},"layers":[]}"#.to_vec();
+    let unknown = br#"{"schemaVersion":2,"mediaType":"text/html","layers":[]}"#.to_vec();
+    let blob = b"layer-bytes".to_vec();
+    register_manifest(&server, repo, "known", &known).await;
+    register_manifest(&server, repo, "unknown", &unknown).await;
+    register_blob(&server, repo, &digest_of(&blob), &blob).await;
+
+    let app = single_upstream_app(&server);
+    let get = |uri: String| {
+        let app = app.clone();
+        async move {
+            app.oneshot(HttpRequest::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap()
+        }
+    };
+    let header_of = |response: &axum::response::Response, name: &str| {
+        response
+            .headers()
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+    };
+
+    let response = get(format!("/v2/{repo}/manifests/known?ns=docker.io")).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        header_of(&response, "Content-Type").as_deref(),
+        Some("application/vnd.oci.image.manifest.v1+json")
+    );
+    assert_eq!(
+        header_of(&response, "X-Content-Type-Options").as_deref(),
+        Some("nosniff")
+    );
+
+    let response = get(format!("/v2/{repo}/manifests/unknown?ns=docker.io")).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        header_of(&response, "Content-Type").as_deref(),
+        Some("application/octet-stream"),
+        "既知でないメディアタイプを Content-Type にそのまま使っている"
+    );
+    assert_eq!(
+        header_of(&response, "X-Content-Type-Options").as_deref(),
+        Some("nosniff")
+    );
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(body.as_ref(), unknown.as_slice());
+
+    // blob（取得してからの応答と、保存済みからの応答の双方）。
+    for _ in 0..2 {
+        let response = get(format!(
+            "/v2/{repo}/blobs/{}?ns=docker.io",
+            digest_of(&blob)
+        ))
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            header_of(&response, "X-Content-Type-Options").as_deref(),
+            Some("nosniff")
+        );
+        assert_eq!(
+            header_of(&response, "Content-Type").as_deref(),
+            Some("application/octet-stream")
+        );
+    }
+}
