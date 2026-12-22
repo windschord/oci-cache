@@ -362,6 +362,21 @@ pub(crate) async fn post_refresh(
             // REQ-0093: 取り直した結果が拒否ダイジェストを指すなら、カタログへ
             // 記録せず、ダイジェストも返さない。
             if state.deny().is_digest_denied(&response.digest) {
+                // 取り直している間にタグが拒否された場合は、由来を記録する
+                // （`crate::server` の取得経路と同じ理由）。
+                if state.deny().needs_tag_source(
+                    &request.repository,
+                    &request.tag,
+                    &response.digest,
+                ) {
+                    crate::server::deny_resolved(
+                        &state,
+                        &request.repository,
+                        &request.tag,
+                        &response.digest,
+                    )
+                    .await;
+                }
                 return crate::server::denied_response();
             }
             // カタログに反映する。保存自体は force_refresh が既に行って

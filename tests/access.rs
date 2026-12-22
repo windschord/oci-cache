@@ -3717,3 +3717,119 @@ async fn layers_from_an_outdated_derivation_are_not_added() {
         );
     }
 }
+
+/// REQ-0093 / REQ-0070: 取得している間にタグが拒否され、解決した内容も別のリポジトリの
+/// 拒否で既に止まっている場合も、タグの由来を記録する。記録しないと、そのリポジトリの
+/// 拒否を解除した時に、タグの拒否が残っていても内容が別の名前で取得できてしまう。
+#[tokio::test]
+async fn tag_denial_keeps_content_that_was_already_denied_when_resolved() {
+    const OTHER: &str = "library/other";
+    for refresh in [false, true] {
+        let mut upstream = GatedUpstream::start().await;
+        let (old, new) = (image("c-old", "l-old"), image("c-new", "l-new"));
+        let dir = tempfile::tempdir().unwrap();
+        let config = RoutingConfig {
+            upstreams: vec![Upstream::new("docker.io", upstream.uri.clone())],
+            probe_timeout: Duration::from_secs(5),
+            ..Default::default()
+        };
+        let state =
+            Arc::new(AppState::new(config, dir.path()).with_tag_manifest_ttl(Duration::ZERO));
+        let client = build_router_shared(state.clone());
+        let admin = build_admin_router(state, TOKEN);
+        upstream.set(REPO, "1.27", &old.manifest, false);
+        assert_eq!(
+            get_status(&client, &tag_uri(REPO, "1.27")).await,
+            StatusCode::OK
+        );
+        upstream.set(REPO, "1.27", &new.manifest, true);
+        upstream.set(OTHER, "x", &new.manifest, false);
+        let in_flight = {
+            let client = client.clone();
+            tokio::spawn(async move {
+                if refresh {
+                    let body = serde_json::json!(
+                        {"upstream": "docker.io", "repository": REPO, "tag": "1.27"}
+                    );
+                    send(&client, "POST", "/api/refresh", None, Some(body))
+                        .await
+                        .0
+                } else {
+                    get_status(&client, &tag_uri(REPO, "1.27")).await
+                }
+            })
+        };
+        upstream.arrived.recv().await.unwrap();
+        assert_eq!(
+            deny_tag(&admin, &format!("{REPO}:1.27"), false).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            get_status(&client, &tag_uri(OTHER, "x")).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            deny_repository(&admin, OTHER, false).await.0,
+            StatusCode::OK
+        );
+        upstream.release.add_permits(1);
+        assert_eq!(in_flight.await.unwrap(), StatusCode::FORBIDDEN, "{refresh}");
+
+        assert_eq!(
+            lift(&admin, "repository", OTHER).await.0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            get_status(&client, &alias_manifest(&new.manifest_digest)).await,
+            StatusCode::FORBIDDEN,
+            "{refresh}"
+        );
+    }
+}
+
+/// REQ-0093: 拒否されていないタグが、拒否されたダイジェストを指すだけの要求は、何度
+/// 繰り返しても拒否リストへ書かず、そのタグを由来にもしない。
+#[tokio::test]
+async fn repeated_requests_for_a_denied_digest_do_not_write_the_denylist() {
+    let server = MockServer::start().await;
+    register_anonymous_v2(&server).await;
+    let img = image("c", "l");
+    publish(&server, REPO, "1.27", &img).await;
+    publish(&server, "library/other", "x", &img).await;
+    let dir = tempfile::tempdir().unwrap();
+    let state = new_state(dir.path(), &server.uri());
+    let client = build_router_shared(state.clone());
+    let admin = build_admin_router(state.clone(), TOKEN);
+    cache_image(&client, REPO, "1.27", &img).await;
+    cache_image(&client, "library/other", "x", &img).await;
+    assert_eq!(
+        deny_repository(&admin, "library/other", false).await.0,
+        StatusCode::OK
+    );
+    let writes = state.deny_write_count_for_test();
+
+    for _ in 0..3 {
+        assert_eq!(
+            get_status(&client, &tag_uri(REPO, "1.27")).await,
+            StatusCode::FORBIDDEN
+        );
+        let body = serde_json::json!({"upstream": "docker.io", "repository": REPO, "tag": "1.27"});
+        let status = send(&client, "POST", "/api/refresh", None, Some(body))
+            .await
+            .0;
+        assert!(
+            status == StatusCode::FORBIDDEN || status == StatusCode::TOO_MANY_REQUESTS,
+            "{status}"
+        );
+    }
+    assert_eq!(state.deny_write_count_for_test(), writes);
+    // このタグが由来に加わっていなければ、解除で取得できるようになる
+    assert_eq!(
+        lift(&admin, "repository", "library/other").await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        get_status(&client, &alias_manifest(&img.manifest_digest)).await,
+        StatusCode::OK
+    );
+}

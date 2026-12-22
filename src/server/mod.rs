@@ -716,6 +716,16 @@ async fn manifest_response(
     // REQ-0093: タグ参照が拒否リストに登録されたダイジェストのマニフェストを
     // 指す場合も止める。一覧（カタログ）や統計には記録しない。
     if state.deny.is_digest_denied(&response.digest) {
+        // 取得している間にタグが拒否され、内容は別の拒否で既に止まっている場合も、
+        // タグの由来を記録する。記録しないと、別の拒否の解除で配信が再開する。
+        if let ManifestReference::Tag(tag) = reference {
+            if state
+                .deny
+                .needs_tag_source(repository, tag, &response.digest)
+            {
+                repository_denial::deny_resolved(state, repository, tag, &response.digest).await;
+            }
+        }
         return denied_response();
     }
     // REQ-0042: 命中・不命中を記録する。

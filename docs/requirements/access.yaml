@@ -98,6 +98,10 @@ requirements:
       - kind: server-test
         ref: tests/access.rs::a_panicked_second_write_still_says_the_repository_is_registered
       - kind: server-test
+        ref: tests/access.rs::tag_denial_keeps_content_that_was_already_denied_when_resolved
+      - kind: server-test
+        ref: tests/access.rs::repeated_requests_for_a_denied_digest_do_not_write_the_denylist
+      - kind: server-test
         ref: tests/access.rs::unchanged_startup_does_not_write_the_denylist
       - kind: server-test
         ref: tests/access.rs::layers_from_an_outdated_derivation_are_not_added

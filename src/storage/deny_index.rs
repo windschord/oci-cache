@@ -271,6 +271,18 @@ impl DenyIndex {
         )
     }
 
+    /// `repository` の `tag` が拒否されていて、`digest` の由来にそのタグがまだ無いか
+    /// （主記憶のみで判定する）。認証のない要求が繰り返し通る経路で、書き込みの
+    /// 要否を先に確かめるために使う。
+    pub fn needs_tag_source(&self, repository: &str, tag: &str, digest: &str) -> bool {
+        let reference = tag_ref(&canonical_repository(repository), tag);
+        let entries = self.entries.read().expect("拒否リストのロックが汚染された");
+        entries.contains_key(&(DenyKind::Tag, reference.clone()))
+            && !entries
+                .get(&(DenyKind::Digest, digest.to_string()))
+                .is_some_and(|entry| entry.sources.contains(&reference))
+    }
+
     fn contains(&self, kind: DenyKind, value: &str) -> bool {
         self.entries
             .read()
@@ -941,6 +953,22 @@ mod tests {
         }
         assert_eq!(reader.join().unwrap(), (true, false, 1));
         drop(held);
+    }
+
+    #[test]
+    fn tag_source_is_needed_only_while_the_tag_is_denied_and_unrecorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = DenyIndex::open(dir.path().join("denylist.redb")).unwrap();
+        // タグが拒否されていなければ、内容が拒否されていても要らない
+        index.add(DenyKind::Digest, &digest('b'), "").unwrap();
+        assert!(!index.needs_tag_source("nginx", "1.27", &digest('b')));
+        index
+            .add_tag("library/nginx", "1.27", &[digest('a')], "")
+            .unwrap();
+        assert!(!index.needs_tag_source("nginx", "1.27", &digest('a')));
+        assert!(index.needs_tag_source("nginx", "1.27", &digest('b')));
+        index.extend_tag("nginx", "1.27", &[digest('b')]).unwrap();
+        assert!(!index.needs_tag_source("nginx", "1.27", &digest('b')));
     }
 
     #[test]
