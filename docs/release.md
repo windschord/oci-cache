@@ -42,13 +42,19 @@
 - 直すものがあれば、修正を main へ merge し、版を次の番号へ上げて、手順を
   最初から行う。公開済みの RC のタグは付け替えない。問題のある RC を利用者に
   使わせたくない場合は「取り消し」に従って削除する（番号は再利用しない）。
-- 直すものが無くなったら正式版へ進む。版を `X.Y.Z` へ上げる PR を出し、
-  その merge コミットに `vX.Y.Z` のタグを打つ。**正式版は自分のタグから
-  ビルドし直す**。RC の添付物を流用したり、RC のプレリリースの指定を外して
-  正式版にしたりしない。
-- 正式版と最後の RC の差が版の変更だけであることを
-  `git diff vX.Y.Z-rc.N main` で確かめる。ほかの変更が入っていて、それも出すなら、
-  先に次の RC を出す。
+- 直すものが無くなったら正式版へ進む。版を `X.Y.Z` へ上げる PR を merge したら、
+  **タグを打つ前に**、最後の RC との差が版の変更だけであることを確かめる
+  （ワークフローはこの差を検査しない）。ほかの変更が入っていて、それも出すなら、
+  正式版のタグは打たず、先に次の RC を出す。
+
+  ```bash
+  git fetch --tags origin
+  git diff vX.Y.Z-rc.N origin/main
+  ```
+
+- 差が版の変更だけなら、merge コミットに `vX.Y.Z` のタグを打つ。**正式版は自分の
+  タグからビルドし直す**。RC の添付物を流用したり、RC のプレリリースの指定を
+  外して正式版にしたりしない。
 
 ## タグを打つ前の確認
 
@@ -56,7 +62,10 @@
    リリース対象のコミットで成功している（ワークフローも同じことを検査する）。
 2. `client-compat.yml` を workflow_dispatch で実行し、成功を確認する。
 3. `docs/verification/review.md` の REQ-0050 / 0053 / 0055 の項目を確認する。
-4. 手元で次を通す。
+   RC のタグを打つ前は、REQ-0053 のうちリリースの添付物を使う手順を除く
+   （添付物は公開して初めてできるので、RC の公開後、正式版のタグを打つ前に行う）。
+4. 正式版なら、最後の RC との差が版の変更だけであること（「リリース候補（RC）」）。
+5. 手元で次を通す。
 
 ```bash
 python3 scripts/reqctl.py validate --strict --check-tests
@@ -68,7 +77,8 @@ python3 scripts/reqctl.py validate --strict --check-tests
 
 1. 版を上げる PR を出す。`Cargo.toml` の版を書き換え、`cargo update --workspace`
    で `Cargo.lock` の `oci-cache` の版を合わせる（依存の版は変わらない）。
-   `cargo build --locked` が通ることを確かめて merge する。
+   `cargo build --locked` が通ることを確かめて merge する（`Cargo.lock` の合わせ
+   忘れは `verify` では見つからず、`ci.yml` とリリースのビルドで止まる）。
 2. merge コミットで `ci.yml` / `conformance.yml` / `req-lint.yml` が成功する
    まで待つ。`release` ワークフローは main への push で成功した実行を検査する
    ので、早くタグを push すると `verify` が失敗する。その場合は CI の完了を
