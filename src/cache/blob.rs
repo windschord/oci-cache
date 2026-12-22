@@ -1481,6 +1481,17 @@ impl<S> BlobCache<S> {
         self.relay_wait_limit
     }
 
+    /// `digest` の錠を持っている、または待っている要求の数（テスト用）。要求が錠の待ち行列に
+    /// 入ったことを、固定の待ち時間に頼らず確かめるため。
+    #[doc(hidden)]
+    pub fn in_flight_requests(&self, digest: &str) -> usize {
+        self.in_flight
+            .lock()
+            .unwrap()
+            .get(digest)
+            .map_or(0, |entry| entry.waiters.load(Ordering::SeqCst))
+    }
+
     /// 空き容量の取得方法を差し替える（テスト用）。
     pub fn set_free_space(&mut self, free_space: FreeSpaceFn) {
         self.free_space = free_space;
@@ -1577,6 +1588,11 @@ where
     /// 注意: これは保存領域の空き容量の下限（REQ-0092）を判定しない。空きが下限を割って
     /// いても保存する。クライアントへ配信する経路では使わず、[`BlobCache::get_or_relay`]
     /// を使うこと（このメソッドは、部品の単体テストと、空きの判定が要らない内部の用途のため）。
+    ///
+    /// また、クライアントへ配信する経路で、同じインスタンスの [`BlobCache::get_or_relay`] と
+    /// 併用してはならない。このメソッドは同じダイジェストの錠を期限なしで待つため、中継の
+    /// 後ろに入ると、REQ-0091 の待ちの上限（[`RELAY_WAIT_LIMIT`]）が効かず、遅いクライアントが
+    /// 受信を終えるまで待たされる。
     pub async fn get(
         &self,
         upstream: &Upstream,
@@ -1811,6 +1827,10 @@ impl<S> BlobCache<S> {
     /// `get` と異なり `source` を使わず、呼び出し側が既に持っている内容を
     /// そのまま書き込む。マニフェストのタグ参照はダイジェストを事前に
     /// 知り得ないため、`get`（ダイジェストが既知であることが前提）は使えない。
+    ///
+    /// 注意: クライアントへ配信する経路で、同じインスタンスの [`BlobCache::get_or_relay`] と
+    /// 併用してはならない。[`BlobCache::get`] と同じく、同じダイジェストの錠を期限なしで待つため、
+    /// 中継の後ろに入ると REQ-0091 の待ちの上限が効かない。
     pub async fn store(&self, digest: &str, content: &[u8]) -> Result<PathBuf, BlobFetchError> {
         let path = self.blob_path(digest)?;
         if self.exists(&path).await? {

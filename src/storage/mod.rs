@@ -162,7 +162,9 @@ impl Layout {
     ///
     /// 注意: これは保存領域の空き容量の下限（REQ-0092）を判定しない。クライアントへ
     /// 配信する経路では使わず、[`Layout::serve_blob`] を使うこと（空きが下限を割って
-    /// いても保存してしまう）。
+    /// いても保存してしまう）。同じダイジェストの錠を期限なしで待つので、配信経路で
+    /// [`Layout::serve_blob`] と併用してもならない（中継の後ろに入ると REQ-0091 の待ちの
+    /// 上限が効かない。[`BlobCache::get`] を参照）。
     pub async fn get_blob(
         &self,
         upstream: &Upstream,
@@ -221,6 +223,12 @@ impl Layout {
         self.blobs.relay_wait_limit()
     }
 
+    /// `digest` の錠を持っている、または待っている blob の要求の数（テスト用）。
+    #[doc(hidden)]
+    pub fn blob_requests_in_flight(&self, digest: &str) -> usize {
+        self.blobs.in_flight_requests(digest)
+    }
+
     /// 上流から同時に取得する blob の数の上限を差し替える（テスト用。本番は REQ-0091 の
     /// 固定値）。組み立ての途中で呼ぶこと。
     #[doc(hidden)]
@@ -241,6 +249,10 @@ impl Layout {
     }
 
     /// 既に取得済みの内容（マニフェストを含む）をダイジェストを鍵として保存する。
+    ///
+    /// 注意: 同じダイジェストの錠を期限なしで待つので、クライアントへ配信する経路で
+    /// [`Layout::serve_blob`] と併用してはならない（中継の後ろに入ると REQ-0091 の待ちの
+    /// 上限が効かない。[`BlobCache::store`] を参照）。
     pub async fn store_blob(
         &self,
         digest: &str,
@@ -466,7 +478,7 @@ impl Layout {
         self.gc_requested.notified().await;
     }
 
-    /// `blobs/sha256/` に残った一時ファイルのうち、`min_age` より古いものを
+    /// `blobs/sha256/` と `blobs/sha512/` に残った一時ファイルのうち、`min_age` より古いものを
     /// 削除する。取得中のもの（このプロセスが所有しているもの）には、古くても触れない。
     ///
     /// 更新時刻だけでは取得中かを判断できない。書き込みは緩衝（64 KiB）にまとめるため、
