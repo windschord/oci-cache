@@ -124,6 +124,10 @@ jobs:
       - name: テスト
         run: cargo test --all-targets --locked
 
+      # 版の判定はタグを打つまで本番で動かないので、PR の段階で確かめる（docs/release.md）
+      - name: リリースの版の判定のテスト
+        run: python3 -B scripts/test_release_version.py
+
   build:
     # linux/amd64 と linux/arm64 の双方で動く実行ファイルを提供すること自体が
     # 要求（REQ-0053）なので、両方のアーキテクチャで実際に組む。公開リポジトリ
