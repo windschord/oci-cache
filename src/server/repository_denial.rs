@@ -83,14 +83,16 @@ async fn extend(
     contents: TagContents,
 ) -> Result<(), DenyError> {
     let (state, repository) = (state.clone(), repository.to_string());
+    // タスクの異常終了は panic にせず誤りとして返す。呼び出し側が、リポジトリの拒否は
+    // 登録済みであることの応答や、何が止め切れていないかの記録を失わないようにする。
     tokio::task::spawn_blocking(move || {
+        state.check_denial_extend_panic();
         state
             .deny()
             .extend_repository(&repository, &contents.manifests, &contents.blobs)
             .map(|_| ())
     })
-    .await
-    .expect("拒否リストの書き込みのタスクが異常終了した")
+    .await?
 }
 
 /// リポジトリを拒否する。要求した側の接続が切れても途中で止まらないよう、

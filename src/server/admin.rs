@@ -450,7 +450,7 @@ fn deny_error_response(err: DenyError) -> Response {
         DenyError::Derived(_) => error_json(StatusCode::CONFLICT, &err.to_string()),
         // 永続化に失敗した時は主記憶も変えていない（`DenyIndex` 参照）。
         // 内部の詳細は応答へ出さず、運用者がログで追えるようにする。
-        DenyError::Storage(_) | DenyError::Corrupt(_) => {
+        DenyError::Storage(_) | DenyError::Task(_) | DenyError::Corrupt(_) => {
             tracing::error!(error = %err, "拒否リストの保存に失敗しました");
             error_json(
                 StatusCode::INTERNAL_SERVER_ERROR,

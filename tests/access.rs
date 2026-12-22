@@ -3538,6 +3538,31 @@ async fn a_partly_saved_repository_denial_says_it_is_registered() {
     );
 }
 
+/// REQ-0093: 拒否を確定した後の書き込みのタスクが異常終了しても、登録されている
+/// ことを示して応答する。
+#[tokio::test]
+async fn a_panicked_second_write_still_says_the_repository_is_registered() {
+    let server = MockServer::start().await;
+    register_anonymous_v2(&server).await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = RoutingConfig {
+        upstreams: vec![Upstream::new("docker.io", server.uri())],
+        probe_timeout: Duration::from_secs(5),
+        ..Default::default()
+    };
+    let state = Arc::new(AppState::new(config, dir.path()).with_denial_extend_panic_for_test());
+    let client = build_router_shared(state.clone());
+    let admin = build_admin_router(state, TOKEN);
+
+    let (status, body) = deny_repository(&admin, REPO, false).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(body["registered"], true, "{body}");
+    assert_eq!(
+        get_status(&client, &tag_uri(REPO, "latest")).await,
+        StatusCode::FORBIDDEN
+    );
+}
+
 /// REQ-0093: 導出が揃っていれば、起動時に拒否リストへ書き込まない。
 #[tokio::test]
 async fn unchanged_startup_does_not_write_the_denylist() {

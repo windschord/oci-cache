@@ -84,6 +84,7 @@ pub struct AppState {
     prometheus_handle: PrometheusHandle,
     root: PathBuf,
     fail_second_denial_write: bool,
+    panic_in_denial_extend: bool,
     repository_denial_hook: Option<RepositoryDenialHook>,
 }
 
@@ -159,6 +160,7 @@ impl AppState {
             root,
             repository_denial_hook: None,
             fail_second_denial_write: false,
+            panic_in_denial_extend: false,
         })
     }
 
@@ -242,6 +244,19 @@ impl AppState {
             return Err(redb::Error::Io(err).into());
         }
         Ok(())
+    }
+
+    /// リポジトリの拒否に内容を加える書き込みのタスクを、異常終了させる（テスト用）。
+    #[doc(hidden)]
+    pub fn with_denial_extend_panic_for_test(mut self) -> Self {
+        self.panic_in_denial_extend = true;
+        self
+    }
+
+    pub(crate) fn check_denial_extend_panic(&self) {
+        if self.panic_in_denial_extend {
+            panic!("テスト用の異常終了");
+        }
     }
 
     /// 拒否リストの、開いた後の書き込みの回数（テスト用）。

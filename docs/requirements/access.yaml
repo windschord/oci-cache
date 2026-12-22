@@ -96,6 +96,8 @@ requirements:
       - kind: server-test
         ref: tests/access.rs::a_partly_saved_repository_denial_says_it_is_registered
       - kind: server-test
+        ref: tests/access.rs::a_panicked_second_write_still_says_the_repository_is_registered
+      - kind: server-test
         ref: tests/access.rs::unchanged_startup_does_not_write_the_denylist
       - kind: server-test
         ref: tests/access.rs::layers_from_an_outdated_derivation_are_not_added
