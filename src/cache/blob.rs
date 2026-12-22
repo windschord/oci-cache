@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -948,6 +948,7 @@ async fn create_unique_tmp_file_with(
                         let _ = std::fs::remove_file(&candidate);
                         return Err(std::io::Error::other("一時ファイルの作成が放棄された"));
                     }
+                    set_temp_file_active(&candidate, true);
                     *state = TmpState::Created(candidate);
                     return Ok(file);
                 }
@@ -977,6 +978,9 @@ struct InFlightEntry {
     /// 所有できる錠（`lock_owned`）にするため `Arc`。中継では、錠を中継の本文が
     /// 破棄されるまで持ち続ける（`get_or_relay` を参照）。
     lock: Arc<tokio::sync::Mutex<()>>,
+    /// いま錠を持っている要求が中継中かどうか。待ちの上限（[`RELAY_WAIT_LIMIT`]）は、
+    /// 中継の後ろで待つ場合にだけ適用する。
+    relaying: tokio::sync::watch::Sender<bool>,
     waiters: AtomicUsize,
 }
 
@@ -1023,11 +1027,48 @@ fn release_in_flight(map: &InFlightMap, digest: &str, entry: &Arc<InFlightEntry>
 /// 中継の間、同じダイジェストの後続の要求を待たせるための持ち物（REQ-0091）。
 /// 中継の本文（ストリーム）が持ち、破棄された時（読み終えた・接続が閉じた・上流の
 /// 失敗・ダイジェスト不一致・panic のいずれでも）に全てを手放す。
-/// 宣言順に破棄されるので、取得の枠、錠、予約の順に空く。
+/// 宣言順に破棄されるので、取得の枠、中継中の印、錠、予約の順に空く。印は錠より先に消し、
+/// 次に錠を取る要求の後ろで待つ要求が、前の中継の印を見て待ちを打ち切らないようにする。
 struct RelayHold {
     _slot: Option<OwnedSemaphorePermit>,
+    _relaying: RelayingMark,
     _lock: tokio::sync::OwnedMutexGuard<()>,
     _reservation: InFlightReservation,
+}
+
+/// 錠を持つ要求が中継中であることの印。破棄で消す。
+struct RelayingMark(Arc<InFlightEntry>);
+
+impl RelayingMark {
+    fn set(entry: &Arc<InFlightEntry>) -> Self {
+        entry.relaying.send_replace(true);
+        Self(Arc::clone(entry))
+    }
+}
+
+impl Drop for RelayingMark {
+    fn drop(&mut self) {
+        self.0.relaying.send_replace(false);
+    }
+}
+
+/// 上流のストリームに `hold`（取得の枠など）を持たせて、中継の結果にする。
+/// `hold` はストリームが破棄されるまで残る。
+fn relayed_supply<H: Send + 'static>(
+    content_length: Option<u64>,
+    stream: futures_util::stream::BoxStream<'static, std::io::Result<bytes::Bytes>>,
+    hold: H,
+) -> BlobSupply {
+    let stream = stream
+        .map(move |item| {
+            let _held = &hold;
+            item
+        })
+        .boxed();
+    BlobSupply::Relayed(RelayedBlob {
+        content_length,
+        stream,
+    })
 }
 
 /// エラー応答の本文として読む量の上限（診断用。エラーの解釈に足りる大きさ）。
@@ -1140,11 +1181,15 @@ fn validate_manifest_digest(
 pub struct BlobCache<S> {
     root: PathBuf,
     source: S,
-    /// 同一ダイジェストへの並行な要求を1回の取得にまとめるための予約表。
-    /// 無ければ、未保存の同じ blob へ同時に来た要求がそれぞれ独立に上流へ
-    /// 問い合わせてしまう（内容が壊れはしないが、帯域と要求回数制限を
-    /// 無駄に消費する）。
+    /// 同一ダイジェストへの並行な要求を順番にする予約表。無ければ、未保存の同じ blob へ
+    /// 同時に来た要求がそれぞれ独立に上流へ問い合わせてしまう（内容が壊れはしないが、
+    /// 帯域と要求回数制限を無駄に消費する）。保存する場合は、先頭の 1 件が取得して残りは
+    /// 保存済みの内容を使う。保存せず中継する場合（REQ-0092）は内容が残らないので、
+    /// 1 件ずつ順に取得し、後続は先の終了後に保存の有無と空きの判定をやり直す。ただし
+    /// 中継の後ろで [`RELAY_WAIT_LIMIT`] を超えて待った要求は、独立に中継する。
     in_flight: Arc<InFlightMap>,
+    /// 中継の後ろで待つ時間の上限（[`RELAY_WAIT_LIMIT`]。テストで差し替える）。
+    relay_wait_limit: Duration,
     /// 上流から同時に取得する blob の数の枠（REQ-0091）。`None` は無制限。
     /// 枠は、上流から取得している間だけ使う（待っている間は使わない）。
     fetch_slots: Option<Arc<Semaphore>>,
@@ -1167,6 +1212,11 @@ pub type FreeSpaceFn = Arc<dyn Fn(&Path) -> std::io::Result<u64> + Send + Sync>;
 
 /// 上流から同時に取得する blob の数の上限（REQ-0091。固定値）。
 pub const MAX_CONCURRENT_BLOB_FETCHES: usize = 32;
+
+/// 中継中の要求の後ろで、同じダイジェストの後続の要求が待つ時間の上限（REQ-0091。固定値）。
+/// 遅くても受信を続けるクライアントは打ち切られない（REQ-0096）ため、これが無いと後続を
+/// 実質無期限に待たせられる。
+pub const RELAY_WAIT_LIMIT: Duration = Duration::from_secs(60);
 
 /// 上流が長さを示さない blob を保存する時に、下限に加えて残す余裕の最小値（REQ-0092）。
 const UNKNOWN_LENGTH_MARGIN_MINIMUM: u64 = 1024 * 1024 * 1024;
@@ -1201,10 +1251,11 @@ pub enum BlobSupply {
 /// 保留は呼び出し側が、送り出す側（切り出しの後）で [`withhold_last_chunk`] によって行う。
 ///
 /// 中継の間、取得の枠と同じダイジェストの錠（REQ-0091。同じ blob への後続の要求は、
-/// この錠で待たされる）は、このストリームが破棄される（クライアントが
-/// 受信を終える、または接続を閉じる）まで持ち続ける。本文を読まない接続が枠を占める
+/// この錠で最長 [`RELAY_WAIT_LIMIT`] 待たされる）は、このストリームが破棄される
+/// （クライアントが受信を終える、または接続を閉じる）まで持ち続ける（待ちを打ち切って
+/// 独立に中継する要求は、枠だけを持つ）。本文を読まない接続が枠を占める
 /// 長さは、書き込みが止まった接続を打ち切る期限（REQ-0096）と、送信元ごとの接続数の
-/// 上限（REQ-0097）で抑える（この層には、独自の期限は無い）。
+/// 上限（REQ-0097）で抑える（本文の送信には、この層の独自の期限は無い）。
 pub struct RelayedBlob {
     pub content_length: Option<u64>,
     pub stream: futures_util::stream::BoxStream<'static, std::io::Result<bytes::Bytes>>,
@@ -1309,6 +1360,26 @@ impl futures_util::Stream for WithholdLast {
     }
 }
 
+/// このプロセスの [`TmpFileGuard`] が所有している一時ファイルの名前（連番を含むので
+/// プロセス内で一意）。定期の掃除が、取得中のものを消さないために使う。
+static ACTIVE_TMP_FILES: Mutex<BTreeSet<std::ffi::OsString>> = Mutex::new(BTreeSet::new());
+
+/// `name` が、取得中の一時ファイルか（REQ-0074）。
+pub(crate) fn is_active_temp_file(name: &std::ffi::OsStr) -> bool {
+    ACTIVE_TMP_FILES.lock().unwrap().contains(name)
+}
+
+fn set_temp_file_active(path: &Path, active: bool) {
+    if let Some(name) = path.file_name() {
+        let mut files = ACTIVE_TMP_FILES.lock().unwrap();
+        if active {
+            files.insert(name.to_os_string());
+        } else {
+            files.remove(name);
+        }
+    }
+}
+
 /// 取得途中の一時ファイルの後始末。破棄された時（取得が失敗した時に加え、呼び出し側が
 /// 接続を閉じて取得の Future ごと破棄された時も）に、一時ファイルを直ちに消す。
 /// 定期の掃除（古い一時ファイルの削除）は、これを逃れたものだけが対象になる。
@@ -1345,7 +1416,10 @@ impl TmpFileGuard {
 
     /// 一時ファイルが blob へ確定した（もう消してはならない）。
     fn disarm(&mut self) {
-        *self.state.lock().unwrap() = TmpState::Disarmed;
+        let mut state = self.state.lock().unwrap();
+        if let TmpState::Created(path) = std::mem::replace(&mut *state, TmpState::Disarmed) {
+            set_temp_file_active(&path, false);
+        }
     }
 }
 
@@ -1357,7 +1431,8 @@ impl Drop for TmpFileGuard {
         let mut state = self.state.lock().unwrap();
         match std::mem::replace(&mut *state, TmpState::Disarmed) {
             TmpState::Created(path) => {
-                let _ = std::fs::remove_file(path);
+                let _ = std::fs::remove_file(&path);
+                set_temp_file_active(&path, false);
             }
             // 作成中。作成する側が、作れたら消す。
             TmpState::Creating => *state = TmpState::Abandoned,
@@ -1372,6 +1447,7 @@ impl<S> BlobCache<S> {
             root: root.into(),
             source,
             in_flight: Arc::new(Mutex::new(HashMap::new())),
+            relay_wait_limit: RELAY_WAIT_LIMIT,
             fetch_slots: None,
             fetch_limit: None,
             free_space: Arc::new(filesystem_free_space),
@@ -1394,6 +1470,15 @@ impl<S> BlobCache<S> {
 
     pub fn fetch_limit(&self) -> Option<usize> {
         self.fetch_limit
+    }
+
+    /// 中継の後ろで待つ時間の上限を差し替える（テスト用。本番は [`RELAY_WAIT_LIMIT`]）。
+    pub fn set_relay_wait_limit(&mut self, limit: Duration) {
+        self.relay_wait_limit = limit;
+    }
+
+    pub fn relay_wait_limit(&self) -> Duration {
+        self.relay_wait_limit
     }
 
     /// 空き容量の取得方法を差し替える（テスト用）。
@@ -1433,6 +1518,31 @@ impl<S> BlobCache<S> {
             map: Arc::clone(&self.in_flight),
             digest: digest.to_string(),
             entry,
+        }
+    }
+
+    /// 同じダイジェストの錠を待つ。`None` は、待ちが上限を超え、かつ錠を持つ要求が中継中
+    /// なので、待つのをやめる、という意味。保存する要求の後ろでは上限を超えても待ち続ける
+    /// （保存が終われば内容を使えるので、独立に取得すると上流への取得が無駄に増える）。
+    /// 上限を超えた後に中継が始まれば、その時点でやめる。
+    ///
+    /// `timeout` で錠の待ちを打ち切って取り直すと待ち順を失うため、同じ待ちを持ち続ける。
+    /// この Future を破棄しても（クライアントの切断）、待ち行列から外れるだけで何も残らない。
+    async fn lock_unless_relay_outlasts(
+        &self,
+        entry: &InFlightEntry,
+    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        let mut relaying = entry.relaying.subscribe();
+        let limit = self.relay_wait_limit;
+        let give_up = async move {
+            tokio::time::sleep(limit).await;
+            // 送り手は `entry` が持つので、閉じることはない。
+            let _ = relaying.wait_for(|relaying| *relaying).await;
+        };
+        tokio::select! {
+            biased;
+            guard = Arc::clone(&entry.lock).lock_owned() => Some(guard),
+            () = give_up => None,
         }
     }
 
@@ -1531,6 +1641,9 @@ where
     /// 取得の途中では切り替えない。中継の間は、同じダイジェストの後続の要求を、中継が
     /// 終わるまで待たせる（上流からの取得を 1 本に保つため。共有のバッファは持たない）。
     /// 待たされた要求は、終わった後に保存済みかの確認と空きの判定をやり直す。
+    /// ただし、待ちが [`RELAY_WAIT_LIMIT`] を超えても中継が続いている時は、待つのをやめて
+    /// 独立に中継する（REQ-0091）。この要求は錠を持たないので、保存はしない
+    /// （錠を持つ要求の保存と競合するため）。
     pub async fn get_or_relay(
         &self,
         upstream: &Upstream,
@@ -1544,7 +1657,16 @@ where
         }
 
         let reservation = self.acquire_in_flight(digest);
-        let guard = Arc::clone(&reservation.entry.lock).lock_owned().await;
+        let Some(guard) = self.lock_unless_relay_outlasts(&reservation.entry).await else {
+            drop(reservation);
+            // 取得の枠は通常どおり待つ。待つ間に保存されていれば、それを使う。
+            let slot = self.acquire_fetch_slot().await;
+            if self.exists(&path).await? {
+                return Ok(BlobSupply::Stored(path));
+            }
+            let opened = self.source.open(upstream, repository, digest).await?;
+            return Ok(relayed_supply(opened.content_length, opened.stream, slot));
+        };
         if self.exists(&path).await? {
             return Ok(BlobSupply::Stored(path));
         }
@@ -1561,24 +1683,17 @@ where
             // 受信を終えるか、接続を閉じてストリームが破棄される）まで持つ（REQ-0091）。
             // 同じダイジェストの後続の要求は、その間この錠で待ち、手放された後に、
             // 保存済みかの確認と空きの判定を最初からやり直す。待つ側は何も確保しない
-            // （バッファも枠も持たない）。本文を読まない接続が占める長さは、書き込み停止の
-            // 期限（REQ-0096）と送信元ごとの接続数の上限（REQ-0097）で抑える。最後のチャンクの
-            // 保留は、範囲の切り出しの後に呼び出し側が行う（`RelayedBlob` を参照）。
+            // （バッファも枠も持たない）。待ちが上限を超えた要求は、独立に中継する（上を参照）。
+            // 本文を読まない接続が枠を占める長さは、書き込み停止の期限（REQ-0096）と送信元ごとの
+            // 接続数の上限（REQ-0097）で抑える。最後のチャンクの保留は、範囲の切り出しの後に
+            // 呼び出し側が行う（`RelayedBlob` を参照）。
             let hold = RelayHold {
                 _slot: slot,
+                _relaying: RelayingMark::set(&reservation.entry),
                 _lock: guard,
                 _reservation: reservation,
             };
-            let relayed = stream
-                .map(move |item| {
-                    let _held = &hold;
-                    item
-                })
-                .boxed();
-            return Ok(BlobSupply::Relayed(RelayedBlob {
-                content_length,
-                stream: relayed,
-            }));
+            return Ok(relayed_supply(content_length, stream, hold));
         };
 
         if let Some(parent) = path.parent() {
@@ -1592,6 +1707,12 @@ where
             // 緩衝（`BufWriter`）に入れただけの分は、まだファイルシステムの空きに反映されない。
             // 見込みは、flush で書き込みが終わってから戻す（先に戻すと、空きの判定が、
             // 書かれていない分を数え落とす）。
+            //
+            // 書き込みの途中で破棄された（クライアントの切断）時は、`space` の破棄で見込みを
+            // すぐ戻すが、tokio のブロッキングの書き込みは 1 回分（高々 2 MiB）だけ後から
+            // 完了しうる。その間は見込みがその分少ない。一時ファイルは破棄で削除され、書き込みが
+            // 終わって閉じれば全て解放されるので、ずれは一瞬で、下限（最低 1 GiB）に比べて小さい。
+            // これを埋めるには破棄の後まで書き込みを追う処理が要るため、受け入れる。
             let mut unflushed = 0u64;
             while let Some(chunk) = stream.next().await {
                 // ダイジェストの不一致は最後の要素の `Err` として届く（REQ-0024）。

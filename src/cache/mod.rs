@@ -17,9 +17,11 @@
 mod blob;
 mod manifest;
 
+pub(crate) use blob::is_active_temp_file;
 pub use blob::{
     filesystem_free_space, BlobCache, BlobFetchError, BlobOpener, BlobSource, BlobSupply,
     FreeSpaceFn, OciBlobSource, OpenedBlob, RelayedBlob, MAX_CONCURRENT_BLOB_FETCHES,
+    RELAY_WAIT_LIMIT,
 };
 pub(crate) use blob::{read_capped_body, withhold_last_chunk};
 pub(crate) use manifest::{is_known_manifest_media_type, ManifestDoc};

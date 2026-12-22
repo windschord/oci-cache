@@ -226,6 +226,16 @@ impl AppState {
         self
     }
 
+    /// 中継中の blob の後ろで待つ時間の上限を差し替える（テスト用。本番は REQ-0091 の
+    /// 固定値 60 秒で、設定項目は無い）。組み立ての途中で呼ぶこと。
+    #[doc(hidden)]
+    pub fn with_relay_wait_limit_for_test(mut self, limit: std::time::Duration) -> Self {
+        Arc::get_mut(&mut self.layout)
+            .expect("組み立ての途中で保存領域が共有されている")
+            .set_relay_wait_limit(limit);
+        self
+    }
+
     /// 保存先ファイルシステムの空き容量の取得方法を差し替える（テスト用。REQ-0092）。
     /// 組み立ての途中で呼ぶこと。
     #[doc(hidden)]

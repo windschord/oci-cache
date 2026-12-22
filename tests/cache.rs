@@ -14,7 +14,7 @@ use oci_cache::cache::{
     BlobCache, BlobFetchError, BlobSource, ManifestCache, ManifestReference, OciBlobSource,
 };
 use oci_cache::routing::{RoutingConfig, Upstream, UpstreamCredentials};
-use oci_cache::server::{build_router_shared, AppState};
+use oci_cache::server::{build_router_shared, serve_with_limits, AppState, ListenerLimits};
 use oci_cache::UpstreamTimeouts;
 use sha2::{Digest, Sha256};
 use tempfile::tempdir;
@@ -5063,8 +5063,13 @@ async fn store_started_while_free_space_is_unmeasurable_stays_reserved() {
     let failing = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let mut cache = BlobCache::new(dir.path(), source);
     let (provider_free, provider_failing) = (Arc::clone(&free), Arc::clone(&failing));
+    let (reached, failed_branch) = tokio::sync::oneshot::channel();
+    let reached = std::sync::Mutex::new(Some(reached));
     cache.set_free_space(Arc::new(move |_| {
         if provider_failing.load(std::sync::atomic::Ordering::SeqCst) {
+            if let Some(reached) = reached.lock().unwrap().take() {
+                let _ = reached.send(());
+            }
             Err(std::io::Error::other("statvfs に失敗"))
         } else {
             Ok(provider_free.load(std::sync::atomic::Ordering::SeqCst))
@@ -5078,7 +5083,11 @@ async fn store_started_while_free_space_is_unmeasurable_stays_reserved() {
         let (cache, upstream, digest) = (Arc::clone(&cache), upstream.clone(), digest_of(&big));
         async move { cache.get_or_relay(&upstream, "r", &digest, floor).await }
     });
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // 空きの判定は錠の中で行うので、通知の後の判定は、大きい方の見込みの加算の後になる。
+    tokio::time::timeout(Duration::from_secs(5), failed_branch)
+        .await
+        .expect("空きの取得の失敗の分岐へ到達しない")
+        .unwrap();
 
     // 調べられるようになった。空き = 下限 + 1005 では、書き込み中の 1000 と自身の 10 を
     // 引くと下限に足りない。
@@ -5490,4 +5499,379 @@ async fn a_head_request_waits_for_the_relay_in_progress() {
         .expect("HEAD が進まない")
         .unwrap();
     assert_eq!(status, axum::http::StatusCode::OK);
+}
+
+// ---------------------------------------------------------------------------
+// REQ-0091: 中継の後ろで待つ時間の上限。超えた後続は、独立に中継する（保存はしない）。
+// ---------------------------------------------------------------------------
+
+/// テストで使う、短い待ちの上限（本番は 60 秒）。
+const SHORT_RELAY_WAIT: Duration = Duration::from_millis(300);
+
+/// 空き容量が `free`、中継の後ろの待ちの上限が [`SHORT_RELAY_WAIT`]、取得の枠が `slots` の
+/// ルータ。
+fn short_wait_app(
+    root: &std::path::Path,
+    upstream_uri: &str,
+    free: &Arc<std::sync::atomic::AtomicU64>,
+    slots: usize,
+) -> axum::Router {
+    let free = Arc::clone(free);
+    build_router_shared(Arc::new(
+        AppState::new(routing_to(upstream_uri), root)
+            .with_storage_capacity(10 * GIB)
+            .with_free_space_provider_for_test(Arc::new(move |_| {
+                Ok(free.load(std::sync::atomic::Ordering::SeqCst))
+            }))
+            .with_blob_fetch_limit_for_test(slots)
+            .with_relay_wait_limit_for_test(SHORT_RELAY_WAIT),
+    ))
+}
+
+/// 本番の待ちの上限は固定の 60 秒。59 秒の時点では待ち、60 秒を超えると、先の中継が
+/// 終わっていなくても独立に中継して、全体を受け取る。
+#[tokio::test]
+async fn relay_wait_limit_is_60_seconds() {
+    use futures_util::StreamExt;
+    use oci_cache::cache::BlobSupply;
+    assert_eq!(oci_cache::cache::RELAY_WAIT_LIMIT, Duration::from_secs(60));
+    let content = b"content relayed behind a leader that never finishes".to_vec();
+    let dir = tempdir().unwrap();
+    let mut cache = BlobCache::new(dir.path(), UnknownLengthSource(content.clone()));
+    assert_eq!(cache.relay_wait_limit(), Duration::from_secs(60));
+    cache.set_free_space(Arc::new(|_| Ok(0)));
+    let cache = Arc::new(cache);
+    let upstream = Upstream::new("docker.io", "http://127.0.0.1:1".to_string());
+    let digest = digest_of(&content);
+
+    let leader = cache
+        .get_or_relay(&upstream, "r", &digest, GIB)
+        .await
+        .unwrap();
+    let follower = tokio::spawn({
+        let (cache, upstream, digest) = (Arc::clone(&cache), upstream.clone(), digest.clone());
+        async move { cache.get_or_relay(&upstream, "r", &digest, GIB).await }
+    });
+    // 後続が錠の待ちに入るまで、実時間で待ってから時計を止める。
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(59)).await;
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!follower.is_finished(), "60 秒より前に待ちを打ち切った");
+    tokio::time::advance(Duration::from_secs(2)).await;
+    tokio::time::resume();
+
+    let supply = tokio::time::timeout(RELAY_TEST_LIMIT, follower)
+        .await
+        .expect("60 秒を超えても待ち続けている")
+        .unwrap()
+        .unwrap();
+    let BlobSupply::Relayed(mut relayed) = supply else {
+        panic!("中継になっていない");
+    };
+    let mut received = Vec::new();
+    while let Some(item) = tokio::time::timeout(RELAY_TEST_LIMIT, relayed.stream.next())
+        .await
+        .expect("本文が読み終わらない")
+    {
+        received.extend_from_slice(&item.unwrap());
+    }
+    assert_eq!(received, content);
+    drop(leader);
+}
+
+/// 読まない先の要求の後ろで上限を超えて待った要求は、独立に上流から取得して、検証済みの
+/// 全体を受け取る。その時点で上流への取得は 2 本になる。
+#[tokio::test]
+async fn a_follower_relays_independently_after_the_wait_limit() {
+    let blob = vec![6u8; 256 * 1024];
+    let upstream = serving_upstream(&server_manifest(), &blob).await;
+    let dir = tempdir().unwrap();
+    let free = free_space(0);
+    let app = short_wait_app(dir.path(), &upstream.uri(), &free, 32);
+    let uri = blob_uri(&blob);
+
+    let leader = held_request(&app, axum::http::Method::GET, &uri).await;
+    let follower = spawn_held_get(&app, &uri);
+    assert_eq!(finishes_within(follower).await, Ok(blob.clone()));
+    assert_eq!(blob_requests_to(&upstream, &blob).await, 2);
+
+    assert_eq!(read_held_body(leader).await, Ok(blob.clone()));
+    assert!(!stored_blob_file(dir.path(), &blob).exists());
+}
+
+/// 待ちを打ち切った要求は、錠を持たないので、空きが回復していても保存しない。
+#[tokio::test]
+async fn a_timed_out_follower_never_stores() {
+    let blob = vec![4u8; 256 * 1024];
+    let upstream = serving_upstream(&server_manifest(), &blob).await;
+    let dir = tempdir().unwrap();
+    let free = free_space(0);
+    let app = short_wait_app(dir.path(), &upstream.uri(), &free, 32);
+    let uri = blob_uri(&blob);
+
+    let leader = held_request(&app, axum::http::Method::GET, &uri).await;
+    set_free_space(&free, 5 * GIB);
+    let follower = spawn_held_get(&app, &uri);
+    assert_eq!(finishes_within(follower).await, Ok(blob.clone()));
+    assert!(
+        !stored_blob_file(dir.path(), &blob).exists(),
+        "待ちを打ち切った要求が保存した"
+    );
+    assert!(temp_files(dir.path()).is_empty());
+    drop(leader);
+}
+
+/// 待ちを打ち切った要求も、ダイジェストが一致しなければ成功にしない。
+#[tokio::test]
+async fn a_timed_out_follower_fails_on_a_digest_mismatch() {
+    let genuine = b"the content that the digest was computed from".to_vec();
+    let tampered = b"the content that the upstream sent instead!!!".to_vec();
+    let upstream = serving_upstream(&server_manifest(), b"seed").await;
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/v2/{SERVER_REPO}/blobs/{}",
+            digest_of(&genuine)
+        )))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(tampered))
+        .mount(&upstream)
+        .await;
+    let dir = tempdir().unwrap();
+    let free = free_space(0);
+    let app = short_wait_app(dir.path(), &upstream.uri(), &free, 32);
+    let uri = blob_uri(&genuine);
+
+    let leader = held_request(&app, axum::http::Method::GET, &uri).await;
+    let follower = spawn_held_get(&app, &uri);
+    assert_eq!(finishes_within(follower).await, Err(()));
+    assert_eq!(blob_requests_to(&upstream, &genuine).await, 2);
+    assert!(!stored_blob_file(dir.path(), &genuine).exists());
+    drop(leader);
+}
+
+/// 待ちを打ち切った要求も、取得の枠は通常どおり待つ。
+#[tokio::test]
+async fn a_timed_out_follower_still_waits_for_a_fetch_slot() {
+    let blob = vec![1u8; 256 * 1024];
+    let upstream = serving_upstream(&server_manifest(), &blob).await;
+    let dir = tempdir().unwrap();
+    let free = free_space(0);
+    let app = short_wait_app(dir.path(), &upstream.uri(), &free, 1);
+    let uri = blob_uri(&blob);
+
+    let leader = held_request(&app, axum::http::Method::GET, &uri).await;
+    let follower = spawn_held_get(&app, &uri);
+    tokio::time::sleep(SHORT_RELAY_WAIT * 3).await;
+    assert!(!follower.is_finished());
+    assert_eq!(blob_requests_to(&upstream, &blob).await, 1);
+
+    assert_eq!(read_held_body(leader).await, Ok(blob.clone()));
+    assert_eq!(finishes_within(follower).await, Ok(blob.clone()));
+}
+
+/// 上限を超えた時点で錠の持ち主がまだ中継を始めていなくても、後で中継が始まれば、
+/// その時点で待ちをやめる。
+#[tokio::test]
+async fn a_follower_past_the_limit_gives_up_when_the_relay_starts_later() {
+    let blob = vec![11u8; 256 * 1024];
+    let (first, second) = (vec![12u8; 1024], vec![13u8; 1024]);
+    let upstream = serving_upstream(&server_manifest(), &blob).await;
+    mount_blob(&upstream, &first).await;
+    mount_blob(&upstream, &second).await;
+    let dir = tempdir().unwrap();
+    let free = free_space(0);
+    let app = short_wait_app(dir.path(), &upstream.uri(), &free, 2);
+    let uri = blob_uri(&blob);
+
+    // 枠を 2 件とも別の中継で塞ぐ。先の要求は、錠を持ったまま枠を待つ。
+    let held_first = held_request(&app, axum::http::Method::GET, &blob_uri(&first)).await;
+    let held_second = held_request(&app, axum::http::Method::GET, &blob_uri(&second)).await;
+    let leader = tokio::spawn({
+        let (app, uri) = (app.clone(), uri.clone());
+        async move { held_request(&app, axum::http::Method::GET, &uri).await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let follower = spawn_held_get(&app, &uri);
+    tokio::time::sleep(SHORT_RELAY_WAIT * 2).await;
+
+    drop(held_first);
+    let leader = tokio::time::timeout(RELAY_TEST_LIMIT, leader)
+        .await
+        .expect("先の要求が進まない")
+        .unwrap();
+    drop(held_second);
+    assert_eq!(finishes_within(follower).await, Ok(blob.clone()));
+    drop(leader);
+}
+
+/// 保存する要求の後ろでは、上限を超えても待ち続け、保存された内容を受け取る（上流への
+/// 取得は 1 回）。
+#[tokio::test]
+async fn followers_of_a_storing_leader_keep_waiting_beyond_the_wait_limit() {
+    let blob = vec![14u8; 64 * 1024];
+    let upstream = serving_upstream(&server_manifest(), &blob).await;
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/v2/{SERVER_REPO}/blobs/{}",
+            digest_of(&blob)
+        )))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(blob.clone())
+                .set_delay(SHORT_RELAY_WAIT * 4),
+        )
+        .with_priority(1)
+        .mount(&upstream)
+        .await;
+    let dir = tempdir().unwrap();
+    let free = free_space(5 * GIB);
+    let app = short_wait_app(dir.path(), &upstream.uri(), &free, 32);
+    let uri = blob_uri(&blob);
+
+    let leader = spawn_held_get(&app, &uri);
+    let follower = spawn_held_get(&app, &uri);
+    assert_eq!(finishes_within(leader).await, Ok(blob.clone()));
+    assert_eq!(finishes_within(follower).await, Ok(blob.clone()));
+    assert_eq!(blob_requests_to(&upstream, &blob).await, 1);
+    assert!(stored_blob_file(dir.path(), &blob).exists());
+}
+
+// ---------------------------------------------------------------------------
+// REQ-0091: 実際の接続（`serve_with_limits`。`main` と同じ待ち受け）でも、先の接続が
+// 終われば、待っていた要求が進む。待ちの上限（60 秒）より短い期限で確かめる。
+// ---------------------------------------------------------------------------
+
+/// 中継の本文を送り切る前に書き込みが止まる大きさ（ソケットの緩衝より十分に大きい）。
+const SOCKET_BLOB_BYTES: usize = 32 * 1024 * 1024;
+
+/// 中継のみのルータを実際の待ち受けで配信し、本文をまだ読んでいない先の接続と、待っている
+/// 後続の要求を作る。
+async fn socket_leader_and_follower(
+    io_stall_timeout: Duration,
+) -> (
+    tokio::net::TcpStream,
+    tokio::task::JoinHandle<Vec<u8>>,
+    Vec<u8>,
+    wiremock::MockServer,
+    tempfile::TempDir,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let blob = vec![15u8; SOCKET_BLOB_BYTES];
+    let upstream = serving_upstream(&server_manifest(), &blob).await;
+    let dir = tempdir().unwrap();
+    let free = free_space(0);
+    let app = build_router_shared(free_space_state(dir.path(), &upstream.uri(), &free));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(serve_with_limits(
+        listener,
+        None,
+        app,
+        ListenerLimits {
+            io_stall_timeout,
+            ..ListenerLimits::default()
+        },
+    ));
+    let uri = blob_uri(&blob);
+
+    let mut leader = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let request = format!("GET {uri} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    leader.write_all(request.as_bytes()).await.unwrap();
+    let mut head = [0u8; 1024];
+    let read = tokio::time::timeout(RELAY_TEST_LIMIT, leader.read(&mut head))
+        .await
+        .expect("先の要求の応答が始まらない")
+        .unwrap();
+    assert!(head[..read].starts_with(b"HTTP/1.1 200"));
+
+    let follower = tokio::spawn(async move {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let response = client
+            .get(format!("http://{addr}{uri}"))
+            .send()
+            .await
+            .unwrap();
+        response.bytes().await.unwrap().to_vec()
+    });
+    (leader, follower, blob, upstream, dir)
+}
+
+async fn follower_receives(follower: tokio::task::JoinHandle<Vec<u8>>, blob: &[u8]) {
+    let received = tokio::time::timeout(Duration::from_secs(20), follower)
+        .await
+        .expect("先の接続が終わっても後続が進まない")
+        .unwrap();
+    assert!(received == blob, "後続が受け取った内容が違う");
+}
+
+/// 先の接続のクライアントが本文の途中で接続を閉じると、待っていた要求が進む。
+#[tokio::test]
+async fn a_socket_leader_closing_mid_body_lets_the_follower_proceed() {
+    let (leader, follower, blob, upstream, _dir) =
+        socket_leader_and_follower(Duration::from_secs(60)).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!follower.is_finished(), "先の接続があるのに後続が進んだ");
+    assert_eq!(blob_requests_to(&upstream, &blob).await, 1);
+
+    drop(leader);
+    follower_receives(follower, &blob).await;
+    assert_eq!(blob_requests_to(&upstream, &blob).await, 2);
+}
+
+/// 本文を読まない先の接続は、書き込み停止の期限（REQ-0096）で打ち切られ、待っていた
+/// 要求が進む。
+#[tokio::test]
+async fn a_socket_leader_that_never_reads_is_cut_off_and_the_follower_proceeds() {
+    let (leader, follower, blob, upstream, _dir) =
+        socket_leader_and_follower(Duration::from_secs(1)).await;
+    follower_receives(follower, &blob).await;
+    assert_eq!(blob_requests_to(&upstream, &blob).await, 2);
+    drop(leader);
+}
+
+/// REQ-0074: 取得中の一時ファイルは、更新時刻が古くても定期の掃除で消さない（上流が
+/// 少しずつ送る取得は、緩衝が満ちるまで更新時刻が進まない）。
+#[tokio::test]
+async fn temp_sweep_keeps_the_temp_file_of_an_active_fetch_even_when_old() {
+    let blob = vec![16u8; 64 * 1024];
+    let uri = stalling_upstream(&blob).await;
+    let dir = tempdir().unwrap();
+    let state = Arc::new(AppState::new(routing_to(&uri), dir.path()));
+    let app = build_router_shared(Arc::clone(&state));
+
+    let request = tokio::spawn({
+        let (app, blob_uri) = (app.clone(), blob_uri(&blob));
+        async move { server_get(&app, &blob_uri).await }
+    });
+    let mut files = Vec::new();
+    for _ in 0..300 {
+        files = temp_files(dir.path());
+        if !files.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(files.len(), 1, "取得の途中の一時ファイルができていない");
+    let active = dir.path().join("blobs/sha256").join(&files[0]);
+    let orphan = dir.path().join("blobs/sha256/0000.tmp.1.1");
+    std::fs::write(&orphan, b"left over").unwrap();
+    let old = std::time::SystemTime::now() - Duration::from_secs(2 * 60 * 60);
+    for path in [&active, &orphan] {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    }
+
+    let removed = state.layout().sweep_temp_files_once().await.unwrap();
+    assert_eq!(removed, 1);
+    assert!(active.exists(), "取得中の一時ファイルを掃除が消した");
+    assert!(!orphan.exists());
+
+    request.abort();
+    let _ = request.await;
 }

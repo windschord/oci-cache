@@ -211,6 +211,16 @@ impl Layout {
         }
     }
 
+    /// 中継の後ろで待つ時間の上限を差し替える（テスト用。本番は REQ-0091 の固定値）。
+    /// 組み立ての途中で呼ぶこと。
+    pub(crate) fn set_relay_wait_limit(&mut self, limit: std::time::Duration) {
+        self.blobs.set_relay_wait_limit(limit);
+    }
+
+    pub fn relay_wait_limit(&self) -> std::time::Duration {
+        self.blobs.relay_wait_limit()
+    }
+
     /// 上流から同時に取得する blob の数の上限を差し替える（テスト用。本番は REQ-0091 の
     /// 固定値）。組み立ての途中で呼ぶこと。
     #[doc(hidden)]
@@ -457,12 +467,11 @@ impl Layout {
     }
 
     /// `blobs/sha256/` に残った一時ファイルのうち、`min_age` より古いものを
-    /// 削除する。取得中のもの（直近に更新されているもの）には触れない。
+    /// 削除する。取得中のもの（このプロセスが所有しているもの）には、古くても触れない。
     ///
-    /// 上流が応答を途中で止めたまま `min_age` を超えた取得は、残骸と区別できず
-    /// 削除される。その取得は確定の rename が `NotFound` で失敗するだけで、内容は
-    /// 保存されず壊れもしない（再試行で成功する）。取得の追跡を清掃と共有する設計に
-    /// すると取得経路が複雑になるため、この限界を受け入れている。
+    /// 更新時刻だけでは取得中かを判断できない。書き込みは緩衝（64 KiB）にまとめるため、
+    /// 上流が読み取りの期限（REQ-0090）より短い間隔で少しずつ送り続けると、`min_age` を
+    /// 超えてもファイルが更新されない。消すと、取得の確定（rename）が失敗する。
     async fn remove_old_temp_files(
         &self,
         min_age: std::time::Duration,
@@ -476,7 +485,9 @@ impl Layout {
                 Err(err) => return Err(BlobFetchError::Io(err)),
             };
             while let Some(entry) = entries.next_entry().await.map_err(BlobFetchError::Io)? {
-                if !entry.file_name().to_string_lossy().contains(".tmp.") {
+                if !entry.file_name().to_string_lossy().contains(".tmp.")
+                    || crate::cache::is_active_temp_file(&entry.file_name())
+                {
                     continue;
                 }
                 let Ok(meta) = entry.metadata().await else {
