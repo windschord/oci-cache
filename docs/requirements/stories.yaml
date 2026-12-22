@@ -55,3 +55,9 @@ stories:
     i_want: 保存内容を OCI Image Layout 準拠の形で持ってほしい
     so_that: skopeo・oras・crane などの標準の道具で中身を検査・移行でき、このシステムに閉じ込められない
     status: active
+
+  - id: US-010
+    as_a: ホームラボの運用者
+    i_want: 保存内容が壊れても手で直さず、起動し直せば正常に動く状態に戻ってほしい
+    so_that: 障害のたびに調べて直す対応をせずに使い続けられ、何が壊れて直ったのかは後からログで確かめられる
+    status: active

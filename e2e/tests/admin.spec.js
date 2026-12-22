@@ -270,3 +270,38 @@ test("登録済みだが失敗と応答された時は、登録されている�
   await expect(message).toContainText("拒否リストには登録されています");
   await expect(message).toContainText("一部を保存できません");
 });
+
+test("タグを選んだ拒否で登録済みだが問題がある分は、拒否した件数に数える", async ({ page }) => {
+  const repo = uniqueRepo("e2e-partly-tag/app");
+  await warm(repo, "v1");
+  await openAdmin(page, repo);
+  await page.route("**/admin/api/denylist", async (route) => {
+    const request = route.request();
+    if (request.method() === "GET") {
+      return route.fulfill({
+        json: [
+          {
+            kind: "tag",
+            value: `${repo}:v1`,
+            reason: "テスト",
+            registered_at: 0,
+            manual: true,
+            include_layers: true,
+            sources: [],
+            pending_manifests: ["sha256:" + "a".repeat(64)],
+          },
+        ],
+      });
+    }
+    await route.fulfill({ status: 500, json: { error: "未取得があります", registered: true } });
+  });
+  page.on("dialog", (dialog) => dialog.accept());
+
+  await page.locator('[data-role="image-tags"] input[value="v1"]').check();
+  await page.locator('[data-role="image-deny"]').click();
+  const message = page.locator('[data-role="admin-message"]');
+  await expect(message).toContainText("1 件を拒否しました");
+  await expect(message).toContainText("登録済みだが次の問題があります");
+  await expect(message).not.toContainText("失敗:");
+  await expect(page.locator('[data-role="denylist-rows"]')).toContainText("未取得のマニフェスト 1 件");
+});

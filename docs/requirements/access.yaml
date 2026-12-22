@@ -317,7 +317,7 @@ requirements:
     depends_on: [REQ-0069, REQ-0062]
     terms: [拒否リスト, ダイジェスト]
     tags: [security]
-    design_refs: [https://github.com/windschord/oci-cache/pull/25, https://github.com/windschord/oci-cache/pull/34]
+    design_refs: [https://github.com/windschord/oci-cache/pull/25, https://github.com/windschord/oci-cache/pull/34, https://github.com/windschord/oci-cache/pull/63]
     rationale:
       why: キャッシュはダイジェスト単位で共有されており、リポジトリ参照やタグ名の照合だけでは、別のリポジトリ参照とダイジェストを指定した取得で、止めたはずの内容が返る（Issue 22）。クライアントは層の名前を知るためにマニフェストを必ず取得するので、マニフェストを止めれば通常の取得は成立しない。マニフェストは他のイメージと共有されることがほとんど無いので、巻き添えも出にくい
       source: 2026-12-15 運用者の指示（Issue 22 の対策として、タグを指定する形で進める）
@@ -340,7 +340,7 @@ requirements:
       - kind: test
         ref: tests/storage.rs::tag_contents_fails_when_the_derivation_cannot_follow_a_reference
       - kind: server-test
-        ref: tests/access.rs::denying_a_tag_whose_manifest_cannot_be_read_fails_and_can_be_retried
+        ref: tests/access.rs::denying_a_tag_whose_manifest_cannot_be_read_is_registered_and_completed_by_repair
       - kind: server-test
         ref: tests/access.rs::tag_denial_covers_every_upstream_that_holds_the_tag
       - kind: server-test
@@ -370,7 +370,7 @@ requirements:
     depends_on: [REQ-0070]
     terms: [拒否リスト, ダイジェスト]
     tags: [security]
-    design_refs: [https://github.com/windschord/oci-cache/pull/25]
+    design_refs: [https://github.com/windschord/oci-cache/pull/25, https://github.com/windschord/oci-cache/pull/63]
     rationale:
       why: 層はベースイメージなどとして他のイメージと共有されることが多く、既定で止めると、運用者が意図していない無関係なイメージの取得が 403 になる。一方、内容そのものを配信してはならない場合（マルウェアなど）は層も止める必要があるので、運用者が選べるようにする
       source: 2026-12-15 運用者の指示（Issue 22。既定案で進める）
@@ -399,7 +399,7 @@ requirements:
     depends_on: [REQ-0070]
     terms: [拒否リスト, ダイジェスト]
     tags: [security]
-    design_refs: [https://github.com/windschord/oci-cache/pull/25]
+    design_refs: [https://github.com/windschord/oci-cache/pull/25, https://github.com/windschord/oci-cache/pull/63]
     rationale:
       why: 導出したダイジェストを運用者が個別に外す手間と取りこぼしを避けるため、解除はタグ単位で行えなければならない。同時に、他の登録で止めている内容まで外れると、止めたはずの内容が配信される。単独解除を許すと、タグだけが残ってダイジェストが外れた中途半端な状態になる
       source: 2026-12-15 運用者の指示（Issue 22。既定案で進める）
@@ -590,3 +590,86 @@ requirements:
         ref: tests/access.rs::admin_listener_sees_real_peer_address_over_a_socket
       - kind: test
         ref: tests/access.rs::admin_invalid_allowed_source_fails_startup
+
+  - id: REQ-0101
+    title: 修復の後と起動時の拒否の導出のやり直し
+    statement: システムは、待ち受けを始める前と、保存内容を取り直した後と、未完了のものを再試行する時に、登録済みのリポジトリの拒否とタグの拒否の両方について、手元の内容から導出できるダイジェストを拒否に加えなければならない。拒否している内容は、修復の前と途中と後のいずれでも返してはならない
+    type: functional
+    status: active
+    priority: must
+    stories: [US-010]
+    depends_on: [REQ-0070, REQ-0093, REQ-0099]
+    terms: [ダイジェスト]
+    tags: [access, security]
+    rationale:
+      why: 内容が壊れていた間や、登録の途中で停止した場合には、拒否の導出が欠ける。欠けたままだと、拒否した内容が別の名前やダイジェストで返る。手元の内容だけで分かる分は配信を始める前に揃える。config と層も止める指定の無い登録に、層の由来が付いている場合（指定を保存しない版の登録と見られる）は、推測で指定を付け足さず、そのままにしてログで知らせる
+      source: 2026-12-22 運用者の指示（Issue 66）
+      decided_at: 2026-12-22
+      alternatives_rejected:
+        - 起動時にはリポジトリの拒否だけを導出する方式（タグの拒否の登録の途中で停止した分が欠けたままになる）
+        - 指定の無い登録に指定を推測して付ける方式（運用者が求めていない層まで止まり、他のイメージを巻き込む）
+    verification:
+      - kind: server-test
+        ref: tests/access.rs::startup_completes_tag_denials_interrupted_during_registration
+      - kind: server-test
+        ref: tests/access.rs::denied_content_stays_denied_through_every_repair_step
+
+  - id: REQ-0102
+    title: 保存していないマニフェストの取得による config と層の拒否
+    statement: 運用者が config と層（layer）も止める指定でタグかリポジトリ参照を拒否した時、システムは導出に必要で保存していないマニフェスト（マニフェストリストの子を含む）を上流レジストリから取得し、その config と層も拒否しなければならない。取得した内容は、拒否している間は返してはならない。取得できていないものがある間は、登録の操作に成功と応答せず、拒否の一覧とログで分かるようにし、後で再試行しなければならない。登録の応答は上流レジストリの応答を 5 秒より長く待ってはならない
+    type: functional
+    status: active
+    priority: must
+    stories: [US-010, US-007]
+    depends_on: [REQ-0070, REQ-0071, REQ-0093, REQ-0099]
+    terms: [マニフェスト, 上流レジストリ]
+    tags: [access, security]
+    rationale:
+      why: マニフェストリストの子のうち取得していないアーキテクチャの分は内容を読めず、config と層が拒否から漏れ、漏れたことが運用者に分からなかった（Issue 64）。子のマニフェストのダイジェストは先に拒否しているので、取得して保存しても配信されない。保存するのは、再起動や再試行のたびに取り直さないため。取得の間もリポジトリ参照と分かった分の拒否は有効にする。上流に無い子は一覧に残して繰り返し問い合わせず、登録し直すともう一度試す
+      source: 2026-12-22 運用者の指示（Issue 66）
+      decided_at: 2026-12-22
+      alternatives_rejected:
+        - 取得を終えるまで登録を確定しない方式（上流が止まると緊急の停止が使えない）
+        - 取得できないことを知らせず成功と応答する方式（止め切れていないことに気付けない）
+        - 次にその子が要求された時に導出する方式（層だけを別の名前で要求されると止まらない）
+    measures:
+      - subject: access.denial.registration_wait
+        op: "<="
+        value: 5
+        unit: s
+    verification:
+      - kind: server-test
+        ref: tests/access.rs::denial_with_layers_covers_children_that_are_not_cached
+      - kind: server-test
+        ref: tests/access.rs::pending_children_are_reported_and_completed_later
+      - kind: server-test
+        ref: tests/access.rs::children_gone_upstream_stay_listed_without_hammering
+      - kind: server-test
+        ref: tests/access.rs::registration_does_not_wait_for_a_slow_upstream
+      - kind: e2e
+        ref: e2e/tests/admin.spec.js::タグを選んだ拒否で登録済みだが問題がある分は、拒否した件数に数える
+
+  - id: REQ-0103
+    title: 読めない記録や内容がある時のタグの拒否の登録
+    statement: タグの拒否の登録で、ある上流のタグの記録を読めない場合や、タグが指す内容を読めないか解析できない場合、システムはタグ名と導出できた分の拒否を有効にしたうえで、登録の操作に成功と応答せず、登録されていることを応答で示さなければならない。ある上流のタグの記録を読めないことで、他の上流の内容の記録（REQ-0088）を止めてはならない
+    type: functional
+    status: active
+    priority: must
+    stories: [US-010, US-007]
+    depends_on: [REQ-0070, REQ-0088, REQ-0093]
+    terms: [上流レジストリ]
+    tags: [access, security]
+    rationale:
+      why: 緊急の停止が、保存内容の状態次第で使えなくなってはならない。リポジトリの拒否（REQ-0093）と同じ扱いに揃える。タグの記録が読めない時は、キャッシュにあるか分からないので、名前は登録する
+      source: 2026-12-22 運用者の指示（Issue 66）
+      decided_at: 2026-12-22
+      alternatives_rejected:
+        - 何も登録せず失敗にする方式（1 つの上流の記録が壊れるだけで、どのタグも拒否できなくなる）
+        - 成功と応答する方式（止め切れていないことに気付けない）
+    verification:
+      - kind: server-test
+        ref: tests/access.rs::tag_denial_is_registered_when_a_tag_index_is_broken
+      - kind: server-test
+        ref: tests/access.rs::denying_a_tag_whose_manifest_cannot_be_read_is_registered_and_completed_by_repair
+      - kind: server-test
+        ref: tests/access.rs::backfill_continues_past_a_broken_tag_index

@@ -36,10 +36,12 @@ use oci_client::errors::{OciDistributionError, OciErrorCode};
 mod admin;
 pub mod admin_guard;
 pub mod fd_limit;
+mod repair;
 mod repository_denial;
 mod tls;
 
 pub use admin::{build_admin_router, build_admin_router_with_sources};
+pub use repair::{RepairReport, RepairSchedule};
 pub(crate) use repository_denial::deny_resolved;
 pub use repository_denial::RepositoryDenialHook;
 pub use tls::{serve, serve_tls_on, serve_with_limits, ListenerLimits};
@@ -87,6 +89,8 @@ pub struct AppState {
     panic_in_denial_extend: bool,
     repository_denial_hook: Option<RepositoryDenialHook>,
     tag_denial_hook: Option<RepositoryDenialHook>,
+    /// REQ-0099 / REQ-0102: 上流へ問い合わせる修復の状態。
+    repairs: repair::Repairs,
 }
 
 /// 起動時の組み立てで保存先を開けなかったときのエラー。別のプロセスが
@@ -161,6 +165,7 @@ impl AppState {
             root,
             repository_denial_hook: None,
             tag_denial_hook: None,
+            repairs: repair::Repairs::default(),
             fail_second_denial_write: false,
             panic_in_denial_extend: false,
         })
@@ -217,13 +222,50 @@ impl AppState {
         self.layout.backfill_manifest_records().await
     }
 
-    /// REQ-0093: 登録済みのリポジトリの拒否について、タグから辿れる内容の拒否を
-    /// 揃える（導出を持たない版で登録した拒否を含む）。配信を始める前に、
+    /// REQ-0098 / REQ-0099: 壊れたタグの記録を作り直し、壊れたマニフェストを捨てる。
+    /// 上流へは問い合わせない。取り直しは [`AppState::spawn_repair`] が行う。
+    /// 配信を始める前に、[`AppState::backfill_manifest_records`] より先に呼ぶ。
+    pub async fn repair_storage(&self) {
+        self.layout.rebuild_broken_tag_indexes().await;
+        let denied: Vec<String> = self
+            .deny
+            .list()
+            .into_iter()
+            .filter(|entry| entry.kind == crate::storage::DenyKind::Digest)
+            .map(|entry| entry.value)
+            .collect();
+        for damaged in self.layout.discard_damaged_manifests(&denied).await {
+            self.repairs.add_damaged(damaged.digest, damaged.sources);
+        }
+    }
+
+    /// REQ-0101: 登録済みのタグとリポジトリの拒否の導出を揃える（導出を持たない版で
+    /// 登録した拒否と、登録の途中で停止した分を含む）。配信を始める前に、
     /// [`AppState::backfill_manifest_records`] の後で呼ぶ。
-    pub async fn derive_repository_denials(
+    pub async fn derive_denials(self: &Arc<Self>) -> Result<(), crate::storage::DenyError> {
+        repair::derive_denials(self).await.map(|_| ())
+    }
+
+    /// 修復と拒否の導出を 1 回巡回する。
+    pub async fn run_repair_once(self: &Arc<Self>) -> RepairReport {
+        repair::run_pass(self.clone()).await
+    }
+
+    /// 修復の巡回を裏で続ける。`reports` は巡回の結果の受け取り先（テスト用）。
+    pub fn spawn_repair(
         self: &Arc<Self>,
-    ) -> Result<(), crate::storage::DenyError> {
-        repository_denial::reconcile(self).await
+        schedule: RepairSchedule,
+        reports: Option<tokio::sync::mpsc::UnboundedSender<RepairReport>>,
+    ) -> tokio::task::JoinHandle<()> {
+        repair::spawn(self.clone(), schedule, reports)
+    }
+
+    /// 拒否の登録が子のマニフェストの取得を待つ上限を差し替える（テスト用。本番は
+    /// 固定値の 5 秒）。
+    #[doc(hidden)]
+    pub fn with_registration_wait_for_test(mut self, wait: std::time::Duration) -> Self {
+        self.repairs.set_registration_wait(wait);
+        self
     }
 
     /// リポジトリの拒否の登録の節目で呼ぶ関数を差し込む（テスト用）。

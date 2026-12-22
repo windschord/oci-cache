@@ -1073,6 +1073,20 @@ impl ManifestCache {
         Ok(content)
     }
 
+    /// REQ-0099 / REQ-0102: 保存されていないマニフェストを、ダイジェストで上流から
+    /// 取得して保存し記録する。大きさ（バイト）を返す。配信はしない。
+    pub(crate) async fn restore(
+        &self,
+        upstream: &Upstream,
+        repository: &str,
+        digest: &str,
+    ) -> Result<u64, BlobFetchError> {
+        let content = self
+            .confirm_manifest_by_digest(upstream, repository, digest)
+            .await?;
+        Ok(content.len() as u64)
+    }
+
     /// ダイジェスト参照のマニフェストを、記録が無いときに上流から取り直して
     /// 確かめ、保存して記録する（REQ-0088）。保存名がダイジェストなので、既に同じ名前の
     /// 実体があれば内容は同一で、書き直さない。
@@ -1162,7 +1176,7 @@ fn is_digest_mismatch(err: &BlobFetchError) -> bool {
 /// 失敗等も同じ型で返る）ため、`Pull` と同様に `source` の内容で判定する
 /// （CodeRabbit レビュー指摘2回目: 一律に認可拒否と断定すると、本来は
 /// stale で救えたはずの一時的な失敗まで即時エラーにしてしまう）。
-fn is_authorization_denial(err: &BlobFetchError) -> bool {
+pub(crate) fn is_authorization_denial(err: &BlobFetchError) -> bool {
     match err {
         BlobFetchError::AuthenticationRequired { .. } | BlobFetchError::UntrustedRealm { .. } => {
             true

@@ -78,6 +78,12 @@ function renderRow(entry, derivedCount) {
       entry.include_layers ? "（config と層を含む）" : ""
     }`;
     target.append(note);
+    // REQ-0102: まだ取得できていないマニフェストがあると、止め切れていない。
+    if (entry.pending_manifests?.length) {
+      const pending = document.createElement("small");
+      pending.textContent = `未取得のマニフェスト ${entry.pending_manifests.length} 件（止め切れていない可能性があります）`;
+      target.append(document.createElement("br"), pending);
+    }
   }
   tr.append(
     cell(KIND_LABELS[entry.kind] || entry.kind),
@@ -256,6 +262,8 @@ imageDenyButton.addEventListener("click", async () => {
   if (!window.confirm(`次のタグを拒否します。\n${summary}`)) return;
 
   const failures = [];
+  // 登録は済んだが一部を加えられなかったものは、拒否した件数に数える。
+  const partial = [];
   for (const tag of selected) {
     try {
       await api("POST", API, {
@@ -265,12 +273,17 @@ imageDenyButton.addEventListener("click", async () => {
         include_layers: layers,
       });
     } catch (err) {
-      failures.push(`${tag}: ${err.message}`);
+      (err.registered ? partial : failures).push(`${tag}: ${err.message}`);
     }
   }
   imageReason.value = "";
   const done = `${selected.length - failures.length} 件を拒否しました。この時点から配信されません。`;
-  const failed = failures.length ? `失敗: ${failures.join(" / ")}` : "";
+  const failed = [
+    partial.length ? `登録済みだが次の問題があります: ${partial.join(" / ")}` : "",
+    failures.length ? `失敗: ${failures.join(" / ")}` : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
   if (await reload()) {
     setMessage([done, failed].filter(Boolean).join(" "));
   } else {

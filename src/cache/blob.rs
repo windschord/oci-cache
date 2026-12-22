@@ -1493,6 +1493,10 @@ impl<S> BlobCache<S> {
     }
 
     /// 空き容量の取得方法を差し替える（テスト用）。
+    pub(crate) fn free_bytes(&self) -> Option<u64> {
+        (self.free_space)(&self.root).ok()
+    }
+
     pub fn set_free_space(&mut self, free_space: FreeSpaceFn) {
         self.free_space = free_space;
     }

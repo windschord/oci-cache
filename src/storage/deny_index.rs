@@ -284,6 +284,12 @@ impl DenyIndex {
                 .is_some_and(|entry| entry.sources.contains(&reference))
     }
 
+    /// `digest` が `reference`（タグかリポジトリ参照）に由来して拒否されているか。
+    pub fn has_source(&self, digest: &str, reference: &str) -> bool {
+        self.get(DenyKind::Digest, digest)
+            .is_some_and(|entry| entry.sources.iter().any(|source| source == reference))
+    }
+
     fn contains(&self, kind: DenyKind, value: &str) -> bool {
         self.entries
             .read()

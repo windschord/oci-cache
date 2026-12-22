@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
+use tokio::io::AsyncWriteExt;
 
 const REF_NAME_ANNOTATION: &str = "org.opencontainers.image.ref.name";
 const MANIFEST_MEDIA_TYPE: &str = "application/vnd.oci.image.manifest.v1+json";
@@ -47,6 +48,22 @@ impl Default for IndexFile {
             manifests: Vec::new(),
         }
     }
+}
+
+fn descriptor(ref_name: String, digest: &str) -> ManifestDescriptor {
+    ManifestDescriptor {
+        media_type: MANIFEST_MEDIA_TYPE.to_string(),
+        digest: digest.to_string(),
+        size: 0,
+        annotations: HashMap::from([(REF_NAME_ANNOTATION.to_string(), ref_name)]),
+    }
+}
+
+/// 読み込みの失敗が、内容の破損を意味するか。
+pub(super) fn is_damage(err: &std::io::Error) -> bool {
+    /// Linux の `EIO`。装置が内容を返せない。
+    const EIO: i32 = 5;
+    err.kind() == std::io::ErrorKind::InvalidData || err.raw_os_error() == Some(EIO)
 }
 
 /// 1つの上流レジストリに対応するタグ情報。
@@ -99,12 +116,7 @@ impl TagIndex {
             return Ok(None);
         }
 
-        let descriptor = ManifestDescriptor {
-            media_type: MANIFEST_MEDIA_TYPE.to_string(),
-            digest: digest.to_string(),
-            size: 0,
-            annotations: HashMap::from([(REF_NAME_ANNOTATION.to_string(), ref_name)]),
-        };
+        let descriptor = descriptor(ref_name, digest);
         match position {
             Some(i) => index.manifests[i] = descriptor,
             None => index.manifests.push(descriptor),
@@ -185,9 +197,53 @@ impl TagIndex {
         }
         let content =
             serde_json::to_vec_pretty(index).expect("IndexFile のシリアライズに失敗することはない");
+        // REQ-0098: 電源断で中身の欠けた索引が残らないように、内容を同期してから
+        // 置き換え、置き換え（ディレクトリの変更）も同期する。
         let tmp_path = self.path.with_extension("json.tmp");
-        tokio::fs::write(&tmp_path, &content).await?;
+        let mut file = tokio::fs::File::create(&tmp_path).await?;
+        file.write_all(&content).await?;
+        file.sync_all().await?;
+        drop(file);
         tokio::fs::rename(&tmp_path, &self.path).await?;
+        if let Some(parent) = self.path.parent() {
+            tokio::fs::File::open(parent).await?.sync_all().await?;
+        }
         Ok(())
+    }
+
+    /// 索引が壊れている（読めても解析できない、または装置の誤りで読めない）なら、
+    /// その原因を返す。権限の不足のように、内容は無事かもしれない失敗は `Err`。
+    pub(super) async fn damage(&self) -> std::io::Result<Option<std::io::Error>> {
+        match self.read().await {
+            Ok(_) => Ok(None),
+            Err(err) if is_damage(&err) => Ok(Some(err)),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// 壊れた索引を `index.json.broken` に残し、`entries`（リポジトリ参照・タグ・
+    /// ダイジェスト）から作り直す（REQ-0098）。退避先は 1 つだけで、前の分は
+    /// 上書きする（繰り返し壊れても写しが増え続けないように）。壊れた索引は、
+    /// 作り直した内容で置き換えるまで残すので、途中で停止しても次の起動でやり直す。
+    pub(super) async fn rebuild(
+        &self,
+        entries: &[(String, String, String)],
+    ) -> std::io::Result<()> {
+        let broken = self.path.with_extension("json.broken");
+        match tokio::fs::remove_file(&broken).await {
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err),
+            _ => {}
+        }
+        tokio::fs::hard_link(&self.path, &broken).await?;
+        let mut index = IndexFile::default();
+        let mut entries: Vec<_> = entries.to_vec();
+        entries.sort();
+        entries.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+        for (repository, tag, digest) in entries {
+            index
+                .manifests
+                .push(descriptor(Self::ref_name(&repository, &tag), &digest));
+        }
+        self.write(&index).await
     }
 }
