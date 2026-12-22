@@ -14,7 +14,8 @@ use oci_cache::config::Config;
 use oci_cache::routing::{RoutingConfig, Upstream};
 use oci_cache::server::admin_guard::Cidr;
 use oci_cache::server::{
-    build_admin_router, build_router, serve_tls_on, serve_with_limits, AppState, ListenerLimits,
+    build_admin_router, build_router, build_router_shared, serve_tls_on, serve_with_limits,
+    AppState, ListenerLimits,
 };
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWrite;
@@ -1391,4 +1392,78 @@ async fn executable_applies_configured_listener_limits() {
         request_on(&mut second, Duration::from_millis(700)).await,
         None
     );
+}
+
+/// REQ-0093: 実行ファイルは、導出を持たないリポジトリの拒否（この要求より前の版の
+/// 登録）について、配信を始める前にタグから辿れる内容の拒否を導出する。
+#[tokio::test]
+async fn startup_completes_repository_denials_registered_without_derived_digests() {
+    let server = MockServer::start().await;
+    let manifest = br#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"x","digest":"sha256:0000000000000000000000000000000000000000000000000000000000000000","size":0},"layers":[]}"#;
+    let digest = digest_of(manifest);
+    Mock::given(method("GET"))
+        .and(path("/v2/"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v2/library/nginx/manifests/1.27"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(manifest.to_vec()))
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    {
+        let config = RoutingConfig {
+            upstreams: vec![Upstream::new("docker.io", server.uri())],
+            probe_timeout: Duration::from_secs(5),
+            ..Default::default()
+        };
+        let state = Arc::new(AppState::new(config, &data));
+        let response = tower::ServiceExt::oneshot(
+            build_router_shared(state.clone()),
+            axum::http::Request::get("/v2/library/nginx/manifests/1.27?ns=docker.io")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        state.flush_pending().await.unwrap();
+    }
+    oci_cache::storage::DenyIndex::open(data.join("denylist.redb"))
+        .unwrap()
+        .add(
+            oci_cache::storage::DenyKind::Repository,
+            "library/nginx",
+            "以前の登録",
+        )
+        .unwrap();
+
+    let (_child, _, admin_port) = start_executable(dir.path(), |client, admin| {
+        format!(
+            "[server]\nlisten = \"127.0.0.1:{client}\"\n\
+             [storage]\npath = \"{}\"\n\
+             [admin]\nlisten = \"127.0.0.1:{admin}\"\n\
+             token = \"0123456789abcdef0123456789abcdef\"\n",
+            data.display()
+        )
+    })
+    .await;
+    let mut stream = connect_to(admin_port).await;
+    stream
+        .write_all(
+            b"GET /admin/api/denylist HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
+              Authorization: Bearer 0123456789abcdef0123456789abcdef\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut response))
+        .await
+        .expect("一覧の応答が返らなかった")
+        .unwrap();
+    let response = String::from_utf8_lossy(&response);
+    assert!(response.contains(&digest), "{response}");
 }

@@ -9,7 +9,7 @@
 //!   upstreams/<registry>/index.json  タグ空間は上流ごと（REQ-0022）
 //!   upstreams/<registry>/blobs       共有ストアへのシンボリックリンク
 //!   index.redb                      最終参照時刻・使用量（REQ-0023）
-//!   denylist.redb                   拒否リスト（REQ-0060 〜 0062）
+//!   denylist.redb                   拒否リスト（REQ-0093 / 0061 / 0062）
 //! ```
 //!
 //! `upstreams/<registry>/` 配下に `oci-layout` と、共有 `blobs/` への
@@ -917,40 +917,108 @@ impl Layout {
         if roots.is_empty() {
             return Ok(None);
         }
-        let mut manifests = std::collections::BTreeSet::new();
-        let mut blobs = std::collections::BTreeSet::new();
-        let mut queue = Vec::new();
-        let mut direct = std::collections::HashSet::new();
-        for root in roots {
-            direct.insert(root.clone());
-            if manifests.insert(root.clone()) {
-                queue.push(root);
+        let roots = roots
+            .into_iter()
+            .map(|digest| TagRoot {
+                label: format!("{repository}:{tag}"),
+                digest,
+                indexed: true,
+            })
+            .collect();
+        let (contents, unreadable) = self.walk_contents(roots).await;
+        // 読めない参照先があると、その子や config・layers が拒否から漏れる。
+        // 部分的な結果を返さず、誤りにして運用者にやり直させる。
+        if !unreadable.is_empty() {
+            return Err(BlobFetchError::Io(std::io::Error::other(format!(
+                "タグ '{repository}:{tag}' が指すマニフェストを読めません"
+            ))));
+        }
+        Ok(Some(contents))
+    }
+
+    /// `repositories` の記録済みのタグが指すマニフェスト（REQ-0093）。全上流の
+    /// タグ索引と、タグの再検証状態の両方を見る（応答の途中で打ち切られた取得は、
+    /// 再検証状態にだけ残ることがある）。
+    ///
+    /// タグ索引の排他は、一覧を読む間だけ持つ。判定を終えて書き込み中の記録を
+    /// 読み落とさないためで、マニフェストの内容は排他の外で読む。
+    pub async fn repository_roots(
+        &self,
+        repositories: &[&str],
+    ) -> Result<Vec<TagRoot>, BlobFetchError> {
+        let mut roots = Vec::new();
+        {
+            let _guard = self.tag_write_lock.lock().await;
+            for entry in self.catalog().await? {
+                if repositories.contains(&entry.repository.as_str()) {
+                    roots.push(TagRoot {
+                        label: format!("{}:{}", entry.repository, entry.tag),
+                        digest: entry.digest,
+                        indexed: true,
+                    });
+                }
             }
         }
-        while let Some(digest) = queue.pop() {
+        if let Some(records) = &self.tag_state_records {
+            for state in records.tag_states() {
+                if repositories.contains(&state.repository.as_str()) {
+                    roots.push(TagRoot {
+                        label: format!("{}:{}", state.repository, state.tag),
+                        digest: state.digest,
+                        indexed: false,
+                    });
+                }
+            }
+        }
+        Ok(roots)
+    }
+
+    /// `roots` から辿れる内容と、内容を読めず先を辿れなかったタグの一覧。読めない
+    /// ものがあっても、辿れた分は返す（根のダイジェストは読めなくても含む）。
+    ///
+    /// 子の保存が無いのは普通（選ばれたプラットフォームの分だけ保存される）。
+    /// 根の保存が無いのは、タグ索引に載っているものだけを読めないものとする。
+    /// 再検証状態にだけ残る内容は、退避されていることがある。
+    pub async fn walk_contents(&self, roots: Vec<TagRoot>) -> (TagContents, Vec<String>) {
+        let mut manifests = std::collections::BTreeSet::new();
+        let mut blobs = std::collections::BTreeSet::new();
+        let mut unreadable = std::collections::BTreeSet::new();
+        let mut queue = Vec::new();
+        // 根のダイジェスト → (タグの表示名, タグ索引に載っているか)
+        let mut direct: std::collections::HashMap<String, (String, bool)> = Default::default();
+        for root in roots {
+            let known = direct
+                .entry(root.digest.clone())
+                .or_insert((root.label, false));
+            known.1 |= root.indexed;
+            if manifests.insert(root.digest.clone()) {
+                queue.push((root.digest.clone(), root.digest));
+            }
+        }
+        while let Some((digest, root)) = queue.pop() {
             let referenced = self.referenced_digests(&digest, true).await;
-            // 読めない参照先があると、その子や config・layers が拒否から漏れる。
-            // 部分的な結果を返さず、誤りにして運用者にやり直させる。
-            // 子の保存が無いのは普通（選ばれたプラットフォームの分だけ保存される）。
-            if referenced.unreadable || (referenced.missing && direct.contains(&digest)) {
-                return Err(BlobFetchError::Io(std::io::Error::other(format!(
-                    "タグ '{repository}:{tag}' が指すマニフェスト '{digest}' を読めません"
-                ))));
+            let missing_root =
+                referenced.missing && direct.get(&digest).is_some_and(|(_, indexed)| *indexed);
+            if referenced.unreadable || missing_root {
+                unreadable.insert(direct[&root].0.clone());
             }
             blobs.extend(referenced.leaves);
             for child in referenced.children {
                 if manifests.insert(child.clone()) {
-                    queue.push(child);
+                    queue.push((child, root.clone()));
                 }
             }
         }
         // マニフェストと config・layers が同じダイジェストになることは
         // ないが、万一重なっても、止める範囲を広げないよう前者を優先する。
         blobs.retain(|digest| !manifests.contains(digest));
-        Ok(Some(TagContents {
-            manifests: manifests.into_iter().collect(),
-            blobs: blobs.into_iter().collect(),
-        }))
+        (
+            TagContents {
+                manifests: manifests.into_iter().collect(),
+                blobs: blobs.into_iter().collect(),
+            },
+            unreadable.into_iter().collect(),
+        )
     }
 
     /// REQ-0088: この要求より前に保存された内容を、マニフェストとして記録する。
@@ -1223,6 +1291,16 @@ impl ReferencedDigests {
             ..Self::default()
         }
     }
+}
+
+/// タグが直接指すマニフェスト（[`Layout::walk_contents`] の起点）。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TagRoot {
+    /// `リポジトリ参照:タグ`。読めない時の知らせに使う。
+    pub label: String,
+    pub digest: String,
+    /// タグ索引に載っているか（`false` は再検証状態だけ）。
+    pub indexed: bool,
 }
 
 /// [`Layout::tag_contents`] の戻り値。

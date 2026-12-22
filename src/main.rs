@@ -131,6 +131,12 @@ async fn run(config: Config) -> std::io::Result<()> {
         ),
     }
     let state = std::sync::Arc::new(state);
+    // REQ-0093: 登録済みのリポジトリの拒否（導出を持たない版で登録したものを含む）
+    // について、タグから辿れる内容の拒否を、配信を始める前に揃える。
+    state
+        .derive_repository_denials()
+        .await
+        .map_err(std::io::Error::other)?;
     // REQ-0074 / REQ-0081: 退避・回収・索引の最適化を、要求の処理とは別に定期実行する。
     let _maintenance = state.spawn_maintenance(oci_cache::storage::MaintenanceSchedule::default());
     let app = build_router_shared(state.clone());

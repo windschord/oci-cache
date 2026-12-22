@@ -1,4 +1,4 @@
-//! 拒否リスト（REQ-0060 〜 REQ-0062 / REQ-0069 〜 REQ-0072）。
+//! 拒否リスト（REQ-0093 / REQ-0061 / REQ-0062 / REQ-0069 〜 REQ-0072）。
 //!
 //! 運用者が登録した、配信してはならないリポジトリ参照・タグ・ダイジェストの
 //! 一覧。永続化は redb（`<root>/denylist.redb`）で行い、起動時に全件を
@@ -18,6 +18,11 @@
 //! タグを記録し、タグの解除でまとめて外せるようにする（REQ-0072）。タグの
 //! 登録と導出したダイジェストの登録は 1 回の書き込みにまとめ、途中の状態が
 //! 永続化されない（再起動後に一部だけが有効になる）ようにする。
+//!
+//! リポジトリの拒否（`Repository`）も同じ形で、そのリポジトリのタグから辿れる
+//! 内容のダイジェストを拒否する（REQ-0093）。由来にはリポジトリ参照を記録する。
+//! リポジトリ参照は `:` を含まないので、タグの由来（`リポジトリ:タグ`）と
+//! 取り違えない。
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -76,9 +81,13 @@ pub struct DenyEntry {
     pub registered_at: u64,
     /// 運用者が直接登録した対象か（`false` は、タグの拒否から導出しただけ）。
     pub manual: bool,
-    /// この対象を拒否している理由となるタグ（`リポジトリ:タグ`）。ダイジェスト
-    /// だけが持つ。空でなければ、タグの解除で一緒に外れる（REQ-0072）。
+    /// この対象を拒否している理由となるタグ（`リポジトリ:タグ`）とリポジトリ参照。
+    /// ダイジェストだけが持つ。空でなければ、由来の解除で一緒に外れる
+    /// （REQ-0072 / REQ-0093）。
     pub sources: Vec<String>,
+    /// config・層のダイジェストも拒否する指定。リポジトリの拒否だけが持つ。
+    /// 登録の後で増えたタグにも同じ指定を適用するために保持する（REQ-0093）。
+    pub include_layers: bool,
 }
 
 /// 登録・解除で起こりうる誤り。
@@ -91,8 +100,8 @@ pub enum DenyError {
     /// タグの拒否に由来するだけのダイジェストを、単独では解除できない
     /// （タグの解除で外れる）。解除の取りこぼしを避けるため、黙って部分的
     /// に外すことはしない。
-    #[error("このダイジェストは次のタグの拒否に由来します（{0}）。タグの拒否を解除してください")]
-    DerivedFromTag(String),
+    #[error("このダイジェストは次の拒否に由来します（{0}）。由来のタグ・リポジトリの拒否を解除してください")]
+    Derived(String),
     #[error("拒否リストの保存に失敗しました: {0}")]
     Storage(#[from] redb::Error),
     /// 保存済みの行を解釈できない。読み飛ばすと、その対象の配信が気付かない
@@ -115,6 +124,8 @@ struct StoredValue {
     manual: bool,
     #[serde(default)]
     sources: Vec<String>,
+    #[serde(default)]
+    include_layers: bool,
 }
 
 /// 1 回の書き込みにまとめる変更。
@@ -173,6 +184,7 @@ impl DenyIndex {
                     registered_at: stored.registered_at,
                     manual: stored.manual,
                     sources,
+                    include_layers: stored.include_layers,
                 };
                 match entries.entry((kind, canonical)) {
                     std::collections::btree_map::Entry::Vacant(slot) => {
@@ -297,6 +309,56 @@ impl DenyIndex {
         Ok(tag_entry)
     }
 
+    /// リポジトリ参照を拒否し、そのタグから辿れる内容のダイジェスト `digests` も、
+    /// このリポジトリに由来するものとして拒否する（REQ-0093）。1 回の書き込みで行う。
+    /// `include_layers` の指定は、一度付けたら解除するまで残る。
+    pub fn add_repository(
+        &self,
+        repository: &str,
+        digests: &[String],
+        include_layers: bool,
+        reason: &str,
+    ) -> Result<DenyEntry, DenyError> {
+        validate_value(DenyKind::Repository, repository)?;
+        let repository = canonical_repository(repository);
+        validate_reason(reason)?;
+        for digest in digests {
+            validate_value(DenyKind::Digest, digest)?;
+        }
+        let _writer = self.lock_writer();
+        let mut entry = self.manual_entry(DenyKind::Repository, &repository, reason);
+        entry.include_layers |= include_layers;
+        let mut changes = vec![Change::Put(entry.clone())];
+        changes.extend(self.derive_changes(&repository, digests));
+        self.commit(changes)?;
+        Ok(entry)
+    }
+
+    /// 既に拒否されているリポジトリに、`digests` を由来として加える。登録の後で
+    /// 記録されたタグの内容と、起動時の導出に使う。拒否されていなければ何もせず
+    /// `Ok(false)`。
+    pub fn extend_repository(
+        &self,
+        repository: &str,
+        digests: &[String],
+    ) -> Result<bool, DenyError> {
+        let repository = canonical_repository(repository);
+        for digest in digests {
+            validate_value(DenyKind::Digest, digest)?;
+        }
+        let _writer = self.lock_writer();
+        if self.get(DenyKind::Repository, &repository).is_none() {
+            return Ok(false);
+        }
+        self.commit(self.derive_changes(&repository, digests))?;
+        Ok(true)
+    }
+
+    /// `repository` の拒否の登録（主記憶のみで引く）。
+    pub fn repository_entry(&self, repository: &str) -> Option<DenyEntry> {
+        self.get(DenyKind::Repository, &canonical_repository(repository))
+    }
+
     /// 既に拒否されているタグ（`repository:tag`）に、`digests` を由来として加える。
     /// 取得している間にタグが拒否され、その要求が解決した内容を止めるために使う。
     /// タグが拒否されていなければ何もせず `Ok(false)`。
@@ -318,14 +380,15 @@ impl DenyIndex {
         Ok(true)
     }
 
-    /// `digests` を、タグ `reference` に由来するものとして拒否する変更を作る。既に
-    /// 拒否されているものには由来を加える。由来だけの行の理由は、現在の由来から
-    /// 組み立てる（解除されたタグの名前を残さない）。
+    /// `digests` を、`reference`（タグまたはリポジトリ参照）に由来するものとして
+    /// 拒否する変更を作る。既に拒否されているものには由来を加える。由来だけの行の
+    /// 理由は、現在の由来から組み立てる（解除されたものの名前を残さない）。既に
+    /// この由来を持つ行は書き直さない。
     fn derive_changes(&self, reference: &str, digests: &[String]) -> Vec<Change> {
         let now = now_secs();
         digests
             .iter()
-            .map(|digest| {
+            .filter_map(|digest| {
                 let mut entry = self
                     .get(DenyKind::Digest, digest)
                     .unwrap_or_else(|| DenyEntry {
@@ -335,25 +398,28 @@ impl DenyIndex {
                         registered_at: now,
                         manual: false,
                         sources: Vec::new(),
+                        include_layers: false,
                     });
-                if !entry.sources.iter().any(|s| s == reference) {
-                    entry.sources.push(reference.to_string());
+                if entry.sources.iter().any(|s| s == reference) {
+                    return None;
                 }
+                entry.sources.push(reference.to_string());
                 if !entry.manual {
                     entry.reason = derived_reason(&entry.sources);
                 }
-                Change::Put(entry)
+                Some(Change::Put(entry))
             })
             .collect()
     }
 
     /// 解除する。登録されていなければ `Ok(false)`。
     ///
-    /// - `Tag`: タグ名と、このタグだけに由来するダイジェストをまとめて外す。
-    ///   他のタグや運用者の直接登録でも拒否しているダイジェストは残す。
-    /// - `Digest`: タグの拒否に由来するだけのものは外せない
-    ///   （[`DenyError::DerivedFromTag`]）。運用者の直接登録でもあり、かつ
-    ///   タグにも由来するものは、直接登録の分だけを外して拒否は続ける。
+    /// - `Tag` / `Repository`: その登録と、それだけに由来するダイジェストをまとめて
+    ///   外す。他のタグ・リポジトリや運用者の直接登録でも拒否しているダイジェストは
+    ///   残す。
+    /// - `Digest`: 由来するだけのものは外せない（[`DenyError::Derived`]）。運用者の
+    ///   直接登録でもあり、かつ由来も持つものは、直接登録の分だけを外して拒否は
+    ///   続ける。
     pub fn remove(&self, kind: DenyKind, value: &str) -> Result<bool, DenyError> {
         let value = &canonical_value(kind, value);
         let _writer = self.lock_writer();
@@ -362,7 +428,6 @@ impl DenyIndex {
         };
         let mut changes = Vec::new();
         match kind {
-            DenyKind::Repository => changes.push(Change::Delete(kind, value.to_string())),
             DenyKind::Digest => {
                 if existing.sources.is_empty() {
                     changes.push(Change::Delete(kind, value.to_string()));
@@ -374,10 +439,10 @@ impl DenyIndex {
                         ..existing
                     }));
                 } else {
-                    return Err(DenyError::DerivedFromTag(existing.sources.join(", ")));
+                    return Err(DenyError::Derived(existing.sources.join(", ")));
                 }
             }
-            DenyKind::Tag => {
+            DenyKind::Tag | DenyKind::Repository => {
                 changes.push(Change::Delete(kind, value.to_string()));
                 let derived: Vec<DenyEntry> = self
                     .entries
@@ -430,6 +495,7 @@ impl DenyIndex {
                 .map(|e| e.registered_at)
                 .unwrap_or_else(now_secs),
             manual: true,
+            include_layers: existing.as_ref().is_some_and(|e| e.include_layers),
             sources: existing.map(|e| e.sources).unwrap_or_default(),
         }
     }
@@ -486,6 +552,7 @@ fn stored_json(entry: &DenyEntry) -> String {
         registered_at: entry.registered_at,
         manual: entry.manual,
         sources: entry.sources.clone(),
+        include_layers: entry.include_layers,
     })
     .expect("StoredValue は直列化できる")
 }
@@ -540,6 +607,7 @@ fn merge_entry(base: &mut DenyEntry, other: DenyEntry) {
     }
     base.registered_at = base.registered_at.min(other.registered_at);
     base.manual |= other.manual;
+    base.include_layers |= other.include_layers;
     for source in other.sources {
         if !base.sources.contains(&source) {
             base.sources.push(source);
@@ -832,7 +900,7 @@ mod tests {
         // タグに由来するだけの間は、単独では解除できない
         assert!(matches!(
             index.remove(DenyKind::Digest, &digest('a')),
-            Err(DenyError::DerivedFromTag(_))
+            Err(DenyError::Derived(_))
         ));
         assert!(index.is_digest_denied(&digest('a')));
         // 運用者が直接登録すると、タグを解除しても残る
@@ -856,7 +924,7 @@ mod tests {
         assert!(index.is_tag_denied("a/b", "x"));
         assert!(matches!(
             index.remove(DenyKind::Digest, &digest('a')),
-            Err(DenyError::DerivedFromTag(_))
+            Err(DenyError::Derived(_))
         ));
         index.remove(DenyKind::Tag, "a/b:x").unwrap();
         assert!(index.list().is_empty());

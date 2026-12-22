@@ -27,6 +27,7 @@ use sha2::{Digest, Sha256};
 use super::admin_guard::{
     source_of, AdminGuard, Admission, Cidr, FailureOutcome, SuccessOutcome, DEFAULT_IPV6_PREFIX,
 };
+use super::repository_denial::{self, RepositoryDenyError};
 use super::AppState;
 use crate::storage::{validate_value, DenyError, DenyKind};
 
@@ -171,8 +172,8 @@ struct AddRequest {
     value: String,
     #[serde(default)]
     reason: String,
-    /// `kind` が `tag` の時だけ使う。タグが指す config・layers も拒否する
-    /// （REQ-0071）。既定では止めない。
+    /// `kind` が `tag`・`repository` の時だけ使う。タグが指す config・layers も
+    /// 拒否する（REQ-0071 / REQ-0093）。既定では止めない。
     #[serde(default)]
     include_layers: bool,
 }
@@ -186,6 +187,8 @@ async fn add_to_denylist(
     let app = admin.app.clone();
     let result = if request.kind == DenyKind::Tag {
         add_tag(app, &request).await
+    } else if request.kind == DenyKind::Repository {
+        add_repository(app, request).await
     } else {
         tokio::task::spawn_blocking(move || {
             app.deny()
@@ -213,6 +216,8 @@ enum AddError {
     Deny(DenyError),
     NotCached,
     DeriveFailed,
+    /// リポジトリの拒否は有効にしたが、導出し切れなかったタグがある。
+    Incomplete(Vec<String>),
     Internal,
 }
 
@@ -228,9 +233,35 @@ impl AddError {
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "タグの内容を調べられませんでした",
             ),
+            AddError::Incomplete(tags) => {
+                // 応答が長くなりすぎないよう、並べるタグは一部にする（全件はログに残る）。
+                let shown = tags.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+                tracing::error!(tags = %tags.join(", "), "リポジトリの拒否で導出し切れないタグがあります");
+                error_json(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &format!(
+                        "リポジトリの拒否は登録しました。ただし内容を読めないものがあり（{shown}、計 {} 件）、別の名前とダイジェストでの取得を止め切れていない可能性があります。該当のダイジェストを直接登録するか、解除して取り直してから登録し直してください",
+                        tags.len()
+                    ),
+                )
+            }
             AddError::Internal => error_json(StatusCode::INTERNAL_SERVER_ERROR, "内部エラー"),
         }
     }
+}
+
+/// REQ-0093: リポジトリを拒否し、そのタグから辿れる内容のダイジェストも拒否する。
+async fn add_repository(
+    app: Arc<AppState>,
+    request: AddRequest,
+) -> Result<crate::storage::DenyEntry, AddError> {
+    repository_denial::register(app, request.value, request.include_layers, request.reason)
+        .await
+        .map_err(|err| match err {
+            RepositoryDenyError::Deny(err) => AddError::Deny(err),
+            RepositoryDenyError::Incomplete(tags) => AddError::Incomplete(tags),
+            RepositoryDenyError::Internal => AddError::Internal,
+        })
 }
 
 /// REQ-0069 / REQ-0070: タグを拒否し、そのタグが今指している内容のダイジェスト
@@ -408,7 +439,7 @@ fn deny_error_response(err: DenyError) -> Response {
         DenyError::InvalidValue(_) | DenyError::ReasonTooLong => {
             error_json(StatusCode::BAD_REQUEST, &err.to_string())
         }
-        DenyError::DerivedFromTag(_) => error_json(StatusCode::CONFLICT, &err.to_string()),
+        DenyError::Derived(_) => error_json(StatusCode::CONFLICT, &err.to_string()),
         // 永続化に失敗した時は主記憶も変えていない（`DenyIndex` 参照）。
         // 内部の詳細は応答へ出さず、運用者がログで追えるようにする。
         DenyError::Storage(_) | DenyError::Corrupt(_) => {

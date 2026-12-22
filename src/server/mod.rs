@@ -36,9 +36,12 @@ use oci_client::errors::{OciDistributionError, OciErrorCode};
 mod admin;
 pub mod admin_guard;
 pub mod fd_limit;
+mod repository_denial;
 mod tls;
 
 pub use admin::{build_admin_router, build_admin_router_with_sources};
+pub(crate) use repository_denial::deny_resolved as deny_repository_resolved;
+pub use repository_denial::RepositoryDenialHook;
 pub use tls::{serve, serve_tls_on, serve_with_limits, ListenerLimits};
 
 /// マニフェスト応答が本文の内容から計算したダイジェストを示すヘッダ
@@ -74,12 +77,13 @@ pub struct AppState {
     upstreams: RoutingConfig,
     manifest_cache: ManifestCache,
     layout: Arc<Layout>,
-    /// REQ-0060 〜 0062: 運用者が登録した拒否リスト。
+    /// REQ-0093 / 0061 / 0062: 運用者が登録した拒否リスト。
     deny: DenyIndex,
     stats: CacheStats,
     refresh_gate: RefreshGate,
     prometheus_handle: PrometheusHandle,
     root: PathBuf,
+    repository_denial_hook: Option<RepositoryDenialHook>,
 }
 
 /// 起動時の組み立てで保存先を開けなかったときのエラー。別のプロセスが
@@ -152,6 +156,7 @@ impl AppState {
             refresh_gate: RefreshGate::default(),
             prometheus_handle: crate::ui::prometheus_handle(),
             root,
+            repository_denial_hook: None,
         })
     }
 
@@ -204,6 +209,26 @@ impl AppState {
     /// （[`Layout::backfill_manifest_records`]）。配信を始める前に呼ぶ。
     pub async fn backfill_manifest_records(&self) -> Result<usize, BlobFetchError> {
         self.layout.backfill_manifest_records().await
+    }
+
+    /// REQ-0093: 登録済みのリポジトリの拒否について、タグから辿れる内容の拒否を
+    /// 揃える（導出を持たない版で登録した拒否を含む）。配信を始める前に、
+    /// [`AppState::backfill_manifest_records`] の後で呼ぶ。
+    pub async fn derive_repository_denials(
+        self: &Arc<Self>,
+    ) -> Result<(), crate::storage::DenyError> {
+        repository_denial::reconcile(self).await
+    }
+
+    /// リポジトリの拒否の登録の節目で呼ぶ関数を差し込む（テスト用）。
+    #[doc(hidden)]
+    pub fn with_repository_denial_hook_for_test(mut self, hook: RepositoryDenialHook) -> Self {
+        self.repository_denial_hook = Some(hook);
+        self
+    }
+
+    pub(crate) fn repository_denial_hook(&self) -> Option<&RepositoryDenialHook> {
+        self.repository_denial_hook.as_ref()
     }
 
     /// REQ-0027: 既定値（保存先ファイルシステムの全容量の50%）ではなく、運用者が
@@ -352,7 +377,7 @@ async fn handle_v2_request(
     // リポジトリ参照とタグの形式を、拒否リストの照合や上流への問い合わせより前に
     // 検証する。上流への取得は URL を組み立てる際に `.` / `..` / `%2e` の区切りを
     // 畳み、`\` を `/` に読み替え、タブや改行を除くため、文字列のまま照合
-    // すると、拒否したリポジトリやタグを別の書き方で指せてしまう（REQ-0060）。
+    // すると、拒否したリポジトリやタグを別の書き方で指せてしまう（REQ-0093）。
     // ダイジェスト参照は正規形（小文字 16 進）だけを通す。拒否リストの照合は文字列の
     // 完全一致なので、大文字の 16 進などの別の書き方で照合をすり抜けさせない。
     let valid_reference = if is_digest(reference) {
@@ -374,7 +399,7 @@ async fn handle_v2_request(
         return StatusCode::NOT_FOUND.into_response();
     }
 
-    // REQ-0060 / REQ-0061: 拒否リストに登録された対象は、保存済みでも、
+    // REQ-0093 / REQ-0061: 拒否リストに登録された対象は、保存済みでも、
     // 上流へ問い合わせる前に止める。照合は主記憶だけで済む。
     // REQ-0069: タグ名での取得も、拒否リストのタグに該当すれば止める。
     // タグが指す先が後から変わっても、タグ名の拒否は続く。
@@ -642,7 +667,15 @@ async fn manifest_response(
     reference: &ManifestReference,
     response: crate::cache::ManifestResponse,
 ) -> Response {
-    // REQ-0060: タグ参照が拒否リストに登録されたダイジェストのマニフェストを
+    // REQ-0093: 取得している間にリポジトリが拒否されたら返さない。タグで解決した
+    // 内容は拒否に加える。取得の記録からここまで `await` を挟まないこと。
+    if state.deny.is_repository_denied(repository) {
+        if let ManifestReference::Tag(_) = reference {
+            repository_denial::deny_resolved(state, repository, &response.digest).await;
+        }
+        return denied_response();
+    }
+    // REQ-0093: タグ参照が拒否リストに登録されたダイジェストのマニフェストを
     // 指す場合も止める。一覧（カタログ）や統計には記録しない。
     if state.deny.is_digest_denied(&response.digest) {
         return denied_response();
@@ -660,9 +693,11 @@ async fn manifest_response(
             .layout
             .put_tag_unless(upstream_id, repository, tag, &response.digest, || {
                 state.deny.is_tag_denied(repository, tag)
+                    || state.deny.is_repository_denied(repository)
             })
             .await;
         if matches!(recorded, Ok(false)) {
+            repository_denial::deny_resolved(state, repository, &response.digest).await;
             deny_resolved_digest(state, repository, tag, &response.digest).await;
             return denied_response();
         }
@@ -805,7 +840,7 @@ pub(crate) async fn deny_resolved_digest(
     }
 }
 
-/// REQ-0060: 拒否リストに該当する要求への応答。OCI Distribution
+/// REQ-0093: 拒否リストに該当する要求への応答。OCI Distribution
 /// Specification のエラー封筒（コード `DENIED`）を HTTP 403 で返す。理由や
 /// 登録の内容は利用者へ明かさない。
 pub(crate) fn denied_response() -> Response {

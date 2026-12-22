@@ -226,3 +226,29 @@ test("登録中に理由欄が空になっても、2 タグ目に理由が引き
   expect(await status(manifestUrl(repo, first.manifestDigest))).toBe(403);
   expect(await status(manifestUrl(repo, second.manifestDigest))).toBe(403);
 });
+
+test("リポジトリを直接登録すると、別の名前とダイジェストでも取得できず、config と層も選べる", async ({ page }) => {
+  const repo = uniqueRepo("e2e-repo/app");
+  const alias = uniqueRepo("e2e-repo/alias");
+  const image = await warm(repo, "v1");
+  const messages = acceptDialogs(page);
+  await openAdmin(page, repo);
+  expect(await status(manifestUrl(alias, image.manifestDigest))).toBe(200);
+
+  await page.getByText("リポジトリ参照・ダイジェストを直接登録").click();
+  await page.locator('[data-role="denylist-kind"]').selectOption("repository");
+  await page.locator('[data-role="denylist-value"]').fill(repo);
+  await page.locator('[data-role="denylist-include-layers"]').check();
+  await page.getByRole("button", { name: "拒否リストへ登録" }).click();
+
+  await expect(row(page, repo)).toHaveCount(1);
+  await expect(row(page, repo)).toContainText("関連するダイジェスト 3 件も止めています（config と層を含む）");
+  expect(await status(manifestUrl(alias, image.manifestDigest))).toBe(403);
+  expect(await status(blobUrl(alias, image.layerDigest))).toBe(403);
+
+  await row(page, repo).getByRole("button", { name: "解除" }).click();
+  await expect(row(page, repo)).toHaveCount(0);
+  expect(messages.at(-1)).toBe(`拒否を解除します。${repo}`);
+  expect(await status(manifestUrl(alias, image.manifestDigest))).toBe(200);
+  expect(await status(blobUrl(alias, image.layerDigest))).toBe(200);
+});
