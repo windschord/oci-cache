@@ -842,7 +842,7 @@ impl Layout {
     }
 
     /// `upstreams/` 配下に実在する上流 ID の一覧（ディレクトリ名）。
-    /// `compute_live_set` と `catalog` の双方が、記録済みのタグを
+    /// `compute_live_set`・`catalog`・`recorded_roots` が、記録済みのタグを
     /// 上流ごとに読むために使う。
     async fn list_upstream_ids(&self) -> Result<Vec<String>, BlobFetchError> {
         let upstreams_dir = self.root.join("upstreams");
@@ -871,26 +871,36 @@ impl Layout {
     pub async fn catalog(&self) -> Result<Vec<CatalogEntry>, BlobFetchError> {
         let mut entries = Vec::new();
         for upstream_id in self.list_upstream_ids().await? {
-            let tags = self
-                .tag_index(&upstream_id)?
-                .list()
-                .await
-                .map_err(BlobFetchError::Io)?;
-            for (repository, tag, digest) in tags {
-                entries.push(CatalogEntry {
-                    upstream_id: upstream_id.clone(),
-                    repository,
-                    tag,
-                    digest,
-                });
-            }
+            entries.extend(self.upstream_catalog(&upstream_id).await?);
         }
         Ok(entries)
     }
 
+    /// 1 つの上流のタグ索引の内容。
+    async fn upstream_catalog(
+        &self,
+        upstream_id: &str,
+    ) -> Result<Vec<CatalogEntry>, BlobFetchError> {
+        Ok(self
+            .tag_index(upstream_id)?
+            .list()
+            .await
+            .map_err(BlobFetchError::Io)?
+            .into_iter()
+            .map(|(repository, tag, digest)| CatalogEntry {
+                upstream_id: upstream_id.to_string(),
+                repository,
+                tag,
+                digest,
+            })
+            .collect())
+    }
+
     /// `repository:tag` が指す内容を、どの上流に記録されたものも合わせて辿る
     /// （REQ-0070 / REQ-0071 のタグ拒否が、止めるダイジェストを導出するのに
-    /// 使う）。どの上流にも記録が無ければ `None`。
+    /// 使う）。タグ索引に加えて、タグの再検証状態が指す内容も辿る（解決した内容が
+    /// 別の拒否で止まっていると、索引は古いままになる）。どの上流のタグ索引にも
+    /// 無く、再検証状態が指す内容も保存されていなければ `None`。
     ///
     /// マニフェスト（Image Index とその子を含む）と、config・layers を分けて
     /// 返す。後者は他のイメージと共有されやすく、止めると巻き添えが出る
@@ -911,20 +921,24 @@ impl Layout {
                 .await
                 .map_err(BlobFetchError::Io)?
             {
-                roots.push(digest);
+                roots.push(TagRoot {
+                    label: format!("{repository}:{tag}"),
+                    digest,
+                    indexed: true,
+                });
             }
         }
-        if roots.is_empty() {
+        let revalidated = self.revalidated_tag_roots(&[repository], tag);
+        let cached = !roots.is_empty()
+            || revalidated.iter().any(|root| {
+                self.blobs
+                    .blob_path(&root.digest)
+                    .is_ok_and(|path| path.exists())
+            });
+        if !cached {
             return Ok(None);
         }
-        let roots = roots
-            .into_iter()
-            .map(|digest| TagRoot {
-                label: format!("{repository}:{tag}"),
-                digest,
-                indexed: true,
-            })
-            .collect();
+        roots.extend(revalidated);
         let (contents, unreadable) = self.walk_contents(roots).await;
         // 読めない参照先があると、その子や config・layers が拒否から漏れる。
         // 部分的な結果を返さず、誤りにして運用者にやり直させる。
@@ -936,37 +950,82 @@ impl Layout {
         Ok(Some(contents))
     }
 
-    /// `repositories` の記録済みのタグが指すマニフェスト（REQ-0093）。
+    /// `repositories` の `tag` の再検証状態（全上流）が指すマニフェスト。主記憶
+    /// だけを読む。
+    pub fn revalidated_tag_roots(&self, repositories: &[&str], tag: &str) -> Vec<TagRoot> {
+        let Some(records) = &self.tag_state_records else {
+            return Vec::new();
+        };
+        records
+            .tag_states()
+            .into_iter()
+            .filter(|state| state.tag == tag && repositories.contains(&state.repository.as_str()))
+            .map(|state| TagRoot {
+                label: format!("{}:{}", state.repository, state.tag),
+                digest: state.digest,
+                indexed: false,
+            })
+            .collect()
+    }
+
+    /// `repositories` の記録済みのタグが指すマニフェスト（REQ-0093）と、読めなかった
+    /// 記録。[`Layout::recorded_roots`] と同じく、読める分は返す。
     pub async fn repository_roots(
         &self,
         repositories: &[&str],
-    ) -> Result<Vec<TagRoot>, BlobFetchError> {
-        Ok(self
-            .recorded_roots()
-            .await?
+    ) -> (Vec<TagRoot>, Vec<UnreadableRecord>) {
+        let (roots, unreadable) = self.recorded_roots().await;
+        let roots = roots
             .into_iter()
             .filter(|(repository, _)| repositories.contains(&repository.as_str()))
             .map(|(_, root)| root)
-            .collect())
+            .collect();
+        (roots, unreadable)
     }
 
     /// 記録済みの全タグが指すマニフェストを、リポジトリ参照と組で返す。全上流の
     /// タグ索引と、タグの再検証状態の両方を見る（応答の途中で打ち切られた取得は、
     /// 再検証状態にだけ残ることがある）。
     ///
+    /// 拒否の導出に使うので、一部を読めなくても全体を失敗にせず、読めた分と
+    /// 読めなかった記録を返す（1 つの上流の索引が壊れているだけで、他の上流の
+    /// 内容まで拒否から漏れないようにする）。再検証状態は、上流の一覧を読めなくても
+    /// 含める。削除の判断に使う [`Layout::catalog`] と `compute_live_set` は、部分的な
+    /// 結果を根拠に消さないよう、読めなければ誤りにする。
+    ///
     /// タグ索引の排他は、一覧を読む間だけ持つ。判定を終えて書き込み中の記録を
     /// 読み落とさないためで、マニフェストの内容は排他の外で読む。
-    pub async fn recorded_roots(&self) -> Result<Vec<(String, TagRoot)>, BlobFetchError> {
+    pub async fn recorded_roots(&self) -> (Vec<(String, TagRoot)>, Vec<UnreadableRecord>) {
         let mut roots = Vec::new();
+        let mut unreadable = Vec::new();
         {
             let _guard = self.tag_write_lock.lock().await;
-            for entry in self.catalog().await? {
-                let root = TagRoot {
-                    label: format!("{}:{}", entry.repository, entry.tag),
-                    digest: entry.digest,
-                    indexed: true,
+            let upstream_ids = self.list_upstream_ids().await.unwrap_or_else(|error| {
+                unreadable.push(UnreadableRecord {
+                    upstream: None,
+                    error,
+                });
+                Vec::new()
+            });
+            for upstream_id in upstream_ids {
+                let entries = match self.upstream_catalog(&upstream_id).await {
+                    Ok(entries) => entries,
+                    Err(error) => {
+                        unreadable.push(UnreadableRecord {
+                            upstream: Some(upstream_id),
+                            error,
+                        });
+                        continue;
+                    }
                 };
-                roots.push((entry.repository, root));
+                for entry in entries {
+                    let root = TagRoot {
+                        label: format!("{}:{}", entry.repository, entry.tag),
+                        digest: entry.digest,
+                        indexed: true,
+                    };
+                    roots.push((entry.repository, root));
+                }
             }
         }
         if let Some(records) = &self.tag_state_records {
@@ -979,7 +1038,7 @@ impl Layout {
                 roots.push((state.repository, root));
             }
         }
-        Ok(roots)
+        (roots, unreadable)
     }
 
     /// `roots` から辿れる内容と、内容を読めず先を辿れなかったタグの一覧。読めない
@@ -1298,6 +1357,25 @@ impl ReferencedDigests {
         Self {
             unreadable: true,
             ..Self::default()
+        }
+    }
+}
+
+/// 読めなかったタグの記録（[`Layout::recorded_roots`]）。
+#[derive(Debug)]
+pub struct UnreadableRecord {
+    /// タグ索引を読めなかった上流。`None` は上流の一覧そのもの。
+    pub upstream: Option<String>,
+    /// 原因。内部のパスを含みうるので、応答には出さずログにだけ残す。
+    pub error: BlobFetchError,
+}
+
+impl UnreadableRecord {
+    /// 応答にも出せる呼び名。
+    pub fn label(&self) -> String {
+        match &self.upstream {
+            Some(upstream) => format!("上流 {upstream} のタグの記録"),
+            None => "上流のタグの記録の一覧".to_string(),
         }
     }
 }

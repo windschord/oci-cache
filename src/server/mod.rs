@@ -86,6 +86,7 @@ pub struct AppState {
     fail_second_denial_write: bool,
     panic_in_denial_extend: bool,
     repository_denial_hook: Option<RepositoryDenialHook>,
+    tag_denial_hook: Option<RepositoryDenialHook>,
 }
 
 /// 起動時の組み立てで保存先を開けなかったときのエラー。別のプロセスが
@@ -159,6 +160,7 @@ impl AppState {
             prometheus_handle: crate::ui::prometheus_handle(),
             root,
             repository_denial_hook: None,
+            tag_denial_hook: None,
             fail_second_denial_write: false,
             panic_in_denial_extend: false,
         })
@@ -231,7 +233,19 @@ impl AppState {
         self
     }
 
-    /// リポジトリの拒否の登録で、2 回目の書き込みを失敗させる（テスト用）。
+    /// タグの拒否の登録が、タグの記録を読んでから拒否を確定するまでの間に呼ぶ関数を
+    /// 差し込む（テスト用）。
+    #[doc(hidden)]
+    pub fn with_tag_denial_hook_for_test(mut self, hook: RepositoryDenialHook) -> Self {
+        self.tag_denial_hook = Some(hook);
+        self
+    }
+
+    pub(crate) fn tag_denial_hook(&self) -> Option<&RepositoryDenialHook> {
+        self.tag_denial_hook.as_ref()
+    }
+
+    /// 拒否の登録で、2 回目の書き込みを失敗させる（テスト用）。
     #[doc(hidden)]
     pub fn with_second_denial_write_failure_for_test(mut self) -> Self {
         self.fail_second_denial_write = true;

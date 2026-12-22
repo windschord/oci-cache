@@ -42,7 +42,7 @@ pub(crate) enum RepositoryDenyError {
 
 /// 保存内容の検索に使う名前。拒否リストの正規形が `library/<1要素>` なら、
 /// docker.io 以外の上流が短い名前のまま保存した分も探す。
-fn stored_names(repository: &str) -> Vec<String> {
+pub(super) fn stored_names(repository: &str) -> Vec<String> {
     let canonical = canonical_repository(repository);
     let short = canonical
         .strip_prefix("library/")
@@ -53,21 +53,21 @@ fn stored_names(repository: &str) -> Vec<String> {
     names
 }
 
-async fn roots_of(state: &AppState, repository: &str) -> Result<Vec<TagRoot>, ()> {
+/// `repository` の記録済みのタグと、読めなかった記録の呼び名。
+async fn roots_of(state: &AppState, repository: &str) -> (Vec<TagRoot>, Vec<String>) {
     let names = stored_names(repository);
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
-    state
-        .layout()
-        .repository_roots(&names)
-        .await
-        .map_err(|err| {
-            tracing::error!(error = %err, "タグの記録を読めませんでした");
-        })
+    let (roots, unreadable) = state.layout().repository_roots(&names).await;
+    for record in &unreadable {
+        tracing::error!(record = %record.label(), error = %record.error, "タグの記録を読めませんでした");
+    }
+    let unreadable = unreadable.iter().map(|record| record.label()).collect();
+    (roots, unreadable)
 }
 
 /// `roots` から辿れる内容と、導出できなかったタグを求める。config・層を拒否に
 /// 加えるかは、書き込む時点の登録で決める（[`crate::storage::DenyIndex`]）。
-async fn derive(state: &AppState, roots: Vec<TagRoot>) -> (TagContents, Vec<String>) {
+pub(super) async fn derive(state: &AppState, roots: Vec<TagRoot>) -> (TagContents, Vec<String>) {
     let (mut contents, unreadable) = state.layout().walk_contents(roots).await;
     // 取得の経路が受け付けない書き方のダイジェストは 404 で退けるので、除いても
     // 穴にならない（タグの拒否と同じ扱い）。
@@ -90,6 +90,23 @@ async fn extend(
         state
             .deny()
             .extend_repository(&repository, &contents.manifests, &contents.blobs)
+            .map(|_| ())
+    })
+    .await?
+}
+
+/// タグが拒否されていれば、導出した内容をそのタグの由来として加える。
+pub(super) async fn extend_tag(
+    state: &Arc<AppState>,
+    repository: &str,
+    tag: &str,
+    contents: TagContents,
+) -> Result<(), DenyError> {
+    let (state, repository, tag) = (state.clone(), repository.to_string(), tag.to_string());
+    tokio::task::spawn_blocking(move || {
+        state
+            .deny()
+            .extend_tag(&repository, &tag, &contents.manifests, &contents.blobs)
             .map(|_| ())
     })
     .await?
@@ -118,14 +135,10 @@ async fn register_task(
     validate_value(DenyKind::Repository, &repository).map_err(RepositoryDenyError::Deny)?;
     // タグの記録を読めなくても、リポジトリ参照の拒否は有効にする（緊急の停止が、
     // 保存内容の状態次第で使えなくなってはならない）。
-    let mut incomplete = Vec::new();
-    let roots = roots_of(&state, &repository).await.unwrap_or_else(|()| {
-        incomplete.push("タグの記録".to_string());
-        Vec::new()
-    });
+    // 読めなかった記録は、タグより先に示す（応答には一部しか並べないため）。
+    let (roots, mut records) = roots_of(&state, &repository).await;
     let seen: HashSet<TagRoot> = roots.iter().cloned().collect();
-    let (contents, unreadable) = derive(&state, roots).await;
-    incomplete.extend(unreadable);
+    let (contents, mut incomplete) = derive(&state, roots).await;
     if let Some(hook) = state.repository_denial_hook() {
         hook().await;
     }
@@ -146,27 +159,27 @@ async fn register_task(
     };
 
     // 内容を読んでいる間に記録されたタグを加える。
-    match roots_of(&state, &repository).await {
-        Ok(mut roots) => {
-            roots.retain(|root| !seen.contains(root));
-            let (contents, unreadable) = derive(&state, roots).await;
-            incomplete.extend(unreadable);
-            state
-                .check_second_write_failure()
-                .map_err(RepositoryDenyError::PartlySaved)?;
-            extend(&state, &repository, contents)
-                .await
-                .map_err(RepositoryDenyError::PartlySaved)?;
-        }
-        Err(()) => incomplete.push("タグの記録".to_string()),
-    }
+    let (mut roots, unread) = roots_of(&state, &repository).await;
+    records.extend(unread);
+    roots.retain(|root| !seen.contains(root));
+    let (contents, unreadable) = derive(&state, roots).await;
+    incomplete.extend(unreadable);
+    state
+        .check_second_write_failure()
+        .map_err(RepositoryDenyError::PartlySaved)?;
+    extend(&state, &repository, contents)
+        .await
+        .map_err(RepositoryDenyError::PartlySaved)?;
 
-    if incomplete.is_empty() {
+    for names in [&mut records, &mut incomplete] {
+        names.sort();
+        names.dedup();
+    }
+    records.append(&mut incomplete);
+    if records.is_empty() {
         Ok(entry)
     } else {
-        incomplete.sort();
-        incomplete.dedup();
-        Err(RepositoryDenyError::Incomplete(incomplete))
+        Err(RepositoryDenyError::Incomplete(records))
     }
 }
 
@@ -186,29 +199,23 @@ pub(crate) async fn deny_resolved(
     let (state, repository) = (state.clone(), repository.to_string());
     let (tag, digest) = (tag.to_string(), digest.to_string());
     let task = tokio::spawn(async move {
-        let tagged = {
-            let (state, repository, digest) = (state.clone(), repository.clone(), digest.clone());
-            tokio::task::spawn_blocking(move || {
-                state
-                    .deny()
-                    .extend_tag(&repository, &tag, std::slice::from_ref(&digest))
-            })
-            .await
-        };
-        if !matches!(tagged, Ok(Ok(_))) {
-            tracing::error!("拒否されたタグが解決した内容を拒否へ加えられませんでした");
-        }
-        if !state.deny().is_repository_denied(&repository) {
-            return;
-        }
         let root = TagRoot {
-            label: repository.clone(),
+            label: format!("{repository}:{tag}"),
             digest,
             indexed: true,
         };
         let (contents, unreadable) = derive(&state, vec![root]).await;
         if !unreadable.is_empty() {
-            tracing::error!(repository = %repository, "拒否したリポジトリが解決した内容を読めず、一部を拒否へ加えられません");
+            tracing::error!(repository = %repository, "拒否した対象が解決した内容を読めず、一部を拒否へ加えられません");
+        }
+        // タグの拒否にも、登録した時と同じ範囲（子のマニフェスト、指定があれば
+        // config・層）を加える。
+        let tagged = extend_tag(&state, &repository, &tag, contents.clone()).await;
+        if let Err(err) = tagged {
+            tracing::error!(error = %err, "拒否されたタグが解決した内容を拒否へ加えられませんでした");
+        }
+        if !state.deny().is_repository_denied(&repository) {
+            return;
         }
         if let Some(hook) = state.repository_denial_hook() {
             hook().await;
@@ -239,13 +246,10 @@ pub(crate) async fn reconcile(state: &Arc<AppState>) -> Result<(), DenyError> {
         return Ok(());
     }
     // タグの記録は、拒否するリポジトリの数によらず一度だけ読む。
-    let recorded = match state.layout().recorded_roots().await {
-        Ok(recorded) => recorded,
-        Err(err) => {
-            tracing::error!(error = %err, "タグの記録を読めません。拒否したリポジトリの内容は、別の名前での取得を止め切れていない可能性があります");
-            return Ok(());
-        }
-    };
+    let (recorded, unreadable) = state.layout().recorded_roots().await;
+    for record in &unreadable {
+        tracing::error!(record = %record.label(), error = %record.error, "タグの記録を読めません。拒否したリポジトリの内容は、別の名前での取得を止め切れていない可能性があります");
+    }
     for entry in repositories {
         let names = stored_names(&entry.value);
         let roots = recorded

@@ -86,8 +86,9 @@ pub struct DenyEntry {
     /// ダイジェストだけが持つ。空でなければ、由来の解除で一緒に外れる
     /// （REQ-0072 / REQ-0093）。
     pub sources: Vec<String>,
-    /// config・層のダイジェストも拒否する指定。リポジトリの拒否だけが持つ。
-    /// 登録の後で増えたタグにも同じ指定を適用するために保持する（REQ-0093）。
+    /// config・層のダイジェストも拒否する指定。タグとリポジトリの拒否が持つ。
+    /// 登録の後で解決した内容にも同じ指定を適用するために保持する（REQ-0071 /
+    /// REQ-0093）。
     pub include_layers: bool,
 }
 
@@ -324,25 +325,30 @@ impl DenyIndex {
     }
 
     /// タグ（`repository:tag`）を拒否し、その時点でタグが指していた内容の
-    /// ダイジェスト `digests` も、このタグに由来するものとして拒否する
-    /// （REQ-0070）。1 回の書き込みで行い、途中の状態は永続化されない。
+    /// ダイジェストも、このタグに由来するものとして拒否する（REQ-0070）。1 回の
+    /// 書き込みで行い、途中の状態は永続化されない。`blobs` と `include_layers` の
+    /// 扱いは [`DenyIndex::add_repository`] と同じ（REQ-0071）。
     pub fn add_tag(
         &self,
         repository: &str,
         tag: &str,
-        digests: &[String],
+        manifests: &[String],
+        blobs: &[String],
+        include_layers: bool,
         reason: &str,
     ) -> Result<DenyEntry, DenyError> {
         validate_value(DenyKind::Tag, &tag_ref(repository, tag))?;
         let reference = tag_ref(&canonical_repository(repository), tag);
         validate_reason(reason)?;
-        for digest in digests {
+        for digest in manifests.iter().chain(blobs) {
             validate_value(DenyKind::Digest, digest)?;
         }
         let _writer = self.lock_writer();
-        let tag_entry = self.manual_entry(DenyKind::Tag, &reference, reason);
+        let mut tag_entry = self.manual_entry(DenyKind::Tag, &reference, reason);
+        tag_entry.include_layers |= include_layers;
+        let digests = selected_digests(manifests, blobs, tag_entry.include_layers);
         let mut changes = vec![Change::Put(tag_entry.clone())];
-        changes.extend(self.derive_changes(&reference, digests));
+        changes.extend(self.derive_changes(&reference, &digests));
         self.commit(changes)?;
         Ok(tag_entry)
     }
@@ -370,7 +376,7 @@ impl DenyIndex {
         let _writer = self.lock_writer();
         let mut entry = self.manual_entry(DenyKind::Repository, &repository, reason);
         entry.include_layers |= include_layers;
-        let digests = repository_digests(manifests, blobs, entry.include_layers);
+        let digests = selected_digests(manifests, blobs, entry.include_layers);
         let mut changes = vec![Change::Put(entry.clone())];
         changes.extend(self.derive_changes(&repository, &digests));
         self.commit(changes)?;
@@ -394,7 +400,7 @@ impl DenyIndex {
         let Some(entry) = self.get(DenyKind::Repository, &repository) else {
             return Ok(false);
         };
-        let digests = repository_digests(manifests, blobs, entry.include_layers);
+        let digests = selected_digests(manifests, blobs, entry.include_layers);
         self.commit(self.derive_changes(&repository, &digests))?;
         Ok(true)
     }
@@ -404,24 +410,27 @@ impl DenyIndex {
         self.get(DenyKind::Repository, &canonical_repository(repository))
     }
 
-    /// 既に拒否されているタグ（`repository:tag`）に、`digests` を由来として加える。
+    /// 既に拒否されているタグ（`repository:tag`）に、導出した内容を由来として加える。
     /// 取得している間にタグが拒否され、その要求が解決した内容を止めるために使う。
-    /// タグが拒否されていなければ何もせず `Ok(false)`。
+    /// タグが拒否されていなければ何もせず `Ok(false)`。`blobs` は、書き込む時点の
+    /// 登録に指定がある場合だけ加える。
     pub fn extend_tag(
         &self,
         repository: &str,
         tag: &str,
-        digests: &[String],
+        manifests: &[String],
+        blobs: &[String],
     ) -> Result<bool, DenyError> {
         let reference = tag_ref(&canonical_repository(repository), tag);
-        for digest in digests {
+        for digest in manifests.iter().chain(blobs) {
             validate_value(DenyKind::Digest, digest)?;
         }
         let _writer = self.lock_writer();
-        if self.get(DenyKind::Tag, &reference).is_none() {
+        let Some(entry) = self.get(DenyKind::Tag, &reference) else {
             return Ok(false);
-        }
-        self.commit(self.derive_changes(&reference, digests))?;
+        };
+        let digests = selected_digests(manifests, blobs, entry.include_layers);
+        self.commit(self.derive_changes(&reference, &digests))?;
         Ok(true)
     }
 
@@ -646,7 +655,7 @@ fn canonical_sources(sources: &[String]) -> Vec<String> {
 }
 
 /// リポジトリの拒否に加えるダイジェスト。
-fn repository_digests(manifests: &[String], blobs: &[String], include_layers: bool) -> Vec<String> {
+fn selected_digests(manifests: &[String], blobs: &[String], include_layers: bool) -> Vec<String> {
     let blobs = if include_layers { blobs } else { &[] };
     manifests.iter().chain(blobs).cloned().collect()
 }
@@ -850,7 +859,9 @@ mod tests {
         assert!(index.remove(DenyKind::Repository, &name).unwrap());
         assert!(!index.is_repository_denied(&name));
 
-        index.add_tag(&name, "1.0", &[digest('a')], "").unwrap();
+        index
+            .add_tag(&name, "1.0", &[digest('a')], &[], false, "")
+            .unwrap();
         assert!(index.is_tag_denied(&name, "1.0"));
         assert!(index.remove(DenyKind::Tag, &format!("{name}:1.0")).unwrap());
         assert!(!index.is_tag_denied(&name, "1.0"));
@@ -963,11 +974,13 @@ mod tests {
         index.add(DenyKind::Digest, &digest('b'), "").unwrap();
         assert!(!index.needs_tag_source("nginx", "1.27", &digest('b')));
         index
-            .add_tag("library/nginx", "1.27", &[digest('a')], "")
+            .add_tag("library/nginx", "1.27", &[digest('a')], &[], false, "")
             .unwrap();
         assert!(!index.needs_tag_source("nginx", "1.27", &digest('a')));
         assert!(index.needs_tag_source("nginx", "1.27", &digest('b')));
-        index.extend_tag("nginx", "1.27", &[digest('b')]).unwrap();
+        index
+            .extend_tag("nginx", "1.27", &[digest('b')], &[])
+            .unwrap();
         assert!(!index.needs_tag_source("nginx", "1.27", &digest('b')));
     }
 
@@ -976,7 +989,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let index = DenyIndex::open(dir.path().join("denylist.redb")).unwrap();
         index
-            .add_tag("library/nginx", "1.27", &[digest('a'), digest('b')], "理由")
+            .add_tag(
+                "library/nginx",
+                "1.27",
+                &[digest('a'), digest('b')],
+                &[],
+                false,
+                "理由",
+            )
             .unwrap();
         assert!(index.is_tag_denied("library/nginx", "1.27"));
         assert!(!index.is_tag_denied("library/nginx", "1.28"));
@@ -1001,8 +1021,12 @@ mod tests {
     fn digest_shared_by_two_tags_stays_until_both_are_lifted() {
         let dir = tempfile::tempdir().unwrap();
         let index = DenyIndex::open(dir.path().join("denylist.redb")).unwrap();
-        index.add_tag("a/b", "x", &[digest('a')], "").unwrap();
-        index.add_tag("a/b", "y", &[digest('a')], "").unwrap();
+        index
+            .add_tag("a/b", "x", &[digest('a')], &[], false, "")
+            .unwrap();
+        index
+            .add_tag("a/b", "y", &[digest('a')], &[], false, "")
+            .unwrap();
         index.remove(DenyKind::Tag, "a/b:x").unwrap();
         assert!(index.is_digest_denied(&digest('a')));
         index.remove(DenyKind::Tag, "a/b:y").unwrap();
@@ -1013,7 +1037,9 @@ mod tests {
     fn manually_registered_digest_outlives_the_tag_and_derived_one_cannot_be_lifted_alone() {
         let dir = tempfile::tempdir().unwrap();
         let index = DenyIndex::open(dir.path().join("denylist.redb")).unwrap();
-        index.add_tag("a/b", "x", &[digest('a')], "").unwrap();
+        index
+            .add_tag("a/b", "x", &[digest('a')], &[], false, "")
+            .unwrap();
         // タグに由来するだけの間は、単独では解除できない
         assert!(matches!(
             index.remove(DenyKind::Digest, &digest('a')),
@@ -1035,7 +1061,9 @@ mod tests {
         let path = dir.path().join("denylist.redb");
         {
             let index = DenyIndex::open(&path).unwrap();
-            index.add_tag("a/b", "x", &[digest('a')], "理由").unwrap();
+            index
+                .add_tag("a/b", "x", &[digest('a')], &[], false, "理由")
+                .unwrap();
         }
         let index = DenyIndex::open(&path).unwrap();
         assert!(index.is_tag_denied("a/b", "x"));
@@ -1087,8 +1115,12 @@ mod tests {
                 .find(|e| e.value == digest('a'))
                 .map(|e| e.reason)
         };
-        index.add_tag("a/b", "x", &[digest('a')], "").unwrap();
-        index.add_tag("a/b", "y", &[digest('a')], "").unwrap();
+        index
+            .add_tag("a/b", "x", &[digest('a')], &[], false, "")
+            .unwrap();
+        index
+            .add_tag("a/b", "y", &[digest('a')], &[], false, "")
+            .unwrap();
         index.remove(DenyKind::Tag, "a/b:x").unwrap();
         let reason = reason_of(&index).unwrap();
         assert!(
@@ -1109,22 +1141,39 @@ mod tests {
         );
     }
 
+    /// config・層を加えるかは、書き込む時点のタグの登録で決める（REQ-0071）。
+    #[test]
+    fn extend_tag_takes_the_layers_choice_from_the_current_registration() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = DenyIndex::open(dir.path().join("denylist.redb")).unwrap();
+        let (manifest, blob) = ([digest('a')], [digest('b')]);
+        index.add_tag("a/b", "x", &[], &[], false, "").unwrap();
+        assert!(index.extend_tag("a/b", "x", &manifest, &blob).unwrap());
+        assert!(index.is_digest_denied(&manifest[0]));
+        assert!(!index.is_digest_denied(&blob[0]));
+        index.add_tag("a/b", "x", &[], &[], true, "").unwrap();
+        assert!(index.extend_tag("a/b", "x", &manifest, &blob).unwrap());
+        assert!(index.is_digest_denied(&blob[0]));
+    }
+
     #[test]
     fn extend_tag_adds_digests_only_to_a_denied_tag() {
         let dir = tempfile::tempdir().unwrap();
         let index = DenyIndex::open(dir.path().join("denylist.redb")).unwrap();
         // 拒否されていないタグには加えない
-        assert!(!index.extend_tag("a/b", "x", &[digest('a')]).unwrap());
+        assert!(!index.extend_tag("a/b", "x", &[digest('a')], &[]).unwrap());
         assert!(!index.is_digest_denied(&digest('a')));
 
-        index.add_tag("a/b", "x", &[digest('b')], "").unwrap();
-        assert!(index.extend_tag("a/b", "x", &[digest('a')]).unwrap());
+        index
+            .add_tag("a/b", "x", &[digest('b')], &[], false, "")
+            .unwrap();
+        assert!(index.extend_tag("a/b", "x", &[digest('a')], &[]).unwrap());
         assert!(index.is_digest_denied(&digest('a')));
         // タグの解除で、後から加えた分も外れる
         index.remove(DenyKind::Tag, "a/b:x").unwrap();
         assert!(index.list().is_empty());
         assert!(matches!(
-            index.extend_tag("a/b", "x", &["sha256:xyz".to_string()]),
+            index.extend_tag("a/b", "x", &["sha256:xyz".to_string()], &[]),
             Err(DenyError::InvalidValue(_))
         ));
     }
@@ -1144,21 +1193,25 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    index.add_tag(repository, tag, &[], ""),
+                    index.add_tag(repository, tag, &[], &[], false, ""),
                     Err(DenyError::InvalidValue(_))
                 ),
                 "{repository}:{tag}"
             );
         }
         assert!(matches!(
-            index.add_tag("a/b", "x", &["sha256:xyz".to_string()], ""),
+            index.add_tag("a/b", "x", &["sha256:xyz".to_string()], &[], false, ""),
             Err(DenyError::InvalidValue(_))
         ));
         // 不正な導出ダイジェストを含む登録は、タグ名も含めて何も残さない
         assert!(index.list().is_empty());
-        assert!(index.add_tag("a/b", &"x".repeat(128), &[], "").is_ok());
-        assert!(index.add_tag("a/b", &"x".repeat(129), &[], "").is_err());
-        assert!(index.add_tag("a/b", "_ok-1.2", &[], "").is_ok());
+        assert!(index
+            .add_tag("a/b", &"x".repeat(128), &[], &[], false, "")
+            .is_ok());
+        assert!(index
+            .add_tag("a/b", &"x".repeat(129), &[], &[], false, "")
+            .is_err());
+        assert!(index.add_tag("a/b", "_ok-1.2", &[], &[], false, "").is_ok());
     }
 
     #[test]

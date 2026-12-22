@@ -12,7 +12,7 @@
 //! 締め出し（REQ-0083）を適用する。認証の失敗への遅延と記録は
 //! REQ-0084 / 0085（`admin_guard`）。
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use axum::extract::{Query, Request, State};
@@ -27,9 +27,9 @@ use sha2::{Digest, Sha256};
 use super::admin_guard::{
     source_of, AdminGuard, Admission, Cidr, FailureOutcome, SuccessOutcome, DEFAULT_IPV6_PREFIX,
 };
-use super::repository_denial::{self, RepositoryDenyError};
+use super::repository_denial::{self, derive, extend_tag, stored_names, RepositoryDenyError};
 use super::AppState;
-use crate::storage::{validate_value, DenyError, DenyKind};
+use crate::storage::{validate_value, DenyError, DenyKind, TagRoot};
 
 struct AdminState {
     app: Arc<AppState>,
@@ -186,7 +186,10 @@ async fn add_to_denylist(
     // ように専用のスレッドで行う。
     let app = admin.app.clone();
     let result = if request.kind == DenyKind::Tag {
-        add_tag(app, &request).await
+        // 要求した側の接続が切れても、確定の後の読み直しまで行う（[`add_tag`]）。
+        tokio::spawn(add_tag(app, request))
+            .await
+            .unwrap_or(Err(AddError::Internal))
     } else if request.kind == DenyKind::Repository {
         add_repository(app, request).await
     } else {
@@ -220,6 +223,8 @@ enum AddError {
     Incomplete(Vec<String>),
     /// リポジトリの拒否は確定したが、続きを保存できなかった。
     PartlySaved(DenyError),
+    /// タグの拒否は確定したが、登録の間に解決した内容を加え切れなかった。
+    TagPartly,
     Internal,
 }
 
@@ -252,6 +257,9 @@ impl AddError {
                     "リポジトリの拒否は登録しました。ただし登録の間に増えた分を保存できず、別の名前とダイジェストでの取得を止め切れていない可能性があります。同じ登録をやり直してください",
                 )
             }
+            AddError::TagPartly => registered_error_json(
+                "タグの拒否は登録しました。ただし登録の間にタグが解決した内容を加え切れず、別の名前とダイジェストでの取得を止め切れていない可能性があります。同じ登録をやり直してください",
+            ),
             AddError::Internal => error_json(StatusCode::INTERNAL_SERVER_ERROR, "内部エラー"),
         }
     }
@@ -277,7 +285,7 @@ async fn add_repository(
 /// 問い合わせない。キャッシュに無いタグは導出できないので受け付けない。
 async fn add_tag(
     app: Arc<AppState>,
-    request: &AddRequest,
+    request: AddRequest,
 ) -> Result<crate::storage::DenyEntry, AddError> {
     validate_value(DenyKind::Tag, &request.value).map_err(AddError::Deny)?;
     let (repository, tag) = request
@@ -285,32 +293,24 @@ async fn add_tag(
         .rsplit_once(':')
         .expect("validate_value が : を含むことを確かめた");
     // 保存名は `library/nginx` だが、docker.io 以外の上流は `nginx` のまま保存する
-    // ことがある。入力の表記（`nginx` / `library/nginx`）によらず、正規形が
-    // `library/<1要素>` なら短縮名 `<1要素>` も引き、どちらで保存された内容も
-    // 拒否に加える（REQ-0070）。それ以外の名前は正規形だけを引く。
+    // ことがある。入力の表記（`nginx` / `library/nginx`）によらず、どちらで保存
+    // された内容も拒否に加える（REQ-0070）。
     // 登録には入力どおりの名前を渡す（長さなどの検証は正規化前の入力に対して行い、
     // 正規形は `DenyIndex` の中で作る）。正規形はキャッシュの検索にだけ使う。
-    let original = repository;
-    let canonical = crate::storage::canonical_repository(repository);
-    let repository = canonical.as_str();
-    let short = repository
-        .strip_prefix("library/")
-        .filter(|rest| !rest.contains('/'));
+    let names = stored_names(repository);
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
     // 「タグが指す内容を読む → 拒否を確定する」の間、タグ索引の更新を止める。
     // 読んだ後で別の要求がタグを新しい内容へ更新すると、新しい内容が導出から漏れる。
-    let _tags = app.layout().lock_tags().await;
-    let mut names = vec![repository];
-    names.extend(short);
+    let tags = app.layout().lock_tags().await;
     let mut found = false;
-    let mut digests: Vec<String> = Vec::new();
-    for name in names {
+    let mut manifests = BTreeSet::new();
+    let mut blobs = BTreeSet::new();
+    for name in &names {
         match app.layout().tag_contents(name, tag).await {
             Ok(Some(contents)) => {
                 found = true;
-                digests.extend(contents.manifests);
-                if request.include_layers {
-                    digests.extend(contents.blobs);
-                }
+                manifests.extend(contents.manifests);
+                blobs.extend(contents.blobs);
             }
             Ok(None) => {}
             Err(err) => {
@@ -322,14 +322,11 @@ async fn add_tag(
     if !found {
         return Err(AddError::NotCached);
     }
-    // 両方の名前で同じ内容を指すことがあるので、重複を除く。
-    digests.sort();
-    digests.dedup();
     // 上流が置いた内容に、取得の経路が受け付けない書き方のダイジェスト（sha256・
     // sha512 の正規形以外 / `crate::names::is_valid_digest`）があっても、タグの拒否
     // そのものは成立させる（緊急の停止が、上流の内容次第で使えなくなってはならない）。
     // そのダイジェストは取得の経路が 404 で退けるので、止めなくても穴にならない。
-    digests.retain(|digest| {
+    let supported = |digest: &String| {
         let supported = validate_value(DenyKind::Digest, digest).is_ok();
         if !supported {
             tracing::warn!(
@@ -339,21 +336,62 @@ async fn add_tag(
             );
         }
         supported
-    });
-    let (repository, tag, reason) = (
-        original.to_string(),
-        tag.to_string(),
-        request.reason.clone(),
-    );
-    let blocking_app = app.clone();
-    tokio::task::spawn_blocking(move || {
-        blocking_app
-            .deny()
-            .add_tag(&repository, &tag, &digests, &reason)
-    })
-    .await
-    .map_err(|_| AddError::Internal)?
-    .map_err(AddError::Deny)
+    };
+    manifests.retain(supported);
+    blobs.retain(supported);
+    if let Some(hook) = app.tag_denial_hook() {
+        hook().await;
+    }
+    let derived = manifests.clone();
+    let entry = {
+        let app = app.clone();
+        let (repository, tag) = (repository.to_string(), tag.to_string());
+        let (reason, include_layers) = (request.reason.clone(), request.include_layers);
+        let manifests: Vec<String> = manifests.into_iter().collect();
+        let blobs: Vec<String> = blobs.into_iter().collect();
+        tokio::task::spawn_blocking(move || {
+            app.deny().add_tag(
+                &repository,
+                &tag,
+                &manifests,
+                &blobs,
+                include_layers,
+                &reason,
+            )
+        })
+        .await
+        .map_err(|_| AddError::Internal)?
+        .map_err(AddError::Deny)?
+    };
+    drop(tags);
+
+    // 解決した内容が別の拒否で止まっている要求は、拒否が主記憶に反映される前だと
+    // このタグの拒否に気付かず、何も記録しない（`DenyIndex::needs_tag_source`）。
+    // その内容は再検証状態に残っているので、確定の後に読み直して加える。拒否された
+    // ダイジェストの要求（認証が要らず、何度でも繰り返せる）にディスク I/O の間の
+    // 排他を待たせる方式は採らない。読み直すのは主記憶の再検証状態だけで足りる。
+    // タグ索引は、上の排他の間は更新されず、確定の後は拒否したタグを記録しない。
+    let late: Vec<TagRoot> = names
+        .iter()
+        .flat_map(|name| app.layout().revalidated_tag_roots(&[name], tag))
+        .filter(|root| !derived.contains(&root.digest))
+        .collect();
+    if !late.is_empty() {
+        let (contents, unreadable) = derive(&app, late).await;
+        let saved = match app.check_second_write_failure() {
+            Ok(()) => extend_tag(&app, repository, tag, contents).await,
+            Err(err) => Err(err),
+        };
+        if let Err(err) = saved {
+            tracing::error!(error = %err, "タグの拒否は登録しましたが、続きを保存できませんでした");
+            return Err(AddError::TagPartly);
+        }
+        if !unreadable.is_empty() {
+            tracing::error!(tags = %unreadable.join(", "), "タグの拒否で内容を読めず、導出し切れません");
+            return Err(AddError::TagPartly);
+        }
+    }
+    Ok(entry)
 }
 
 async fn remove_from_denylist(

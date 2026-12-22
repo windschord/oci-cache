@@ -107,6 +107,10 @@ requirements:
         ref: tests/access.rs::layers_from_an_outdated_derivation_are_not_added
       - kind: e2e
         ref: e2e/tests/admin.spec.js::登録済みだが失敗と応答された時は、登録されていることを示す
+      - kind: server-test
+        ref: tests/access.rs::startup_derives_from_readable_records_when_a_tag_index_is_broken
+      - kind: server-test
+        ref: tests/access.rs::repository_denial_covers_readable_upstreams_when_a_tag_index_is_broken
 
   - id: REQ-0061
     title: 拒否の即時反映
@@ -345,6 +349,16 @@ requirements:
         ref: e2e/tests/admin.spec.js::タグを選んで止める（既定では config と層は止めない）
       - kind: e2e
         ref: e2e/tests/admin.spec.js::登録中に理由欄が空になっても、2 タグ目に理由が引き継がれる
+      - kind: server-test
+        ref: tests/access.rs::tag_denial_derives_content_the_tag_already_resolved_to
+      - kind: server-test
+        ref: tests/access.rs::a_tag_known_only_to_revalidation_can_be_denied
+      - kind: server-test
+        ref: tests/access.rs::tag_denial_covers_content_resolved_before_it_was_committed
+      - kind: server-test
+        ref: tests/access.rs::a_partly_saved_tag_denial_says_it_is_registered
+      - kind: server-test
+        ref: tests/access.rs::tag_denied_while_an_image_index_is_in_flight_denies_its_children
 
   - id: REQ-0071
     title: config と層の拒否は運用者が選んだ時だけ
@@ -370,6 +384,10 @@ requirements:
         ref: e2e/tests/admin.spec.js::タグを選んで止める（既定では config と層は止めない）
       - kind: e2e
         ref: e2e/tests/admin.spec.js::「config と層も止める」を選ぶと層の取得も 403 になる
+      - kind: server-test
+        ref: tests/access.rs::tag_denied_while_an_image_index_is_in_flight_denies_its_children
+      - kind: server-test
+        ref: tests/access.rs::tag_denial_derives_content_the_tag_already_resolved_to
 
   - id: REQ-0072
     title: タグの拒否の解除
@@ -399,6 +417,10 @@ requirements:
         ref: e2e/tests/admin.spec.js::タグに由来するだけのダイジェストは一覧に出ない
       - kind: e2e
         ref: e2e/tests/admin.spec.js::直接登録したダイジェストの解除では、タグ由来の拒否が続くことを確認文で知らせる
+      - kind: server-test
+        ref: tests/access.rs::tag_denial_derives_content_the_tag_already_resolved_to
+      - kind: server-test
+        ref: tests/access.rs::tag_denial_covers_content_resolved_before_it_was_committed
 
   - id: REQ-0073
     title: イメージとタグを選んで拒否する管理画面
