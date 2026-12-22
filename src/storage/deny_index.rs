@@ -24,8 +24,9 @@
 //! リポジトリ参照は `:` を含まないので、タグの由来（`リポジトリ:タグ`）と
 //! 取り違えない。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -142,6 +143,8 @@ pub struct DenyIndex {
     /// ないようにするため。
     writer: Mutex<()>,
     entries: RwLock<BTreeMap<(DenyKind, String), DenyEntry>>,
+    /// 開いた後の書き込みの回数（テストで、変更の無い時に書かないことを確かめる）。
+    writes: AtomicU64,
 }
 
 impl DenyIndex {
@@ -197,6 +200,18 @@ impl DenyIndex {
                     }
                 }
             }
+            // 対応する登録の無い由来は外す。残すと、そのダイジェストを解除する
+            // 手段が無くなる。全行を読み替えた後で照合する。
+            let (dropped_sources, removed) = drop_unregistered_sources(&mut entries);
+            if dropped_sources > 0 {
+                tracing::warn!(
+                    sources = dropped_sources,
+                    rows = removed.len(),
+                    "拒否リストから、対応する登録の無い由来を外しました"
+                );
+                stale_keys.extend(removed);
+                dirty = true;
+            }
             if dirty {
                 // 読み替えた結果を保存し、古い書き方の行が再起動で復活したり、
                 // 解除しても残ったりしないようにする。
@@ -224,7 +239,14 @@ impl DenyIndex {
             db,
             writer: Mutex::new(()),
             entries: RwLock::new(entries),
+            writes: AtomicU64::new(0),
         })
+    }
+
+    /// 開いた後の書き込みの回数（テスト用）。
+    #[doc(hidden)]
+    pub fn write_count_for_test(&self) -> u64 {
+        self.writes.load(Ordering::Relaxed)
     }
 
     /// `repository` が拒否されているか（主記憶のみで判定する）。
@@ -309,48 +331,55 @@ impl DenyIndex {
         Ok(tag_entry)
     }
 
-    /// リポジトリ参照を拒否し、そのタグから辿れる内容のダイジェスト `digests` も、
-    /// このリポジトリに由来するものとして拒否する（REQ-0093）。1 回の書き込みで行う。
+    /// リポジトリ参照を拒否し、そのタグから辿れる内容のダイジェストも、この
+    /// リポジトリに由来するものとして拒否する（REQ-0093）。1 回の書き込みで行う。
     /// `include_layers` の指定は、一度付けたら解除するまで残る。
+    ///
+    /// `blobs`（config・層）は、書き込む時点の登録に指定がある場合だけ加える。
+    /// 導出の間に指定が変わりうるので、呼び出し側は指定によらず渡す。
     pub fn add_repository(
         &self,
         repository: &str,
-        digests: &[String],
+        manifests: &[String],
+        blobs: &[String],
         include_layers: bool,
         reason: &str,
     ) -> Result<DenyEntry, DenyError> {
         validate_value(DenyKind::Repository, repository)?;
         let repository = canonical_repository(repository);
         validate_reason(reason)?;
-        for digest in digests {
+        for digest in manifests.iter().chain(blobs) {
             validate_value(DenyKind::Digest, digest)?;
         }
         let _writer = self.lock_writer();
         let mut entry = self.manual_entry(DenyKind::Repository, &repository, reason);
         entry.include_layers |= include_layers;
+        let digests = repository_digests(manifests, blobs, entry.include_layers);
         let mut changes = vec![Change::Put(entry.clone())];
-        changes.extend(self.derive_changes(&repository, digests));
+        changes.extend(self.derive_changes(&repository, &digests));
         self.commit(changes)?;
         Ok(entry)
     }
 
-    /// 既に拒否されているリポジトリに、`digests` を由来として加える。登録の後で
+    /// 既に拒否されているリポジトリに、導出した内容を由来として加える。登録の後で
     /// 記録されたタグの内容と、起動時の導出に使う。拒否されていなければ何もせず
-    /// `Ok(false)`。
+    /// `Ok(false)`。`blobs` の扱いは [`DenyIndex::add_repository`] と同じ。
     pub fn extend_repository(
         &self,
         repository: &str,
-        digests: &[String],
+        manifests: &[String],
+        blobs: &[String],
     ) -> Result<bool, DenyError> {
         let repository = canonical_repository(repository);
-        for digest in digests {
+        for digest in manifests.iter().chain(blobs) {
             validate_value(DenyKind::Digest, digest)?;
         }
         let _writer = self.lock_writer();
-        if self.get(DenyKind::Repository, &repository).is_none() {
+        let Some(entry) = self.get(DenyKind::Repository, &repository) else {
             return Ok(false);
-        }
-        self.commit(self.derive_changes(&repository, digests))?;
+        };
+        let digests = repository_digests(manifests, blobs, entry.include_layers);
+        self.commit(self.derive_changes(&repository, &digests))?;
         Ok(true)
     }
 
@@ -504,6 +533,10 @@ impl DenyIndex {
     /// 返すより前なので、REQ-0061（応答の時点以降は有効）は保たれる。
     /// 呼び出し側は `writer` を持っていること。
     fn commit(&self, changes: Vec<Change>) -> Result<(), DenyError> {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        self.writes.fetch_add(1, Ordering::Relaxed);
         let write_txn = self.db.begin_write().map_err(redb::Error::from)?;
         {
             let mut table = write_txn
@@ -588,12 +621,64 @@ pub fn canonical_value(kind: DenyKind, value: &str) -> String {
 fn canonical_sources(sources: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for source in sources {
-        let canonical = canonical_value(DenyKind::Tag, source);
+        let canonical = canonical_value(source_kind(source), source);
         if !out.contains(&canonical) {
             out.push(canonical);
         }
     }
     out
+}
+
+/// リポジトリの拒否に加えるダイジェスト。
+fn repository_digests(manifests: &[String], blobs: &[String], include_layers: bool) -> Vec<String> {
+    let blobs = if include_layers { blobs } else { &[] };
+    manifests.iter().chain(blobs).cloned().collect()
+}
+
+/// 由来の種類。リポジトリ参照は `:` を含まないので、タグの由来と取り違えない。
+fn source_kind(source: &str) -> DenyKind {
+    if source.contains(':') {
+        DenyKind::Tag
+    } else {
+        DenyKind::Repository
+    }
+}
+
+/// 由来のうち、形はタグかリポジトリ参照で、対応する登録が無いものを外す。由来が
+/// 無くなり直接登録でもない行は消す。形の分からない由来と、もともと由来の無い行は
+/// 残す（有効な拒否を失う方が、古い行が残るより悪いため）。戻り値は外した由来の
+/// 件数と、消した行のキー。
+fn drop_unregistered_sources(
+    entries: &mut BTreeMap<(DenyKind, String), DenyEntry>,
+) -> (usize, Vec<String>) {
+    let registered: BTreeSet<(DenyKind, String)> = entries
+        .keys()
+        .filter(|(kind, _)| *kind != DenyKind::Digest)
+        .cloned()
+        .collect();
+    let mut dropped = 0;
+    let mut removed = Vec::new();
+    entries.retain(|_, entry| {
+        let before = entry.sources.len();
+        entry.sources.retain(|source| {
+            let kind = source_kind(source);
+            // `library/` を補った正規形は長さの上限を超えうるので、外して確かめる。
+            let name = source.strip_prefix("library/").unwrap_or(source);
+            validate_value(kind, name).is_err() || registered.contains(&(kind, source.clone()))
+        });
+        let count = before - entry.sources.len();
+        dropped += count;
+        if count == 0 || entry.manual {
+            return true;
+        }
+        if entry.sources.is_empty() {
+            removed.push(format!("{}:{}", entry.kind.as_str(), entry.value));
+            return false;
+        }
+        entry.reason = derived_reason(&entry.sources);
+        true
+    });
+    (dropped, removed)
 }
 
 /// 正規化で重複した 2 行を `base` に 1 つにまとめる。
@@ -1152,5 +1237,142 @@ mod tests {
             );
         }
         assert!(index.list().is_empty());
+    }
+
+    /// 行を直接書き込んでから開く。
+    fn open_with_rows(rows: &[(&str, &str)]) -> (tempfile::TempDir, DenyIndex) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("denylist.redb");
+        {
+            let db = Database::create(&path).unwrap();
+            let txn = db.begin_write().unwrap();
+            {
+                let mut table = txn.open_table(DENY_TABLE).unwrap();
+                for (key, value) in rows {
+                    table.insert(key, value).unwrap();
+                }
+            }
+            txn.commit().unwrap();
+        }
+        let index = DenyIndex::open(&path).unwrap();
+        (dir, index)
+    }
+
+    fn row(manual: bool, sources: &[&str]) -> String {
+        serde_json::json!({
+            "reason": "理由", "registered_at": 7, "manual": manual, "sources": sources,
+        })
+        .to_string()
+    }
+
+    /// 対応する登録の無い由来（旧版がリポジトリの登録だけを消した場合など）は、
+    /// 読み込み時に外す。由来が無くなり直接登録でもない行は消し、結果を保存する。
+    #[test]
+    fn sources_without_a_registration_are_dropped_on_open() {
+        let (a, b, c) = (digest('a'), digest('b'), digest('c'));
+        let keys = [
+            format!("digest:{a}"),
+            format!("digest:{b}"),
+            format!("digest:{c}"),
+        ];
+        let registered = row(true, &[]);
+        let long_gone = format!("library/{}", "z".repeat(250));
+        let (dir, index) = open_with_rows(&[
+            // `library/` を補うと上限を超える長い名前も、登録が無ければ外す
+            (
+                &keys[0],
+                &row(false, &["gone/repo", "gone/repo:1", &long_gone]),
+            ),
+            (&keys[1], &row(true, &["gone/repo"])),
+            (&keys[2], &row(false, &["gone/repo", "kept/repo"])),
+            ("repository:kept/repo", &registered),
+        ]);
+        let check = |index: &DenyIndex| {
+            assert!(!index.is_digest_denied(&a));
+            let list = index.list();
+            let find = |d: &str| list.iter().find(|e| e.value == d).unwrap().clone();
+            assert!(find(&b).manual && find(&b).sources.is_empty());
+            assert_eq!(find(&b).reason, "理由");
+            assert_eq!(find(&c).sources, ["kept/repo"]);
+            assert_eq!(find(&c).reason, derived_reason(&find(&c).sources));
+        };
+        check(&index);
+        drop(index);
+        // 消した行は、保存先にも残らない
+        {
+            let db = Database::create(dir.path().join("denylist.redb")).unwrap();
+            let txn = db.begin_read().unwrap();
+            let table = txn.open_table(DENY_TABLE).unwrap();
+            assert!(table.get(keys[0].as_str()).unwrap().is_none());
+        }
+        let index = DenyIndex::open(dir.path().join("denylist.redb")).unwrap();
+        check(&index);
+        assert!(index.remove(DenyKind::Digest, &b).unwrap());
+        drop(index);
+        let index = DenyIndex::open(dir.path().join("denylist.redb")).unwrap();
+        assert!(!index.is_digest_denied(&a) && !index.is_digest_denied(&b));
+        assert!(index.is_digest_denied(&c));
+    }
+
+    /// 対応する登録がある由来は、短い名前・以前の版の行でも外さない。形の分からない
+    /// 由来と、由来の無い行も残す。
+    #[test]
+    fn valid_or_unrecognized_sources_are_kept_on_open() {
+        let long = "a".repeat(250);
+        let digests: Vec<String> = ['a', 'b', 'c', 'd', 'e', 'f', '0', '1']
+            .into_iter()
+            .map(digest)
+            .collect();
+        let keys: Vec<String> = digests.iter().map(|d| format!("digest:{d}")).collect();
+        let old = r#"{"reason":"旧","registered_at":7}"#;
+        let long_tag = format!("tag:{long}:1");
+        let long_source = format!("library/{long}:1");
+        let long_repo = format!("repository:{}", "b".repeat(250));
+        let long_repo_source = format!("library/{}", "b".repeat(250));
+        let (_dir, index) = open_with_rows(&[
+            // 正規形の行と短い名前の由来、短い名前の行と正規形の由来
+            ("tag:library/nginx:1.27", old),
+            ("tag:redis:7", old),
+            ("repository:busybox", old),
+            ("repository:library/alpine", old),
+            (&long_tag, old),
+            (&long_repo, old),
+            (&keys[0], &row(false, &["nginx:1.27"])),
+            (&keys[1], &row(false, &["library/redis:7"])),
+            (&keys[2], &row(false, &["library/busybox"])),
+            (&keys[3], &row(false, &["alpine"])),
+            (&keys[4], &row(false, &[&long_source])),
+            (&keys[5], &row(false, &[&long_repo_source])),
+            (&keys[6], &row(false, &["Not A Name"])),
+            (&keys[7], &row(false, &[])),
+        ]);
+        for d in &digests {
+            assert!(index.is_digest_denied(d), "{d}");
+        }
+        for (kind, value, d) in [
+            (DenyKind::Tag, "library/nginx:1.27", 0),
+            (DenyKind::Tag, "redis:7", 1),
+            (DenyKind::Repository, "busybox", 2),
+            (DenyKind::Repository, "library/alpine", 3),
+        ] {
+            assert!(index.remove(kind, value).unwrap());
+            assert!(!index.is_digest_denied(&digests[d]), "{value}");
+        }
+    }
+
+    /// 指定の有無は、書き込む時点の登録で決める。指定を外した状態で始めた導出が、
+    /// 指定を付けた後に終わっても、config・層を取りこぼさない。
+    #[test]
+    fn repository_blobs_follow_the_current_registration() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = DenyIndex::open(dir.path().join("denylist.redb")).unwrap();
+        let (manifest, blob) = ([digest('a')], [digest('b')]);
+        index.add_repository("a/b", &[], &[], false, "").unwrap();
+        assert!(index.extend_repository("a/b", &manifest, &blob).unwrap());
+        assert!(index.is_digest_denied(&manifest[0]));
+        assert!(!index.is_digest_denied(&blob[0]));
+        index.add_repository("a/b", &[], &[], true, "").unwrap();
+        assert!(index.extend_repository("a/b", &manifest, &blob).unwrap());
+        assert!(index.is_digest_denied(&blob[0]));
     }
 }

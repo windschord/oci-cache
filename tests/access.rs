@@ -3401,6 +3401,7 @@ async fn repository_denial_with_an_unreadable_manifest_is_not_reported_as_succes
 
         let (status, body) = deny_repository(&admin, REPO, false).await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body["registered"], true, "{body}");
         assert!(
             body["error"]
                 .as_str()
@@ -3438,4 +3439,256 @@ async fn admin_ui_offers_layers_for_a_repository_denial() {
     let (_, _, html) = send(&apps.admin, "GET", "/admin.html", None, None).await;
     let html = String::from_utf8(html).unwrap();
     assert!(html.contains("denylist-include-layers"));
+}
+
+/// REQ-0093 / REQ-0070: 取得している間にタグとリポジトリの両方が拒否された場合は、
+/// 解決した内容を両方に由来するものとして拒否する。リポジトリの拒否だけを解除
+/// しても、タグの拒否が続く間は返さない。
+#[tokio::test]
+async fn content_resolved_while_tag_and_repository_are_denied_keeps_both_sources() {
+    for refresh in [false, true] {
+        let mut upstream = GatedUpstream::start().await;
+        let (old, new) = (image("c-old", "l-old"), image("c-new", "l-new"));
+        let dir = tempfile::tempdir().unwrap();
+        let config = RoutingConfig {
+            upstreams: vec![Upstream::new("docker.io", upstream.uri.clone())],
+            probe_timeout: Duration::from_secs(5),
+            ..Default::default()
+        };
+        let state =
+            Arc::new(AppState::new(config, dir.path()).with_tag_manifest_ttl(Duration::ZERO));
+        let client = build_router_shared(state.clone());
+        let admin = build_admin_router(state, TOKEN);
+        upstream.set(REPO, "1.27", &old.manifest, false);
+        assert_eq!(
+            get_status(&client, &tag_uri(REPO, "1.27")).await,
+            StatusCode::OK
+        );
+
+        upstream.set(REPO, "1.27", &new.manifest, true);
+        let in_flight = {
+            let client = client.clone();
+            tokio::spawn(async move {
+                if refresh {
+                    let body = serde_json::json!(
+                        {"upstream": "docker.io", "repository": REPO, "tag": "1.27"}
+                    );
+                    send(&client, "POST", "/api/refresh", None, Some(body))
+                        .await
+                        .0
+                } else {
+                    get_status(&client, &tag_uri(REPO, "1.27")).await
+                }
+            })
+        };
+        upstream.arrived.recv().await.unwrap();
+        assert_eq!(
+            deny_tag(&admin, &format!("{REPO}:1.27"), false).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(deny_repository(&admin, REPO, false).await.0, StatusCode::OK);
+        upstream.release.add_permits(1);
+        assert_eq!(in_flight.await.unwrap(), StatusCode::FORBIDDEN, "{refresh}");
+
+        assert_eq!(
+            lift(&admin, "repository", REPO).await.0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            get_status(&client, &alias_manifest(&new.manifest_digest)).await,
+            StatusCode::FORBIDDEN,
+            "{refresh}"
+        );
+        // タグも解除すると外れる
+        assert_eq!(
+            lift(&admin, "tag", &format!("{REPO}:1.27")).await.0,
+            StatusCode::NO_CONTENT
+        );
+        assert!(denylist(&admin).await.is_empty(), "{refresh}");
+    }
+}
+
+/// REQ-0093: 拒否を確定した後の書き込みに失敗した場合は、失敗と応答しつつ、登録
+/// されていることを機械で読める形で示す。何も登録しない失敗には、その印を付けない。
+#[tokio::test]
+async fn a_partly_saved_repository_denial_says_it_is_registered() {
+    let server = MockServer::start().await;
+    register_anonymous_v2(&server).await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = RoutingConfig {
+        upstreams: vec![Upstream::new("docker.io", server.uri())],
+        probe_timeout: Duration::from_secs(5),
+        ..Default::default()
+    };
+    let state =
+        Arc::new(AppState::new(config, dir.path()).with_second_denial_write_failure_for_test());
+    let client = build_router_shared(state.clone());
+    let admin = build_admin_router(state, TOKEN);
+
+    let (status, body) = deny_repository(&admin, "Not A Name", false).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body.get("registered").is_none(), "{body}");
+
+    let (status, body) = deny_repository(&admin, REPO, false).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(body["registered"], true, "{body}");
+    assert_eq!(
+        get_status(&client, &tag_uri(REPO, "latest")).await,
+        StatusCode::FORBIDDEN
+    );
+}
+
+/// REQ-0093: 導出が揃っていれば、起動時に拒否リストへ書き込まない。
+#[tokio::test]
+async fn unchanged_startup_does_not_write_the_denylist() {
+    let server = MockServer::start().await;
+    register_anonymous_v2(&server).await;
+    let img = image("c", "l");
+    publish(&server, REPO, "1.27", &img).await;
+    publish(&server, "library/other", "x", &img).await;
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let state = new_state(dir.path(), &server.uri());
+        let client = build_router_shared(state.clone());
+        let admin = build_admin_router(state.clone(), TOKEN);
+        cache_image(&client, REPO, "1.27", &img).await;
+        cache_image(&client, "library/other", "x", &img).await;
+        for repository in [REPO, "library/other"] {
+            assert_eq!(
+                deny_repository(&admin, repository, false).await.0,
+                StatusCode::OK
+            );
+        }
+        state.flush_pending().await.unwrap();
+    }
+    let state = new_state(dir.path(), &server.uri());
+    state.derive_repository_denials().await.unwrap();
+    assert_eq!(state.deny_write_count_for_test(), 0);
+}
+
+/// 一度だけ、`repository` の拒否を解除して「config と層も止める」なしで登録し直す
+/// フックを持つ状態を作る。`armed` を立てた後の最初の節目で動く。
+struct Reregistration {
+    armed: Arc<std::sync::atomic::AtomicBool>,
+    client: axum::Router,
+    admin: axum::Router,
+    _dir: TempDir,
+}
+
+fn reregistering_apps(upstream_uri: &str) -> Reregistration {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let config = RoutingConfig {
+        upstreams: vec![Upstream::new("docker.io", upstream_uri.to_string())],
+        probe_timeout: Duration::from_secs(5),
+        ..Default::default()
+    };
+    let armed = Arc::new(AtomicBool::new(false));
+    let admin_slot: Arc<std::sync::OnceLock<axum::Router>> = Default::default();
+    let (flag, slot) = (armed.clone(), admin_slot.clone());
+    let state = Arc::new(
+        AppState::new(config, dir.path()).with_repository_denial_hook_for_test(Arc::new(
+            move || {
+                let run = flag.swap(false, Ordering::SeqCst);
+                let admin = slot.get().unwrap().clone();
+                Box::pin(async move {
+                    if run {
+                        assert_eq!(
+                            lift(&admin, "repository", REPO).await.0,
+                            StatusCode::NO_CONTENT
+                        );
+                        assert_eq!(deny_repository(&admin, REPO, false).await.0, StatusCode::OK);
+                    }
+                })
+            },
+        )),
+    );
+    let client = build_router_shared(state.clone());
+    let admin = build_admin_router(state, TOKEN);
+    admin_slot.set(admin.clone()).unwrap();
+    Reregistration {
+        armed,
+        client,
+        admin,
+        _dir: dir,
+    }
+}
+
+async fn assert_layers_served_and_manifest_denied(apps: &Reregistration, img: &Image) {
+    assert_eq!(
+        get_status(&apps.client, &alias_manifest(&img.manifest_digest)).await,
+        StatusCode::FORBIDDEN
+    );
+    for digest in [&img.config_digest, &img.layer_digest] {
+        assert_eq!(
+            get_status(&apps.client, &alias_blob(digest)).await,
+            StatusCode::OK,
+            "指定の無い登録に config・層が加わった: {digest}"
+        );
+    }
+}
+
+/// REQ-0093: 内容を導出している間に、指定を外して登録し直された場合、先の導出の
+/// config・層は加えない。登録の操作の途中でも、取得が解決した内容を加える途中でも
+/// 同じ。マニフェストは加える。
+#[tokio::test]
+async fn layers_from_an_outdated_derivation_are_not_added() {
+    use std::sync::atomic::Ordering;
+    // 登録の操作の途中
+    let server = MockServer::start().await;
+    register_anonymous_v2(&server).await;
+    let img = image("c", "l");
+    publish(&server, REPO, "1.27", &img).await;
+    register_blob(&server, ALIAS, &img.config_digest, &img.config).await;
+    register_blob(&server, ALIAS, &img.layer_digest, &img.layer).await;
+    let apps = reregistering_apps(&server.uri());
+    cache_image(&apps.client, REPO, "1.27", &img).await;
+    assert_eq!(
+        deny_repository(&apps.admin, REPO, true).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        lift(&apps.admin, "repository", REPO).await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        deny_repository(&apps.admin, REPO, true).await.0,
+        StatusCode::OK
+    );
+    apps.armed.store(true, Ordering::SeqCst);
+    assert_eq!(
+        deny_repository(&apps.admin, REPO, false).await.0,
+        StatusCode::OK
+    );
+    assert_layers_served_and_manifest_denied(&apps, &img).await;
+
+    // 取得が解決した内容を加える途中
+    let mut upstream = GatedUpstream::start().await;
+    let img = image("c-new", "l-new");
+    upstream.set(REPO, "1.27", &img.manifest, true);
+    let apps = reregistering_apps(&upstream.uri);
+    let in_flight = {
+        let client = apps.client.clone();
+        tokio::spawn(async move { get_status(&client, &tag_uri(REPO, "1.27")).await })
+    };
+    upstream.arrived.recv().await.unwrap();
+    assert_eq!(
+        deny_repository(&apps.admin, REPO, true).await.0,
+        StatusCode::OK
+    );
+    apps.armed.store(true, Ordering::SeqCst);
+    upstream.release.add_permits(1);
+    assert_eq!(in_flight.await.unwrap(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        get_status(&apps.client, &alias_manifest(&img.manifest_digest)).await,
+        StatusCode::FORBIDDEN
+    );
+    for digest in [&img.config_digest, &img.layer_digest] {
+        // 上流に無いので、拒否されていなければ 403 以外になる
+        assert_ne!(
+            get_status(&apps.client, &alias_blob(digest)).await,
+            StatusCode::FORBIDDEN,
+            "指定の無い登録に config・層が加わった: {digest}"
+        );
+    }
 }

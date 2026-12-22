@@ -350,9 +350,10 @@ pub(crate) async fn post_refresh(
             // REQ-0093: 取り直している間にリポジトリが拒否されたら、解決した内容を
             // 拒否に加える。取得の記録からここまで `await` を挟まないこと。
             if state.deny().is_repository_denied(&request.repository) {
-                crate::server::deny_repository_resolved(
+                crate::server::deny_resolved(
                     &state,
                     &request.repository,
+                    &request.tag,
                     &response.digest,
                 )
                 .await;
@@ -384,13 +385,7 @@ pub(crate) async fn post_refresh(
                 )
                 .await;
             if matches!(recorded, Ok(false)) {
-                crate::server::deny_repository_resolved(
-                    &state,
-                    &request.repository,
-                    &response.digest,
-                )
-                .await;
-                crate::server::deny_resolved_digest(
+                crate::server::deny_resolved(
                     &state,
                     &request.repository,
                     &request.tag,

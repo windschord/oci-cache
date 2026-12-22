@@ -218,6 +218,8 @@ enum AddError {
     DeriveFailed,
     /// リポジトリの拒否は有効にしたが、導出し切れなかったタグがある。
     Incomplete(Vec<String>),
+    /// リポジトリの拒否は確定したが、続きを保存できなかった。
+    PartlySaved(DenyError),
     Internal,
 }
 
@@ -237,12 +239,17 @@ impl AddError {
                 // 応答が長くなりすぎないよう、並べるタグは一部にする（全件はログに残る）。
                 let shown = tags.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
                 tracing::error!(tags = %tags.join(", "), "リポジトリの拒否で導出し切れないタグがあります");
-                error_json(
-                    StatusCode::INTERNAL_SERVER_ERROR,
+                registered_error_json(
                     &format!(
                         "リポジトリの拒否は登録しました。ただし内容を読めないものがあり（{shown}、計 {} 件）、別の名前とダイジェストでの取得を止め切れていない可能性があります。該当のダイジェストを直接登録するか、解除して取り直してから登録し直してください",
                         tags.len()
                     ),
+                )
+            }
+            AddError::PartlySaved(err) => {
+                tracing::error!(error = %err, "リポジトリの拒否は登録しましたが、続きを保存できませんでした");
+                registered_error_json(
+                    "リポジトリの拒否は登録しました。ただし登録の間に増えた分を保存できず、別の名前とダイジェストでの取得を止め切れていない可能性があります。同じ登録をやり直してください",
                 )
             }
             AddError::Internal => error_json(StatusCode::INTERNAL_SERVER_ERROR, "内部エラー"),
@@ -260,6 +267,7 @@ async fn add_repository(
         .map_err(|err| match err {
             RepositoryDenyError::Deny(err) => AddError::Deny(err),
             RepositoryDenyError::Incomplete(tags) => AddError::Incomplete(tags),
+            RepositoryDenyError::PartlySaved(err) => AddError::PartlySaved(err),
             RepositoryDenyError::Internal => AddError::Internal,
         })
 }
@@ -450,6 +458,16 @@ fn deny_error_response(err: DenyError) -> Response {
             )
         }
     }
+}
+
+/// 失敗だが、拒否は登録されていることを示す応答（`registered`）。呼び出し側が、
+/// 何も登録されなかった失敗と区別できるようにする。
+fn registered_error_json(message: &str) -> Response {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(serde_json::json!({ "error": message, "registered": true })),
+    )
+        .into_response()
 }
 
 fn error_json(status: StatusCode, message: &str) -> Response {

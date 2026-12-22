@@ -936,38 +936,47 @@ impl Layout {
         Ok(Some(contents))
     }
 
-    /// `repositories` の記録済みのタグが指すマニフェスト（REQ-0093）。全上流の
+    /// `repositories` の記録済みのタグが指すマニフェスト（REQ-0093）。
+    pub async fn repository_roots(
+        &self,
+        repositories: &[&str],
+    ) -> Result<Vec<TagRoot>, BlobFetchError> {
+        Ok(self
+            .recorded_roots()
+            .await?
+            .into_iter()
+            .filter(|(repository, _)| repositories.contains(&repository.as_str()))
+            .map(|(_, root)| root)
+            .collect())
+    }
+
+    /// 記録済みの全タグが指すマニフェストを、リポジトリ参照と組で返す。全上流の
     /// タグ索引と、タグの再検証状態の両方を見る（応答の途中で打ち切られた取得は、
     /// 再検証状態にだけ残ることがある）。
     ///
     /// タグ索引の排他は、一覧を読む間だけ持つ。判定を終えて書き込み中の記録を
     /// 読み落とさないためで、マニフェストの内容は排他の外で読む。
-    pub async fn repository_roots(
-        &self,
-        repositories: &[&str],
-    ) -> Result<Vec<TagRoot>, BlobFetchError> {
+    pub async fn recorded_roots(&self) -> Result<Vec<(String, TagRoot)>, BlobFetchError> {
         let mut roots = Vec::new();
         {
             let _guard = self.tag_write_lock.lock().await;
             for entry in self.catalog().await? {
-                if repositories.contains(&entry.repository.as_str()) {
-                    roots.push(TagRoot {
-                        label: format!("{}:{}", entry.repository, entry.tag),
-                        digest: entry.digest,
-                        indexed: true,
-                    });
-                }
+                let root = TagRoot {
+                    label: format!("{}:{}", entry.repository, entry.tag),
+                    digest: entry.digest,
+                    indexed: true,
+                };
+                roots.push((entry.repository, root));
             }
         }
         if let Some(records) = &self.tag_state_records {
             for state in records.tag_states() {
-                if repositories.contains(&state.repository.as_str()) {
-                    roots.push(TagRoot {
-                        label: format!("{}:{}", state.repository, state.tag),
-                        digest: state.digest,
-                        indexed: false,
-                    });
-                }
+                let root = TagRoot {
+                    label: format!("{}:{}", state.repository, state.tag),
+                    digest: state.digest,
+                    indexed: false,
+                };
+                roots.push((state.repository, root));
             }
         }
         Ok(roots)

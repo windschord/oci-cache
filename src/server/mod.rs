@@ -40,7 +40,7 @@ mod repository_denial;
 mod tls;
 
 pub use admin::{build_admin_router, build_admin_router_with_sources};
-pub(crate) use repository_denial::deny_resolved as deny_repository_resolved;
+pub(crate) use repository_denial::deny_resolved;
 pub use repository_denial::RepositoryDenialHook;
 pub use tls::{serve, serve_tls_on, serve_with_limits, ListenerLimits};
 
@@ -83,6 +83,7 @@ pub struct AppState {
     refresh_gate: RefreshGate,
     prometheus_handle: PrometheusHandle,
     root: PathBuf,
+    fail_second_denial_write: bool,
     repository_denial_hook: Option<RepositoryDenialHook>,
 }
 
@@ -157,6 +158,7 @@ impl AppState {
             prometheus_handle: crate::ui::prometheus_handle(),
             root,
             repository_denial_hook: None,
+            fail_second_denial_write: false,
         })
     }
 
@@ -225,6 +227,27 @@ impl AppState {
     pub fn with_repository_denial_hook_for_test(mut self, hook: RepositoryDenialHook) -> Self {
         self.repository_denial_hook = Some(hook);
         self
+    }
+
+    /// リポジトリの拒否の登録で、2 回目の書き込みを失敗させる（テスト用）。
+    #[doc(hidden)]
+    pub fn with_second_denial_write_failure_for_test(mut self) -> Self {
+        self.fail_second_denial_write = true;
+        self
+    }
+
+    pub(crate) fn check_second_write_failure(&self) -> Result<(), crate::storage::DenyError> {
+        if self.fail_second_denial_write {
+            let err = std::io::Error::other("テスト用の書き込み失敗");
+            return Err(redb::Error::Io(err).into());
+        }
+        Ok(())
+    }
+
+    /// 拒否リストの、開いた後の書き込みの回数（テスト用）。
+    #[doc(hidden)]
+    pub fn deny_write_count_for_test(&self) -> u64 {
+        self.deny.write_count_for_test()
     }
 
     pub(crate) fn repository_denial_hook(&self) -> Option<&RepositoryDenialHook> {
@@ -670,8 +693,8 @@ async fn manifest_response(
     // REQ-0093: 取得している間にリポジトリが拒否されたら返さない。タグで解決した
     // 内容は拒否に加える。取得の記録からここまで `await` を挟まないこと。
     if state.deny.is_repository_denied(repository) {
-        if let ManifestReference::Tag(_) = reference {
-            repository_denial::deny_resolved(state, repository, &response.digest).await;
+        if let ManifestReference::Tag(tag) = reference {
+            repository_denial::deny_resolved(state, repository, tag, &response.digest).await;
         }
         return denied_response();
     }
@@ -697,8 +720,7 @@ async fn manifest_response(
             })
             .await;
         if matches!(recorded, Ok(false)) {
-            repository_denial::deny_resolved(state, repository, &response.digest).await;
-            deny_resolved_digest(state, repository, tag, &response.digest).await;
+            repository_denial::deny_resolved(state, repository, tag, &response.digest).await;
             return denied_response();
         }
     }
@@ -816,28 +838,6 @@ fn split_v2_path(rest: &str) -> Option<(&str, &str, &str)> {
         return None;
     }
     Some((repository, verb, reference))
-}
-
-/// 取得している間に拒否されたタグが解決した内容のダイジェストを、そのタグの拒否に
-/// 加える。登録の前に取得を始めた要求が、登録が導出した内容とは別の（新しい）内容を
-/// 解決した場合に、その内容が別の名前とダイジェストで取得されないようにする。
-pub(crate) async fn deny_resolved_digest(
-    state: &Arc<AppState>,
-    repository: &str,
-    tag: &str,
-    digest: &str,
-) {
-    let state = state.clone();
-    let (repository, tag, digest) = (repository.to_string(), tag.to_string(), digest.to_string());
-    let result = tokio::task::spawn_blocking(move || {
-        state
-            .deny
-            .extend_tag(&repository, &tag, std::slice::from_ref(&digest))
-    })
-    .await;
-    if !matches!(result, Ok(Ok(_))) {
-        tracing::error!("拒否されたタグが解決した内容を拒否へ加えられませんでした");
-    }
 }
 
 /// REQ-0093: 拒否リストに該当する要求への応答。OCI Distribution

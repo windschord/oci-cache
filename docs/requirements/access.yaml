@@ -34,7 +34,7 @@ requirements:
     depends_on: [REQ-0010, REQ-0012]
     terms: [拒否リスト, ダイジェスト]
     tags: [security, cache]
-    design_refs: [https://github.com/windschord/oci-cache/pull/24, https://github.com/windschord/oci-cache/pull/34]
+    design_refs: [https://github.com/windschord/oci-cache/pull/24, https://github.com/windschord/oci-cache/pull/34, https://github.com/windschord/oci-cache/pull/63]
     rationale:
       why: REQ-0010 / 0012 は保存済みの内容を上流レジストリへ問い合わせずに返すため、保存後に非公開化された内容や、セキュリティ上の理由で配信が不適切になった内容が保持期限まで配信され続ける。運用者が保持期限を待たずに配信を止める手段がなければ、US-007 が避けようとする、上流レジストリのアクセス制御を迂回する経路が残る。状態番号を要求文に書かなければ 404 や 410 も適合してしまい、止めた理由が利用者へ伝わらない。内容はダイジェスト単位で全リポジトリが共有するため、リポジトリ参照の照合だけでは、拒否したリポジトリの内容が別のリポジトリ参照の要求に返る。そこでタグの拒否（REQ-0070）と同じく、タグから辿れるダイジェストを拒否する。ダイジェストの拒否はどのリポジトリ参照を経由する要求にも及ぶので、同じ内容を持つ別のリポジトリ（ミラーなど）の取得も止まる。導出し切れない時に登録全体を取りやめると、保存内容の状態次第でリポジトリの停止そのものができなくなるため、止められる分は止めたうえで失敗を知らせる
       source: 2026-12-14 運用者の指示（Issue 15）。2026-12-21 運用者の承認（セキュリティ監査の対応、Issue 48）
@@ -91,6 +91,16 @@ requirements:
         ref: tests/platform.rs::startup_completes_repository_denials_registered_without_derived_digests
       - kind: e2e
         ref: e2e/tests/admin.spec.js::リポジトリを直接登録すると、別の名前とダイジェストでも取得できず、config と層も選べる
+      - kind: server-test
+        ref: tests/access.rs::content_resolved_while_tag_and_repository_are_denied_keeps_both_sources
+      - kind: server-test
+        ref: tests/access.rs::a_partly_saved_repository_denial_says_it_is_registered
+      - kind: server-test
+        ref: tests/access.rs::unchanged_startup_does_not_write_the_denylist
+      - kind: server-test
+        ref: tests/access.rs::layers_from_an_outdated_derivation_are_not_added
+      - kind: e2e
+        ref: e2e/tests/admin.spec.js::登録済みだが失敗と応答された時は、登録されていることを示す
 
   - id: REQ-0061
     title: 拒否の即時反映

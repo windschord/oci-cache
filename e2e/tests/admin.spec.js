@@ -252,3 +252,21 @@ test("リポジトリを直接登録すると、別の名前とダイジェス�
   expect(await status(manifestUrl(alias, image.manifestDigest))).toBe(200);
   expect(await status(blobUrl(alias, image.layerDigest))).toBe(200);
 });
+
+test("登録済みだが失敗と応答された時は、登録されていることを示す", async ({ page }) => {
+  const repo = uniqueRepo("e2e-partly/app");
+  await warm(repo, "v1");
+  await openAdmin(page, repo);
+  await page.route("**/admin/api/denylist", async (route) => {
+    if (route.request().method() !== "POST") return route.continue();
+    await route.fulfill({ status: 500, json: { error: "一部を保存できません", registered: true } });
+  });
+
+  await page.getByText("リポジトリ参照・ダイジェストを直接登録").click();
+  await page.locator('[data-role="denylist-kind"]').selectOption("repository");
+  await page.locator('[data-role="denylist-value"]').fill(repo);
+  await page.getByRole("button", { name: "拒否リストへ登録" }).click();
+  const message = page.locator('[data-role="admin-message"]');
+  await expect(message).toContainText("拒否リストには登録されています");
+  await expect(message).toContainText("一部を保存できません");
+});

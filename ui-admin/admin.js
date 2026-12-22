@@ -46,12 +46,17 @@ async function api(method, url, body) {
   }
   if (!response.ok) {
     let detail = "";
+    let registered = false;
     try {
-      detail = (await response.json()).error || "";
+      const failure = await response.json();
+      detail = failure.error || "";
+      registered = failure.registered === true;
     } catch (_) {
       // 本文が JSON でなければ状態番号だけを示す
     }
-    throw new Error(detail || `失敗しました（HTTP ${response.status}）`);
+    const error = new Error(detail || `失敗しました（HTTP ${response.status}）`);
+    error.registered = registered;
+    throw error;
   }
   return response;
 }
@@ -214,7 +219,9 @@ form.addEventListener("submit", async (event) => {
     reasonInput.value = "";
     layersInput.checked = false;
   } catch (err) {
-    const failure = err.message;
+    const failure = err.registered
+      ? `拒否リストには登録されています（この時点から配信されません）。ただし次の問題があります: ${err.message}`
+      : err.message;
     // リポジトリの拒否は、導出し切れず失敗と応答しても登録されていることがある
     // ので、一覧を更新してから理由を示す。
     await reload();
