@@ -87,9 +87,10 @@
           <summary>リポジトリ参照・ダイジェストを直接登録</summary>
           <form data-role="denylist-form">
             <p class="note">
-              リポジトリ参照の拒否は、そのパスでの要求を止めます。同じ内容を別の名前とダイジェストで
-              取得する経路は止まりません。イメージのタグを選んで拒否すると、マニフェストを別の名前で取得する経路は止まります。
-              blob（config と層）を別の名前で取得する経路も止めるには、「config と層も止める」を選んでください。
+              リポジトリ参照の拒否は、そのパスでの要求と、そのリポジトリのキャッシュ済みのタグから辿れる
+              マニフェストの取得（別の名前やダイジェスト指定を含む）を止めます。blob（config と層）を別の名前で
+              取得する経路も止めるには、「config と層も止める」を選んでください。ダイジェストの拒否は、
+              指定した 1 件だけを止めます。
             </p>
             <label>
               種類
@@ -101,6 +102,10 @@
             <label>
               対象
               <input type="text" data-role="denylist-value" required size="70" />
+            </label>
+            <label data-role="denylist-layers-label">
+              <input type="checkbox" data-role="denylist-include-layers" />
+              config と層も止める（リポジトリ参照の場合）
             </label>
             <label>
               理由（任意）

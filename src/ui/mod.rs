@@ -318,7 +318,7 @@ pub(crate) async fn post_refresh(
     {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    // REQ-0060: 拒否リストに登録されたリポジトリ参照は、上流から取り直して
+    // REQ-0093: 拒否リストに登録されたリポジトリ参照は、上流から取り直して
     // 保存することもさせない（認証のない経路から、止めた対象の再取得と
     // 上流への問い合わせを起こせてしまうため）。
     if state.deny().is_repository_denied(&request.repository)
@@ -347,9 +347,36 @@ pub(crate) async fn post_refresh(
         .await
     {
         Ok(response) => {
-            // REQ-0060: 取り直した結果が拒否ダイジェストを指すなら、カタログへ
+            // REQ-0093: 取り直している間にリポジトリが拒否されたら、解決した内容を
+            // 拒否に加える。取得の記録からここまで `await` を挟まないこと。
+            if state.deny().is_repository_denied(&request.repository) {
+                crate::server::deny_resolved(
+                    &state,
+                    &request.repository,
+                    &request.tag,
+                    &response.digest,
+                )
+                .await;
+                return crate::server::denied_response();
+            }
+            // REQ-0093: 取り直した結果が拒否ダイジェストを指すなら、カタログへ
             // 記録せず、ダイジェストも返さない。
             if state.deny().is_digest_denied(&response.digest) {
+                // 取り直している間にタグが拒否された場合は、由来を記録する
+                // （`crate::server` の取得経路と同じ理由）。
+                if state.deny().needs_tag_source(
+                    &request.repository,
+                    &request.tag,
+                    &response.digest,
+                ) {
+                    crate::server::deny_resolved(
+                        &state,
+                        &request.repository,
+                        &request.tag,
+                        &response.digest,
+                    )
+                    .await;
+                }
                 return crate::server::denied_response();
             }
             // カタログに反映する。保存自体は force_refresh が既に行って
@@ -368,11 +395,12 @@ pub(crate) async fn post_refresh(
                         state
                             .deny()
                             .is_tag_denied(&request.repository, &request.tag)
+                            || state.deny().is_repository_denied(&request.repository)
                     },
                 )
                 .await;
             if matches!(recorded, Ok(false)) {
-                crate::server::deny_resolved_digest(
+                crate::server::deny_resolved(
                     &state,
                     &request.repository,
                     &request.tag,

@@ -6,7 +6,7 @@ requirements:
     title: 拒否リストに登録された対象の非配信
     statement: 拒否リストに登録されたリポジトリ参照またはダイジェストに該当する取得要求を受けた時、システムは保存済みの内容が保持期限内であっても内容を返さず、HTTP 403 Forbidden を返さなければならない。タグ参照が拒否リストに登録されたダイジェストのマニフェストを指す場合も該当とする
     type: functional
-    status: active
+    status: superseded
     priority: must
     stories: [US-007]
     depends_on: [REQ-0010, REQ-0012]
@@ -17,10 +17,33 @@ requirements:
       why: REQ-0010 / 0012 は保存済みの内容を上流レジストリへ問い合わせずに返すため、保存後に非公開化された内容や、セキュリティ上の理由で配信が不適切になった内容が保持期限まで配信され続ける。運用者が保持期限を待たずに配信を止める手段がなければ、US-007 が避けようとする、上流レジストリのアクセス制御を迂回する経路が残る。状態番号を要求文に書かなければ 404 や 410 も適合してしまい、止めた理由が利用者へ伝わらない
       source: 2026-12-14 運用者の指示（Issue 15）。保持期限までは返してよいが、不適切な場合は即時に返さない手段が欲しいという方針
       decided_at: 2026-12-14
+      retired_why: リポジトリ参照の照合だけでは、拒否したリポジトリの内容がダイジェストを共有する別のリポジトリ参照の要求に返るため、タグから辿れる内容の拒否を含む REQ-0093 へ置き換えた
       alternatives_rejected:
         - 保持期限を短くするだけの方式（即時ではないため）
         - ディスク上の実体を運用者が手で消す方式（索引との整合が崩れる）
         - 全体の配信を止める緊急停止（粒度が粗く、無関係なイメージも止まる）
+
+  - id: REQ-0093
+    title: 拒否リストに登録された対象と、拒否したリポジトリの内容の非配信
+    statement: 拒否リストに登録されたリポジトリ参照またはダイジェストに該当する取得要求を受けた時、システムは保存済みの内容が保持期限内であっても内容を返さず、HTTP 403 Forbidden を返さなければならない。タグ参照が拒否リストに登録されたダイジェストのマニフェストを指す場合も該当とする。運用者がリポジトリ参照を拒否リストへ登録した時、システムは上流を問わず、そのリポジトリの記録済みのタグから辿れるマニフェスト（マニフェストリストの場合は子のマニフェストを含む）のダイジェストも、そのリポジトリに由来するものとして拒否しなければならない。拒否している間にそのリポジトリのタグが新たに記録された場合と、指す先が変わった場合も同様とする。config と層（layer）のダイジェストは、運用者が指定した場合に限って拒否しなければならない。リポジトリ参照とその時点で導出したダイジェストは 1 回の書き込みで登録し、再起動後も保持しなければならない。導出を持たない登録は、配信を始める前に導出しなければならない。リポジトリの拒否を解除した時は、そのリポジトリだけに由来する拒否もまとめて解除し、運用者の直接登録や他のタグ・リポジトリの拒否でも拒否されているダイジェストは拒否を続けなければならない。由来するだけのダイジェストを単独で解除する操作は受け付けてはならない。内容を読めず導出し切れない場合は、リポジトリ参照と導出できた分の拒否を有効にしたうえで、登録の操作に成功と応答してはならない
+    type: functional
+    status: active
+    priority: must
+    stories: [US-007]
+    supersedes: [REQ-0060]
+    depends_on: [REQ-0010, REQ-0012]
+    terms: [拒否リスト, ダイジェスト]
+    tags: [security, cache]
+    design_refs: [https://github.com/windschord/oci-cache/pull/24, https://github.com/windschord/oci-cache/pull/34, https://github.com/windschord/oci-cache/pull/63]
+    rationale:
+      why: REQ-0010 / 0012 は保存済みの内容を上流レジストリへ問い合わせずに返すため、保存後に非公開化された内容や、セキュリティ上の理由で配信が不適切になった内容が保持期限まで配信され続ける。運用者が保持期限を待たずに配信を止める手段がなければ、US-007 が避けようとする、上流レジストリのアクセス制御を迂回する経路が残る。状態番号を要求文に書かなければ 404 や 410 も適合してしまい、止めた理由が利用者へ伝わらない。内容はダイジェスト単位で全リポジトリが共有するため、リポジトリ参照の照合だけでは、拒否したリポジトリの内容が別のリポジトリ参照の要求に返る。そこでタグの拒否（REQ-0070）と同じく、タグから辿れるダイジェストを拒否する。ダイジェストの拒否はどのリポジトリ参照を経由する要求にも及ぶので、同じ内容を持つ別のリポジトリ（ミラーなど）の取得も止まる。導出し切れない時に登録全体を取りやめると、保存内容の状態次第でリポジトリの停止そのものができなくなるため、止められる分は止めたうえで失敗を知らせる
+      source: 2026-12-14 運用者の指示（Issue 15）。2026-12-21 運用者の承認（セキュリティ監査の対応、Issue 48）
+      decided_at: 2026-12-21
+      alternatives_rejected:
+        - 保持期限を短くするだけの方式（即時ではないため）
+        - ディスク上の実体を運用者が手で消す方式（索引との整合が崩れる）
+        - 全体の配信を止める緊急停止（粒度が粗く、無関係なイメージも止まる）
+        - ダイジェストとリポジトリの対応を記録し、他のリポジトリ参照からの要求を断る方式（同じ内容をミラーなど別のリポジトリから取得する正当な要求まで止まる）
     verification:
       - kind: server-test
         ref: tests/access.rs::denied_repository_is_not_served_even_when_cached
@@ -38,6 +61,56 @@ requirements:
         ref: tests/access.rs::single_element_repository_is_denied_as_library_path
       - kind: server-test
         ref: tests/access.rs::dot_segments_are_rejected_when_registering
+      - kind: server-test
+        ref: tests/access.rs::denying_a_repository_also_denies_the_manifests_of_its_tags
+      - kind: server-test
+        ref: tests/access.rs::repository_denial_covers_image_index_children
+      - kind: server-test
+        ref: tests/access.rs::repository_denial_denies_layers_only_when_requested
+      - kind: server-test
+        ref: tests/access.rs::repository_denial_covers_every_upstream_and_the_short_name
+      - kind: server-test
+        ref: tests/access.rs::lifting_a_repository_denial_keeps_digests_denied_by_other_entries
+      - kind: server-test
+        ref: tests/access.rs::repository_denial_and_derived_digests_survive_restart
+      - kind: server-test
+        ref: tests/access.rs::repository_denial_without_derived_digests_is_completed_on_startup
+      - kind: server-test
+        ref: tests/access.rs::repository_denial_covers_content_recorded_only_for_revalidation
+      - kind: server-test
+        ref: tests/access.rs::repository_denied_while_a_fetch_is_in_flight_denies_what_it_resolved
+      - kind: server-test
+        ref: tests/access.rs::repository_denied_during_a_refresh_denies_what_it_resolved
+      - kind: server-test
+        ref: tests/access.rs::tag_recorded_while_a_repository_is_being_denied_is_included
+      - kind: server-test
+        ref: tests/access.rs::repository_denial_with_an_unreadable_manifest_is_not_reported_as_success
+      - kind: server-test
+        ref: tests/access.rs::admin_ui_offers_layers_for_a_repository_denial
+      - kind: server-test
+        ref: tests/platform.rs::startup_completes_repository_denials_registered_without_derived_digests
+      - kind: e2e
+        ref: e2e/tests/admin.spec.js::リポジトリを直接登録すると、別の名前とダイジェストでも取得できず、config と層も選べる
+      - kind: server-test
+        ref: tests/access.rs::content_resolved_while_tag_and_repository_are_denied_keeps_both_sources
+      - kind: server-test
+        ref: tests/access.rs::a_partly_saved_repository_denial_says_it_is_registered
+      - kind: server-test
+        ref: tests/access.rs::a_panicked_second_write_still_says_the_repository_is_registered
+      - kind: server-test
+        ref: tests/access.rs::tag_denial_keeps_content_that_was_already_denied_when_resolved
+      - kind: server-test
+        ref: tests/access.rs::repeated_requests_for_a_denied_digest_do_not_write_the_denylist
+      - kind: server-test
+        ref: tests/access.rs::unchanged_startup_does_not_write_the_denylist
+      - kind: server-test
+        ref: tests/access.rs::layers_from_an_outdated_derivation_are_not_added
+      - kind: e2e
+        ref: e2e/tests/admin.spec.js::登録済みだが失敗と応答された時は、登録されていることを示す
+      - kind: server-test
+        ref: tests/access.rs::startup_derives_from_readable_records_when_a_tag_index_is_broken
+      - kind: server-test
+        ref: tests/access.rs::repository_denial_covers_readable_upstreams_when_a_tag_index_is_broken
 
   - id: REQ-0061
     title: 拒否の即時反映
@@ -46,7 +119,7 @@ requirements:
     status: active
     priority: must
     stories: [US-007]
-    depends_on: [REQ-0060]
+    depends_on: [REQ-0093]
     terms: [拒否リスト]
     tags: [security]
     design_refs: [https://github.com/windschord/oci-cache/pull/24]
@@ -65,7 +138,7 @@ requirements:
     status: active
     priority: must
     stories: [US-007]
-    depends_on: [REQ-0060]
+    depends_on: [REQ-0093]
     terms: [拒否リスト]
     tags: [security, storage]
     design_refs: [https://github.com/windschord/oci-cache/pull/24]
@@ -207,7 +280,7 @@ requirements:
     status: active
     priority: must
     stories: [US-007]
-    depends_on: [REQ-0060]
+    depends_on: [REQ-0093]
     terms: [拒否リスト]
     tags: [security, ui]
     design_refs: [https://github.com/windschord/oci-cache/pull/25, https://github.com/windschord/oci-cache/pull/34]
@@ -276,6 +349,16 @@ requirements:
         ref: e2e/tests/admin.spec.js::タグを選んで止める（既定では config と層は止めない）
       - kind: e2e
         ref: e2e/tests/admin.spec.js::登録中に理由欄が空になっても、2 タグ目に理由が引き継がれる
+      - kind: server-test
+        ref: tests/access.rs::tag_denial_derives_content_the_tag_already_resolved_to
+      - kind: server-test
+        ref: tests/access.rs::a_tag_known_only_to_revalidation_can_be_denied
+      - kind: server-test
+        ref: tests/access.rs::tag_denial_covers_content_resolved_before_it_was_committed
+      - kind: server-test
+        ref: tests/access.rs::a_partly_saved_tag_denial_says_it_is_registered
+      - kind: server-test
+        ref: tests/access.rs::tag_denied_while_an_image_index_is_in_flight_denies_its_children
 
   - id: REQ-0071
     title: config と層の拒否は運用者が選んだ時だけ
@@ -301,6 +384,10 @@ requirements:
         ref: e2e/tests/admin.spec.js::タグを選んで止める（既定では config と層は止めない）
       - kind: e2e
         ref: e2e/tests/admin.spec.js::「config と層も止める」を選ぶと層の取得も 403 になる
+      - kind: server-test
+        ref: tests/access.rs::tag_denied_while_an_image_index_is_in_flight_denies_its_children
+      - kind: server-test
+        ref: tests/access.rs::tag_denial_derives_content_the_tag_already_resolved_to
 
   - id: REQ-0072
     title: タグの拒否の解除
@@ -330,6 +417,10 @@ requirements:
         ref: e2e/tests/admin.spec.js::タグに由来するだけのダイジェストは一覧に出ない
       - kind: e2e
         ref: e2e/tests/admin.spec.js::直接登録したダイジェストの解除では、タグ由来の拒否が続くことを確認文で知らせる
+      - kind: server-test
+        ref: tests/access.rs::tag_denial_derives_content_the_tag_already_resolved_to
+      - kind: server-test
+        ref: tests/access.rs::tag_denial_covers_content_resolved_before_it_was_committed
 
   - id: REQ-0073
     title: イメージとタグを選んで拒否する管理画面
