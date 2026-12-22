@@ -17,11 +17,13 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router as AxumRouter;
+use futures_util::StreamExt;
 use metrics_exporter_prometheus::PrometheusHandle;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use crate::cache::{
-    BlobFetchError, ManifestCache, ManifestFetchError, ManifestReference, OciBlobSource,
+    BlobFetchError, BlobSupply, FreeSpaceFn, ManifestCache, ManifestFetchError, ManifestReference,
+    OciBlobSource,
 };
 use crate::registry_auth::UpstreamTimeouts;
 use crate::routing::{
@@ -214,6 +216,36 @@ impl AppState {
         self
     }
 
+    /// 上流から同時に取得する blob の数の上限を差し替える（テスト用。本番は REQ-0091 の
+    /// 固定値 32 件で、設定項目は無い）。組み立ての途中で呼ぶこと。
+    #[doc(hidden)]
+    pub fn with_blob_fetch_limit_for_test(mut self, limit: usize) -> Self {
+        Arc::get_mut(&mut self.layout)
+            .expect("組み立ての途中で保存領域が共有されている")
+            .set_blob_fetch_limit(limit);
+        self
+    }
+
+    /// 中継中の blob の後ろで待つ時間の上限を差し替える（テスト用。本番は REQ-0091 の
+    /// 固定値 60 秒で、設定項目は無い）。組み立ての途中で呼ぶこと。
+    #[doc(hidden)]
+    pub fn with_relay_wait_limit_for_test(mut self, limit: std::time::Duration) -> Self {
+        Arc::get_mut(&mut self.layout)
+            .expect("組み立ての途中で保存領域が共有されている")
+            .set_relay_wait_limit(limit);
+        self
+    }
+
+    /// 保存先ファイルシステムの空き容量の取得方法を差し替える（テスト用。REQ-0092）。
+    /// 組み立ての途中で呼ぶこと。
+    #[doc(hidden)]
+    pub fn with_free_space_provider_for_test(mut self, provider: FreeSpaceFn) -> Self {
+        Arc::get_mut(&mut self.layout)
+            .expect("組み立ての途中で保存領域が共有されている")
+            .set_free_space_provider(provider);
+        self
+    }
+
     pub(crate) fn upstreams(&self) -> &RoutingConfig {
         &self.upstreams
     }
@@ -310,6 +342,7 @@ async fn handle_v2_request(
     State(state): State<Arc<AppState>>,
     PathExtractor(rest): PathExtractor<String>,
     Query(params): Query<HashMap<String, String>>,
+    method: axum::http::Method,
     headers: HeaderMap,
 ) -> Response {
     let Some((repository, verb, reference)) = split_v2_path(&rest) else {
@@ -553,8 +586,12 @@ async fn handle_v2_request(
             let mut attempts = 0;
             loop {
                 attempts += 1;
-                match state.layout.get_blob(upstream, repository, reference).await {
-                    Ok(path) => match tokio::fs::File::open(&path).await {
+                match state
+                    .layout
+                    .serve_blob(upstream, repository, reference)
+                    .await
+                {
+                    Ok(BlobSupply::Stored(path)) => match tokio::fs::File::open(&path).await {
                         Ok(file) => {
                             state.stats.record_blob(false);
                             break serve_file(file, range).await;
@@ -564,6 +601,12 @@ async fn handle_v2_request(
                         }
                         Err(_) => break StatusCode::INTERNAL_SERVER_ERROR.into_response(),
                     },
+                    // REQ-0092: 空きが下限を割りそうなので、保存せず中継する。
+                    Ok(BlobSupply::Relayed(relayed)) => {
+                        state.stats.record_blob(false);
+                        break relay_response(relayed, range, method == axum::http::Method::HEAD)
+                            .await;
+                    }
                     Err(err) => break upstream_error_status(&err).into_response(),
                 }
             }
@@ -830,9 +873,108 @@ async fn serve_file(file: tokio::fs::File, range: Option<&str>) -> Response {
     }
 }
 
+/// 保存せずに中継する blob の応答（REQ-0092）。
+///
+/// 本文は上流から読み進めながら返す。ダイジェストの不一致は、ストリームの最後の
+/// 要素の `Err` として届き、本文がそこで異常終了する（クライアントは成功として受け取らない）。
+/// 範囲指定（REQ-0035）は、全体の長さが分かる時だけ受け付け、全体を受信して検証しながら
+/// 指定された範囲だけを返す。長さが分からない時は、範囲指定を無視して全体を返す。
+///
+/// 検証は上流を最後まで読み終えた時に行われる。そのため、送り出す側（範囲で切り出した後）の
+/// 最後の 1 チャンクを、上流が `Ok` で終わるまで保留する。上流のストリームの末尾を保留する
+/// だけでは、範囲が手前に収まる時に、検証の前に範囲の全体を送り切ってしまう。不一致なら
+/// 保留した分は送らず、本文が足りないまま異常終了する（REQ-0092）。保留は 1 チャンクだけで、
+/// blob 全体は主記憶に載せない（REQ-0051）。
+///
+/// 中継の間は、クライアントが受信を終えるまで取得の枠（REQ-0091）と、同じダイジェストの
+/// 錠を持つ（同じ blob への後続の要求は、その間待たされ、終わった後に保存済みかの確認と
+/// 空きの判定をやり直す）。本文を読まない接続は、書き込み停止の期限（REQ-0096）と
+/// 送信元ごとの接続数の上限（REQ-0097）で抑える。
+async fn relay_response(
+    relayed: crate::cache::RelayedBlob,
+    range: Option<&str>,
+    head_only: bool,
+) -> Response {
+    let crate::cache::RelayedBlob {
+        content_length,
+        mut stream,
+    } = relayed;
+    // 本文が 1 バイトも送られない応答（長さ 0 の blob、`HEAD`）は、hyper が本文を読まず、
+    // 上流のストリームも読まれないので、ダイジェストが検証されないまま成功として完結する。
+    // その場合は、応答を返す前に上流を最後まで読んで検証する（保存はしない）。不一致なら
+    // 成功とせず 502 を返す。`HEAD` は、保存する経路（取得して検証してから返す）と同じく、
+    // 検証できていない内容について成功を返さないために、この読み取りを行う（長さが
+    // 大きい blob の `HEAD` は、上流から全体を受信するぶん遅い）。
+    if head_only || content_length == Some(0) {
+        while let Some(item) = stream.next().await {
+            if item.is_err() {
+                return StatusCode::BAD_GATEWAY.into_response();
+            }
+        }
+        stream = futures_util::stream::empty().boxed();
+    }
+    let ranged = content_length.zip(range.and_then(parse_range_header));
+    match ranged {
+        None => {
+            let stream = crate::cache::withhold_last_chunk(stream);
+            let mut response = axum::body::Body::from_stream(stream).into_response();
+            let headers = response.headers_mut();
+            headers.insert(CONTENT_TYPE_HEADER, UNKNOWN_CONTENT_TYPE.parse().unwrap());
+            headers.insert(X_CONTENT_TYPE_OPTIONS, NOSNIFF.parse().unwrap());
+            if let Some(total) = content_length {
+                headers.insert(ACCEPT_RANGES, "bytes".parse().unwrap());
+                headers.insert(CONTENT_LENGTH, total.to_string().parse().unwrap());
+            }
+            response
+        }
+        Some((total, range)) => match range.resolve(total) {
+            None => (
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                [(CONTENT_RANGE, format!("bytes */{total}"))],
+            )
+                .into_response(),
+            Some((start, end)) => {
+                // 範囲の外も最後まで読む（読み終えた時にダイジェストが検証される）。
+                let mut position = 0u64;
+                let window = stream.filter_map(move |item| {
+                    let out = match item {
+                        Err(err) => Some(Err(err)),
+                        Ok(chunk) => {
+                            let chunk_start = position;
+                            position += chunk.len() as u64;
+                            let from = start.max(chunk_start);
+                            let to = (end + 1).min(position);
+                            (from < to).then(|| {
+                                Ok(chunk.slice(
+                                    (from - chunk_start) as usize..(to - chunk_start) as usize,
+                                ))
+                            })
+                        }
+                    };
+                    std::future::ready(out)
+                });
+                let window = crate::cache::withhold_last_chunk(window.boxed());
+                (
+                    StatusCode::PARTIAL_CONTENT,
+                    [
+                        (ACCEPT_RANGES, "bytes".to_string()),
+                        (CONTENT_RANGE, format!("bytes {start}-{end}/{total}")),
+                        (CONTENT_LENGTH, (end - start + 1).to_string()),
+                        (CONTENT_TYPE_HEADER, UNKNOWN_CONTENT_TYPE.to_string()),
+                        (X_CONTENT_TYPE_OPTIONS, NOSNIFF.to_string()),
+                    ],
+                    axum::body::Body::from_stream(window),
+                )
+                    .into_response()
+            }
+        },
+    }
+}
+
 const ACCEPT_RANGES: &str = "Accept-Ranges";
 const CONTENT_RANGE: &str = "Content-Range";
 const CONTENT_LENGTH: &str = "Content-Length";
+const CONTENT_TYPE_HEADER: &str = "Content-Type";
 
 /// `Range: bytes=<start>-<end>` 形式のヘッダから範囲を取り出す
 /// （REQ-0035）。複数範囲（コンマ区切り）や解釈できない値は非対応として

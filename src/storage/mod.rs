@@ -40,7 +40,9 @@ use std::sync::Arc;
 use tokio::io::AsyncReadExt;
 use tokio::sync::Mutex as AsyncMutex;
 
-use crate::cache::{BlobCache, BlobFetchError, OciBlobSource};
+use crate::cache::{
+    BlobCache, BlobFetchError, BlobSupply, FreeSpaceFn, OciBlobSource, MAX_CONCURRENT_BLOB_FETCHES,
+};
 use crate::routing::Upstream;
 
 const IMAGE_LAYOUT_VERSION: &str = "1.0.0";
@@ -48,6 +50,10 @@ const IMAGE_LAYOUT_VERSION: &str = "1.0.0";
 /// 取得途中の一時ファイルを残骸と見なす経過時間。取得に時間のかかる巨大な
 /// blob でも、書き込みのたびに更新時刻が進むため、取得中のものは対象にならない。
 const STALE_TEMP_FILE_AGE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// blob の保存先になるアルゴリズム（`blobs/<algorithm>/`）。OCI Image Specification が
+/// 定めるダイジェストのうち、このシステムが受け付けるもの（`crate::names::is_valid_digest`）。
+const BLOB_ALGORITHMS: [&str; 2] = ["sha256", "sha512"];
 
 /// 退避で保存済みデータの合計サイズを下げる先（上限に対する割合）。
 const LOW_WATERMARK_PERCENT: u64 = 90;
@@ -113,9 +119,12 @@ impl Layout {
         let access = AccessIndex::open(root.join("index.redb")).map_err(redb_to_io)?;
         // 前回の終了時に取得の途中だった一時ファイルの残骸。`Layout` は起動時に
         // 1度だけ作られ、その時点では取得が始まっていないため、全て消してよい。
-        remove_stale_temp_files(&root.join("blobs").join("sha256"))?;
+        for algorithm in BLOB_ALGORITHMS {
+            remove_stale_temp_files(&root.join("blobs").join(algorithm))?;
+        }
         Ok(Self {
-            blobs: BlobCache::new(root.clone(), source),
+            blobs: BlobCache::new(root.clone(), source)
+                .with_fetch_limit(MAX_CONCURRENT_BLOB_FETCHES),
             root,
             access: Arc::new(access),
             capacity_bytes,
@@ -150,6 +159,12 @@ impl Layout {
     /// [`Layout::wait_for_maintenance_request`] を待つ側に知らせる。退避済み
     /// でも `BlobCache::get` が上流から再取得するため（REQ-0028）、ここでの
     /// 特別な処理は不要。
+    ///
+    /// 注意: これは保存領域の空き容量の下限（REQ-0092）を判定しない。クライアントへ
+    /// 配信する経路では使わず、[`Layout::serve_blob`] を使うこと（空きが下限を割って
+    /// いても保存してしまう）。同じダイジェストの錠を期限なしで待つので、配信経路で
+    /// [`Layout::serve_blob`] と併用してもならない（中継の後ろに入ると REQ-0091 の待ちの
+    /// 上限が効かない。[`BlobCache::get`] を参照）。
     pub async fn get_blob(
         &self,
         upstream: &Upstream,
@@ -170,7 +185,74 @@ impl Layout {
         }
     }
 
+    /// [`Layout::get_blob`] と同じだが、保存領域のファイルシステムの空きが下限を割りそうな時は、
+    /// 保存せず上流から受け取る内容を中継する（REQ-0092）。中継では最終参照時刻を
+    /// 記録しない（保存していないため、退避の対象にもならない）。
+    pub async fn serve_blob(
+        &self,
+        upstream: &Upstream,
+        repository: &str,
+        digest: &str,
+    ) -> Result<BlobSupply, BlobFetchError> {
+        let floor = free_space_floor(self.capacity_bytes);
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            match self
+                .blobs
+                .get_or_relay(upstream, repository, digest, floor)
+                .await?
+            {
+                BlobSupply::Stored(path) => match self.record_access(digest, &path).await {
+                    Err(BlobFetchError::Io(err))
+                        if err.kind() == std::io::ErrorKind::NotFound && attempts < 3 => {}
+                    other => return other.map(|()| BlobSupply::Stored(path)),
+                },
+                relayed @ BlobSupply::Relayed(_) => return Ok(relayed),
+            }
+        }
+    }
+
+    /// 中継の後ろで待つ時間の上限を差し替える（テスト用。本番は REQ-0091 の固定値）。
+    /// 組み立ての途中で呼ぶこと。
+    pub(crate) fn set_relay_wait_limit(&mut self, limit: std::time::Duration) {
+        self.blobs.set_relay_wait_limit(limit);
+    }
+
+    pub fn relay_wait_limit(&self) -> std::time::Duration {
+        self.blobs.relay_wait_limit()
+    }
+
+    /// `digest` の錠を持っている、または待っている blob の要求の数（テスト用）。
+    #[doc(hidden)]
+    pub fn blob_requests_in_flight(&self, digest: &str) -> usize {
+        self.blobs.in_flight_requests(digest)
+    }
+
+    /// 上流から同時に取得する blob の数の上限を差し替える（テスト用。本番は REQ-0091 の
+    /// 固定値）。組み立ての途中で呼ぶこと。
+    #[doc(hidden)]
+    pub fn set_blob_fetch_limit(&mut self, limit: usize) {
+        self.blobs.set_fetch_limit(limit);
+    }
+
+    /// 同時に取得する blob の数の上限。
+    pub fn blob_fetch_limit(&self) -> Option<usize> {
+        self.blobs.fetch_limit()
+    }
+
+    /// 保存先ファイルシステムの空き容量の取得方法を差し替える（テスト用）。
+    /// 組み立ての途中で呼ぶこと。
+    #[doc(hidden)]
+    pub fn set_free_space_provider(&mut self, provider: FreeSpaceFn) {
+        self.blobs.set_free_space(provider);
+    }
+
     /// 既に取得済みの内容（マニフェストを含む）をダイジェストを鍵として保存する。
+    ///
+    /// 注意: 同じダイジェストの錠を期限なしで待つので、クライアントへ配信する経路で
+    /// [`Layout::serve_blob`] と併用してはならない（中継の後ろに入ると REQ-0091 の待ちの
+    /// 上限が効かない。[`BlobCache::store`] を参照）。
     pub async fn store_blob(
         &self,
         digest: &str,
@@ -396,64 +478,78 @@ impl Layout {
         self.gc_requested.notified().await;
     }
 
-    /// `blobs/sha256/` に残った一時ファイルのうち、`min_age` より古いものを
-    /// 削除する。取得中のもの（直近に更新されているもの）には触れない。
+    /// `blobs/sha256/` と `blobs/sha512/` に残った一時ファイルのうち、`min_age` より古いものを
+    /// 削除する。取得中のもの（このプロセスが所有しているもの）には、古くても触れない。
     ///
-    /// 上流が応答を途中で止めたまま `min_age` を超えた取得は、残骸と区別できず
-    /// 削除される。その取得は確定の rename が `NotFound` で失敗するだけで、内容は
-    /// 保存されず壊れもしない（再試行で成功する）。取得の追跡を清掃と共有する設計に
-    /// すると取得経路が複雑になるため、この限界を受け入れている。
+    /// 更新時刻だけでは取得中かを判断できない。書き込みは緩衝（64 KiB）にまとめるため、
+    /// 上流が読み取りの期限（REQ-0090）より短い間隔で少しずつ送り続けると、`min_age` を
+    /// 超えてもファイルが更新されない。消すと、取得の確定（rename）が失敗する。
     async fn remove_old_temp_files(
         &self,
         min_age: std::time::Duration,
     ) -> Result<usize, BlobFetchError> {
-        let blobs_dir = self.root.join("blobs").join("sha256");
-        let mut entries = match tokio::fs::read_dir(&blobs_dir).await {
-            Ok(entries) => entries,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-            Err(err) => return Err(BlobFetchError::Io(err)),
-        };
         let mut removed = 0;
-        while let Some(entry) = entries.next_entry().await.map_err(BlobFetchError::Io)? {
-            if !entry.file_name().to_string_lossy().contains(".tmp.") {
-                continue;
-            }
-            let Ok(meta) = entry.metadata().await else {
-                continue;
+        for algorithm in BLOB_ALGORITHMS {
+            let blobs_dir = self.root.join("blobs").join(algorithm);
+            let mut entries = match tokio::fs::read_dir(&blobs_dir).await {
+                Ok(entries) => entries,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(BlobFetchError::Io(err)),
             };
-            let age = meta
-                .modified()
-                .ok()
-                .and_then(|modified| modified.elapsed().ok())
-                .unwrap_or_default();
-            if age >= min_age && tokio::fs::remove_file(entry.path()).await.is_ok() {
-                removed += 1;
+            while let Some(entry) = entries.next_entry().await.map_err(BlobFetchError::Io)? {
+                if !entry.file_name().to_string_lossy().contains(".tmp.")
+                    || crate::cache::is_active_temp_file(&entry.file_name())
+                {
+                    continue;
+                }
+                let Ok(meta) = entry.metadata().await else {
+                    continue;
+                };
+                let age = meta
+                    .modified()
+                    .ok()
+                    .and_then(|modified| modified.elapsed().ok())
+                    .unwrap_or_default();
+                if age >= min_age && tokio::fs::remove_file(entry.path()).await.is_ok() {
+                    removed += 1;
+                }
             }
         }
         Ok(removed)
     }
 
-    /// 索引と `blobs/sha256/` の実体の食い違いを直す。索引が空のまま運用して
+    /// 取得途中の残骸（古い一時ファイル）だけを削除する。長い周期の維持管理
+    /// （[`Layout::run_housekeeping_once`]）とは別に、1 時間ごとに呼ばれる（REQ-0074）。
+    /// 削除した件数を返す。
+    pub async fn sweep_temp_files_once(&self) -> Result<usize, BlobFetchError> {
+        self.remove_old_temp_files(STALE_TEMP_FILE_AGE).await
+    }
+
+    /// 索引と `blobs/<algorithm>/`（sha256 と sha512）の実体の食い違いを直す。索引が空のまま運用して
     /// きた保存領域（実体だけがある）や、手作業で消された実体に備える。
     /// 実体だけがあるものは最も古い参照として登録する。
     async fn reconcile(&self) -> Result<(), BlobFetchError> {
-        let blobs_dir = self.root.join("blobs").join("sha256");
         let mut on_disk = Vec::new();
-        match tokio::fs::read_dir(&blobs_dir).await {
-            Ok(mut entries) => {
-                while let Some(entry) = entries.next_entry().await.map_err(BlobFetchError::Io)? {
-                    let digest = format!("sha256:{}", entry.file_name().to_string_lossy());
-                    if !crate::names::is_valid_digest(&digest) {
-                        continue;
-                    }
-                    // 読み出しの間に消えたものは数えない。
-                    if let Ok(meta) = entry.metadata().await {
-                        on_disk.push((digest, meta.len()));
+        for algorithm in BLOB_ALGORITHMS {
+            let blobs_dir = self.root.join("blobs").join(algorithm);
+            match tokio::fs::read_dir(&blobs_dir).await {
+                Ok(mut entries) => {
+                    while let Some(entry) =
+                        entries.next_entry().await.map_err(BlobFetchError::Io)?
+                    {
+                        let digest = format!("{algorithm}:{}", entry.file_name().to_string_lossy());
+                        if !crate::names::is_valid_digest(&digest) {
+                            continue;
+                        }
+                        // 読み出しの間に消えたものは数えない。
+                        if let Ok(meta) = entry.metadata().await {
+                            on_disk.push((digest, meta.len()));
+                        }
                     }
                 }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(BlobFetchError::Io(err)),
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(BlobFetchError::Io(err)),
         }
 
         // 実体の無い記録を消す。一覧の取得後に保存されたものを誤って消さない
@@ -720,24 +816,26 @@ impl Layout {
             return Ok(removed);
         }
 
-        let blobs_dir = self.root.join("blobs").join("sha256");
-        let mut entries = match tokio::fs::read_dir(&blobs_dir).await {
-            Ok(entries) => entries,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(removed),
-            Err(err) => return Err(BlobFetchError::Io(err)),
-        };
-        while let Some(entry) = entries.next_entry().await.map_err(BlobFetchError::Io)? {
-            let hex = entry.file_name().to_string_lossy().into_owned();
-            let digest = format!("sha256:{hex}");
-            // 取得途中の一時ファイル（`<hex>.tmp.<pid>.<n>`）など、blob の
-            // 名前として正しくないものは回収の対象ではない。取得中のものを
-            // 消すと取得が壊れ、残骸の掃除は `remove_stale_temp_files` が担う。
-            if !crate::names::is_valid_digest(&digest) {
-                continue;
-            }
-            if !live.contains(&digest) {
-                self.remove_blob(&digest).await?;
-                removed.push(digest);
+        for algorithm in BLOB_ALGORITHMS {
+            let blobs_dir = self.root.join("blobs").join(algorithm);
+            let mut entries = match tokio::fs::read_dir(&blobs_dir).await {
+                Ok(entries) => entries,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(BlobFetchError::Io(err)),
+            };
+            while let Some(entry) = entries.next_entry().await.map_err(BlobFetchError::Io)? {
+                let hex = entry.file_name().to_string_lossy().into_owned();
+                let digest = format!("{algorithm}:{hex}");
+                // 取得途中の一時ファイル（`<hex>.tmp.<pid>.<n>`）など、blob の
+                // 名前として正しくないものは回収の対象ではない。取得中のものを
+                // 消すと取得が壊れ、残骸の掃除は `remove_stale_temp_files` が担う。
+                if !crate::names::is_valid_digest(&digest) {
+                    continue;
+                }
+                if !live.contains(&digest) {
+                    self.remove_blob(&digest).await?;
+                    removed.push(digest);
+                }
             }
         }
         Ok(removed)
@@ -1145,27 +1243,38 @@ pub struct CatalogEntry {
     pub digest: String,
 }
 
+/// 空き容量の下限の最小値（REQ-0092）。
+const FREE_SPACE_FLOOR_MINIMUM: u64 = 1024 * 1024 * 1024;
+
+/// 保存先ファイルシステムの空き容量の下限（バイト）。保存領域の上限の 5%、ただし最低 1 GiB
+/// （REQ-0092）。空きがこれを割りそうな時、新しい blob は保存せず中継だけ行う。
+pub fn free_space_floor(capacity_bytes: u64) -> u64 {
+    (capacity_bytes / 20).max(FREE_SPACE_FLOOR_MINIMUM)
+}
+
 /// 保存先ファイルシステムの全容量（バイト）。
 pub fn filesystem_capacity(path: &Path) -> std::io::Result<u64> {
     let stat = rustix::fs::statvfs(path).map_err(std::io::Error::from)?;
     Ok(stat.f_blocks * stat.f_frsize)
 }
 
-/// 共有 blob ストア（`<root>/blobs/sha256/`）が実際に使っている容量
+/// 共有 blob ストア（`<root>/blobs/sha256/` と `blobs/sha512/`）が実際に使っている容量
 /// （バイト）。REQ-0042 の保存領域の使用量表示に使う。`AccessIndex`
 /// の合計（`touch` された blob だけを数える）とは異なり、ディスク上の
 /// 実体をそのまま数える。`crate::cache` 経由の取得（`Layout` を経由
 /// しない）で保存された blob も正しく数えるため。
 pub async fn blobs_disk_usage(root: &Path) -> std::io::Result<u64> {
-    let blobs_dir = root.join("blobs").join("sha256");
-    let mut entries = match tokio::fs::read_dir(&blobs_dir).await {
-        Ok(entries) => entries,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-        Err(err) => return Err(err),
-    };
     let mut total = 0u64;
-    while let Some(entry) = entries.next_entry().await? {
-        total += entry.metadata().await?.len();
+    for algorithm in BLOB_ALGORITHMS {
+        let blobs_dir = root.join("blobs").join(algorithm);
+        let mut entries = match tokio::fs::read_dir(&blobs_dir).await {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        while let Some(entry) = entries.next_entry().await? {
+            total += entry.metadata().await?.len();
+        }
     }
     Ok(total)
 }
@@ -1179,7 +1288,13 @@ fn default_capacity_bytes(root: &Path) -> std::io::Result<u64> {
 /// `BlobCache` が作る）を消す。blob の名前（ダイジェストの16進表記）だけの
 /// ファイルには触れない。
 fn remove_stale_temp_files(blobs_dir: &Path) -> std::io::Result<()> {
-    for entry in std::fs::read_dir(blobs_dir)? {
+    let entries = match std::fs::read_dir(blobs_dir) {
+        Ok(entries) => entries,
+        // sha512 の保存先は、sha512 の blob を最初に保存する時まで無い。
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    for entry in entries {
         let entry = entry?;
         let name = entry.file_name();
         if name.to_string_lossy().contains(".tmp.") {

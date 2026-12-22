@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -11,6 +11,7 @@ use oci_client::errors::OciDistributionError;
 use oci_client::secrets::RegistryAuth;
 use oci_client::{Reference, RegistryOperation};
 use tokio::io::{AsyncWrite, BufWriter};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::registry_auth::{self, BearerChallenge, UpstreamTimeouts};
 use crate::routing::Upstream;
@@ -107,6 +108,41 @@ impl<T: BlobSource + ?Sized> BlobSource for std::sync::Arc<T> {
         W: AsyncWrite + Send + Unpin,
     {
         (**self).fetch_into(upstream, repository, digest, writer)
+    }
+}
+
+/// 上流から開いた blob の本体（まだ読み始めていない）。
+///
+/// 内容のダイジェストの検証は、ストリームを最後まで読み進めた時に行われ、
+/// 一致しなければ最後の要素が `Err` になる（REQ-0024）。保存する側も中継する側も、
+/// この `Err` を成功として扱ってはならない。
+pub struct OpenedBlob {
+    /// 上流が `Content-Length` で示した大きさ（示さなければ `None`）。
+    pub content_length: Option<u64>,
+    pub stream: futures_util::stream::BoxStream<'static, std::io::Result<bytes::Bytes>>,
+}
+
+/// 上流から blob を開いて、読み進める側へ渡す（REQ-0092 の中継に使う）。
+///
+/// [`BlobSource::fetch_into`] は書き込み先へ全てを書き終えるまで戻らないため、
+/// 内容を保存せずクライアントへ中継する用途には、読み進める側が主導できるこの形が要る。
+pub trait BlobOpener: BlobSource {
+    fn open(
+        &self,
+        upstream: &Upstream,
+        repository: &str,
+        digest: &str,
+    ) -> impl Future<Output = Result<OpenedBlob, BlobFetchError>> + Send;
+}
+
+impl<T: BlobOpener + ?Sized> BlobOpener for std::sync::Arc<T> {
+    fn open(
+        &self,
+        upstream: &Upstream,
+        repository: &str,
+        digest: &str,
+    ) -> impl Future<Output = Result<OpenedBlob, BlobFetchError>> + Send {
+        (**self).open(upstream, repository, digest)
     }
 }
 
@@ -785,6 +821,27 @@ impl BlobSource for OciBlobSource {
     {
         use tokio::io::AsyncWriteExt;
 
+        let mut opened = self.open(upstream, repository, digest).await?;
+        while let Some(chunk) = opened.stream.next().await {
+            let chunk = chunk.map_err(BlobFetchError::Io)?;
+            writer.write_all(&chunk).await.map_err(BlobFetchError::Io)?;
+        }
+        // tokio::fs::File はバックグラウンドのブロッキングタスクへ書き込みを
+        // 委ねるため、flush するまで実際にディスクへ書き終える保証が無い。
+        // これを省くと、書き終わっていない一時ファイルを rename してしまう
+        // (不完全な内容を保存済みとして扱う) おそれがある。
+        writer.flush().await.map_err(BlobFetchError::Io)?;
+        Ok(())
+    }
+}
+
+impl BlobOpener for OciBlobSource {
+    async fn open(
+        &self,
+        upstream: &Upstream,
+        repository: &str,
+        digest: &str,
+    ) -> Result<OpenedBlob, BlobFetchError> {
         let object_path = format!("blobs/{digest}");
         let auth = self
             .resolve_auth(upstream, repository, &object_path, None)
@@ -808,25 +865,17 @@ impl BlobSource for OciBlobSource {
                 })?;
         }
 
-        let mut sized_stream =
-            client
-                .pull_blob_stream(&reference, digest)
-                .await
-                .map_err(|source| BlobFetchError::Pull {
-                    upstream: upstream.id.clone(),
-                    source,
-                })?;
-
-        while let Some(chunk) = sized_stream.stream.next().await {
-            let chunk = chunk.map_err(BlobFetchError::Io)?;
-            writer.write_all(&chunk).await.map_err(BlobFetchError::Io)?;
-        }
-        // tokio::fs::File はバックグラウンドのブロッキングタスクへ書き込みを
-        // 委ねるため、flush するまで実際にディスクへ書き終える保証が無い。
-        // これを省くと、書き終わっていない一時ファイルを rename してしまう
-        // (不完全な内容を保存済みとして扱う) おそれがある。
-        writer.flush().await.map_err(BlobFetchError::Io)?;
-        Ok(())
+        let sized_stream = client
+            .pull_blob_stream(&reference, digest)
+            .await
+            .map_err(|source| BlobFetchError::Pull {
+                upstream: upstream.id.clone(),
+                source,
+            })?;
+        Ok(OpenedBlob {
+            content_length: sized_stream.content_length,
+            stream: sized_stream.stream,
+        })
     }
 }
 
@@ -861,23 +910,61 @@ static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(0);
 const WRITE_BUFFER_SIZE: usize = 64 * 1024;
 
 /// `path` を書き込み先として、まだ存在しない一時ファイルを予約して開く。
+///
+/// 開く処理は `spawn_blocking` で動き、この Future が途中で破棄されても止まらない。
+/// そのため、破棄の後に一時ファイルだけが作られて残る競合を、[`TmpFileGuard`] と開く側が
+/// 共有する状態で防ぐ（破棄の時に「作成中」なら「放棄」に変え、開く側が作成に成功した時に
+/// 放棄されていれば、自分で消す）。
 async fn create_unique_tmp_file(
     path: &Path,
-) -> Result<(PathBuf, BufWriter<tokio::fs::File>), BlobFetchError> {
-    loop {
-        let n = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
-        let candidate = path.with_extension(format!("tmp.{}.{n}", std::process::id()));
-        match tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-            .await
-        {
-            Ok(file) => return Ok((candidate, BufWriter::with_capacity(WRITE_BUFFER_SIZE, file))),
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(BlobFetchError::Io(err)),
+) -> Result<(TmpFileGuard, BufWriter<tokio::fs::File>), BlobFetchError> {
+    create_unique_tmp_file_with(path, || {}).await
+}
+
+/// [`create_unique_tmp_file`]。`before_open` は、開く直前に（ブロッキングの処理の中で）
+/// 呼ばれる。テストが、開く処理を遅らせて破棄との競合を作るために使う。
+async fn create_unique_tmp_file_with(
+    path: &Path,
+    before_open: impl FnOnce() + Send + 'static,
+) -> Result<(TmpFileGuard, BufWriter<tokio::fs::File>), BlobFetchError> {
+    let guard = TmpFileGuard::creating();
+    let state = Arc::clone(&guard.state);
+    let path = path.to_path_buf();
+    let opened = tokio::task::spawn_blocking(move || {
+        before_open();
+        loop {
+            let n = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
+            let candidate = path.with_extension(format!("tmp.{}.{n}", std::process::id()));
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(file) => {
+                    let mut state = state.lock().unwrap();
+                    if matches!(*state, TmpState::Abandoned) {
+                        // 開いている間に呼び出し側が破棄された。誰も消さないので、ここで消す。
+                        drop(file);
+                        let _ = std::fs::remove_file(&candidate);
+                        return Err(std::io::Error::other("一時ファイルの作成が放棄された"));
+                    }
+                    set_temp_file_active(&candidate, true);
+                    *state = TmpState::Created(candidate);
+                    return Ok(file);
+                }
+                // 他が作ったファイルは、所有せず（消さず）、別の名前でやり直す。
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
         }
-    }
+    })
+    .await
+    .map_err(|err| BlobFetchError::Io(std::io::Error::other(err)))?
+    .map_err(BlobFetchError::Io)?;
+    Ok((
+        guard,
+        BufWriter::with_capacity(WRITE_BUFFER_SIZE, tokio::fs::File::from_std(opened)),
+    ))
 }
 
 /// ダイジェストごとに進行中の取得を1件に絞るための予約。
@@ -888,9 +975,16 @@ async fn create_unique_tmp_file(
 /// 取りこぼす」競合を避ける。
 #[derive(Default)]
 struct InFlightEntry {
-    lock: tokio::sync::Mutex<()>,
+    /// 所有できる錠（`lock_owned`）にするため `Arc`。中継では、錠を中継の本文が
+    /// 破棄されるまで持ち続ける（`get_or_relay` を参照）。
+    lock: Arc<tokio::sync::Mutex<()>>,
+    /// いま錠を持っている要求が中継中かどうか。待ちの上限（[`RELAY_WAIT_LIMIT`]）は、
+    /// 中継の後ろで待つ場合にだけ適用する。
+    relaying: tokio::sync::watch::Sender<bool>,
     waiters: AtomicUsize,
 }
+
+type InFlightMap = Mutex<HashMap<String, Arc<InFlightEntry>>>;
 
 /// `acquire_in_flight` が返す予約。`Drop` で必ず1回だけ解放する。
 ///
@@ -900,17 +994,81 @@ struct InFlightEntry {
 /// パスを踏めないまま `waiters` が戻らず、そのダイジェストのエントリが
 /// 永遠に片付かなくなる（`in_flight` に残り続ける）。`Drop` はキャンセル
 /// されても必ず走るため、ここに解放処理を置く。
-struct InFlightReservation<'a, S> {
-    cache: &'a BlobCache<S>,
+///
+/// 予約表（`map`）は `Arc` で持つ。中継の本文（`'static` のストリーム）が予約を持って
+/// 呼び出しの外へ出るため、`BlobCache` への借用に頼れない。
+struct InFlightReservation {
+    map: Arc<InFlightMap>,
     digest: String,
     entry: Arc<InFlightEntry>,
 }
 
-impl<S> Drop for InFlightReservation<'_, S> {
+impl Drop for InFlightReservation {
     fn drop(&mut self) {
-        self.cache
-            .release_in_flight(&self.digest, Arc::clone(&self.entry));
+        release_in_flight(&self.map, &self.digest, &self.entry);
     }
+}
+
+fn release_in_flight(map: &InFlightMap, digest: &str, entry: &Arc<InFlightEntry>) {
+    let mut map = map.lock().unwrap();
+    if entry.waiters.fetch_sub(1, Ordering::SeqCst) == 1 {
+        // 自分が最後の待機者だった場合のみ削除する。削除する前に
+        // map の中身が自分の掴んでいたエントリと同じかを確かめるのは、
+        // このチェックの直前に別の呼び出しが数え終えて新しいエントリを
+        // 作り直していた場合、それを消してしまわないようにするため。
+        if let Some(current) = map.get(digest) {
+            if Arc::ptr_eq(current, entry) {
+                map.remove(digest);
+            }
+        }
+    }
+}
+
+/// 中継の間、同じダイジェストの後続の要求を待たせるための持ち物（REQ-0091）。
+/// 中継の本文（ストリーム）が持ち、破棄された時（読み終えた・接続が閉じた・上流の
+/// 失敗・ダイジェスト不一致・panic のいずれでも）に全てを手放す。
+/// 宣言順に破棄されるので、取得の枠、中継中の印、錠、予約の順に空く。印は錠より先に消し、
+/// 次に錠を取る要求の後ろで待つ要求が、前の中継の印を見て待ちを打ち切らないようにする。
+struct RelayHold {
+    _slot: Option<OwnedSemaphorePermit>,
+    _relaying: RelayingMark,
+    _lock: tokio::sync::OwnedMutexGuard<()>,
+    _reservation: InFlightReservation,
+}
+
+/// 錠を持つ要求が中継中であることの印。破棄で消す。
+struct RelayingMark(Arc<InFlightEntry>);
+
+impl RelayingMark {
+    fn set(entry: &Arc<InFlightEntry>) -> Self {
+        entry.relaying.send_replace(true);
+        Self(Arc::clone(entry))
+    }
+}
+
+impl Drop for RelayingMark {
+    fn drop(&mut self) {
+        self.0.relaying.send_replace(false);
+    }
+}
+
+/// 上流のストリームに `hold`（取得の枠など）を持たせて、中継の結果にする。
+/// `hold` はストリームが破棄されるまで残る。
+fn relayed_supply<H: Send + 'static>(
+    content_length: Option<u64>,
+    stream: futures_util::stream::BoxStream<'static, std::io::Result<bytes::Bytes>>,
+    hold: H,
+) -> BlobSupply {
+    let stream = stream
+        .map(move |item| {
+            let _held = &hold;
+            item
+        })
+        .boxed();
+    BlobSupply::Relayed(RelayedBlob {
+        content_length,
+        stream,
+    })
 }
 
 /// エラー応答の本文として読む量の上限（診断用。エラーの解釈に足りる大きさ）。
@@ -1023,11 +1181,264 @@ fn validate_manifest_digest(
 pub struct BlobCache<S> {
     root: PathBuf,
     source: S,
-    /// 同一ダイジェストへの並行な要求を1回の取得にまとめるための予約表。
-    /// 無ければ、未保存の同じ blob へ同時に来た要求がそれぞれ独立に上流へ
-    /// 問い合わせてしまう（内容が壊れはしないが、帯域と要求回数制限を
-    /// 無駄に消費する）。
-    in_flight: Mutex<HashMap<String, Arc<InFlightEntry>>>,
+    /// 同一ダイジェストへの並行な要求を順番にする予約表。無ければ、未保存の同じ blob へ
+    /// 同時に来た要求がそれぞれ独立に上流へ問い合わせてしまう（内容が壊れはしないが、
+    /// 帯域と要求回数制限を無駄に消費する）。保存する場合は、先頭の 1 件が取得して残りは
+    /// 保存済みの内容を使う。保存せず中継する場合（REQ-0092）は内容が残らないので、
+    /// 1 件ずつ順に取得し、後続は先の終了後に保存の有無と空きの判定をやり直す。ただし
+    /// 中継の後ろで [`RELAY_WAIT_LIMIT`] を超えて待った要求は、独立に中継する。
+    in_flight: Arc<InFlightMap>,
+    /// 中継の後ろで待つ時間の上限（[`RELAY_WAIT_LIMIT`]。テストで差し替える）。
+    relay_wait_limit: Duration,
+    /// 上流から同時に取得する blob の数の枠（REQ-0091）。`None` は無制限。
+    /// 枠は、上流から取得している間だけ使う（待っている間は使わない）。
+    fetch_slots: Option<Arc<Semaphore>>,
+    fetch_limit: Option<usize>,
+    /// 保存先ファイルシステムの空き容量（REQ-0092）。テストで差し替える。
+    free_space: FreeSpaceFn,
+    /// 取得中の保存が、これから書く見込みの量の合計（REQ-0092）。ファイルシステムの
+    /// 空きには、まだ書かれていない分が反映されないため、判定で別に引く。
+    reserved_bytes: Arc<AtomicU64>,
+    /// 空きの判定（空きの読み取りから見込みの加算まで）と、見込みの減算を直列にする錠。
+    /// 無いと、判定の途中で他の保存が書き終えて見込みを戻した時に、古い空きと
+    /// 新しい見込みを組み合わせて、空きを多く見積もる。
+    space_lock: Arc<std::sync::Mutex<()>>,
+    /// 中継のみに切り替えた警告を最後に記録した時刻（頻発しても記録があふれないように）。
+    last_relay_warning: Mutex<Option<std::time::Instant>>,
+}
+
+/// 保存先ファイルシステムの空き容量（バイト。特権の無い利用者が使える量）を返す関数。
+pub type FreeSpaceFn = Arc<dyn Fn(&Path) -> std::io::Result<u64> + Send + Sync>;
+
+/// 上流から同時に取得する blob の数の上限（REQ-0091。固定値）。
+pub const MAX_CONCURRENT_BLOB_FETCHES: usize = 32;
+
+/// 中継中の要求の後ろで、同じダイジェストの後続の要求が待つ時間の上限（REQ-0091。固定値）。
+/// 遅くても受信を続けるクライアントは打ち切られない（REQ-0096）ため、これが無いと後続を
+/// 実質無期限に待たせられる。
+pub const RELAY_WAIT_LIMIT: Duration = Duration::from_secs(60);
+
+/// 上流が長さを示さない blob を保存する時に、下限に加えて残す余裕の最小値（REQ-0092）。
+const UNKNOWN_LENGTH_MARGIN_MINIMUM: u64 = 1024 * 1024 * 1024;
+
+/// 中継のみへの切り替えの警告を、これより短い間隔では繰り返さない（REQ-0092）。
+const RELAY_WARNING_INTERVAL: Duration = Duration::from_secs(60);
+
+/// `path` を含むファイルシステムの、特権の無い利用者が使える空き容量（バイト）。
+///
+/// `statvfs` は同期の呼び出しだが、メタデータを読むだけで短時間に終わる（保存を始める前に
+/// 1 回だけ呼ぶ）ため、`spawn_blocking` には移さず、非同期の処理の中で直接呼ぶ。
+pub fn filesystem_free_space(path: &Path) -> std::io::Result<u64> {
+    let stat = rustix::fs::statvfs(path).map_err(std::io::Error::from)?;
+    Ok(stat.f_bavail.saturating_mul(stat.f_frsize))
+}
+
+/// [`BlobCache::get_or_relay`] の結果。
+pub enum BlobSupply {
+    /// 保存済み（または、いま保存した）内容のパス。
+    Stored(PathBuf),
+    /// 保存せずに中継する内容（REQ-0092）。
+    Relayed(RelayedBlob),
+}
+
+/// 保存せずに上流から中継する blob。ストリームを最後まで読み終えた時にダイジェストが
+/// 検証され、一致しなければ最後の要素が `Err` になる。呼び出し側は、その `Err` を
+/// 受けて応答を異常終了させなければならない。ストリームを破棄すると上流からの
+/// 取得も止まり、取得の枠と同じダイジェストの錠が空く。
+///
+/// このストリームは、最後のチャンクを保留しない。範囲指定（REQ-0035）で切り出す場合に
+/// 上流の最後のチャンクを保留しても、範囲が手前に収まれば検証の前に送り切ってしまうため、
+/// 保留は呼び出し側が、送り出す側（切り出しの後）で [`withhold_last_chunk`] によって行う。
+///
+/// 中継の間、取得の枠と同じダイジェストの錠（REQ-0091。同じ blob への後続の要求は、
+/// この錠で最長 [`RELAY_WAIT_LIMIT`] 待たされる）は、このストリームが破棄される
+/// （クライアントが受信を終える、または接続を閉じる）まで持ち続ける（待ちを打ち切って
+/// 独立に中継する要求は、枠だけを持つ）。本文を読まない接続が枠を占める
+/// 長さは、書き込みが止まった接続を打ち切る期限（REQ-0096）と、送信元ごとの接続数の
+/// 上限（REQ-0097）で抑える（本文の送信には、この層の独自の期限は無い）。
+pub struct RelayedBlob {
+    pub content_length: Option<u64>,
+    pub stream: futures_util::stream::BoxStream<'static, std::io::Result<bytes::Bytes>>,
+}
+
+/// 取得中の保存が確保した空き容量の見込み。書いた分だけ減らし、破棄時に残りを返す。
+struct SpaceReservation {
+    pool: Arc<AtomicU64>,
+    /// 空きの判定と、見込みの増減を直列にする錠（[`BlobCache::space_lock`]）。
+    lock: Arc<std::sync::Mutex<()>>,
+    remaining: u64,
+}
+
+impl SpaceReservation {
+    /// `written` バイトが、ファイルシステムへ書き込まれた（空きに反映された）ので、
+    /// その分の見込みを戻す。呼び出し側は、書き込みの完了（flush の後）にだけ呼ぶ。
+    /// 錠を取るのは、空きの判定が、空きの読み取りから見込みの加算までの間に、
+    /// 書き込み済みの分の見込みが戻される（古い空きと新しい見込みが混ざる）のを防ぐため。
+    fn consume(&mut self, written: u64) {
+        let released = written.min(self.remaining);
+        if released > 0 {
+            let _serialized = self.lock.lock().unwrap();
+            self.pool.fetch_sub(released, Ordering::SeqCst);
+            self.remaining -= released;
+        }
+    }
+}
+
+impl Drop for SpaceReservation {
+    fn drop(&mut self) {
+        if self.remaining > 0 {
+            let _serialized = self.lock.lock().unwrap();
+            self.pool.fetch_sub(self.remaining, Ordering::SeqCst);
+        }
+    }
+}
+
+/// 最後の 1 チャンクを、ストリームの終わり（ダイジェストの検証）まで手元に置く。
+///
+/// ダイジェストの不一致は、全てのチャンクを読み終えた後の `Err` として届く。そのまま
+/// 流すと、クライアントは `Content-Length` 分の本文を受け取ってから異常を知ることになり、
+/// 応答が完結したように見える。最後のチャンクを検証の後まで送らなければ、不一致の時に
+/// 本文が必ず足りないまま終わる（応答が成功として完結しない）。
+///
+/// 保留するのは、クライアントへ送り出す側の最後の 1 チャンクだけである（REQ-0051。
+/// 溜めるのは 1 チャンクで、全体は載せない）。範囲指定の応答では、範囲で切り出した後の
+/// ストリームにかける。上流のストリームにかけると、範囲が末尾より手前なら、検証の前に
+/// 範囲の全体を送り切ってしまう。
+pub(crate) fn withhold_last_chunk(
+    stream: futures_util::stream::BoxStream<'static, std::io::Result<bytes::Bytes>>,
+) -> futures_util::stream::BoxStream<'static, std::io::Result<bytes::Bytes>> {
+    WithholdLast {
+        source: stream,
+        held: None,
+        finished: false,
+    }
+    .boxed()
+}
+
+/// [`withhold_last_chunk`] の実体。上流のストリーム（`source`）は、最後のチャンクを
+/// 送り終えた後も、この Stream が破棄されるまで持ち続ける。それが取得の枠と同じダイジェストの
+/// 錠（REQ-0091。`RelayHold`）の持ち主で、最後のチャンクを送る前や、読み終えた時点で
+/// 手放すと、本文を送り終える前に枠が空き、待たせている後続の要求が動き出してしまう。読み終えた後の `source` は、もう一度は読まない（検証がやり直される）。
+struct WithholdLast {
+    source: futures_util::stream::BoxStream<'static, std::io::Result<bytes::Bytes>>,
+    held: Option<bytes::Bytes>,
+    finished: bool,
+}
+
+impl futures_util::Stream for WithholdLast {
+    type Item = std::io::Result<bytes::Bytes>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        use std::task::Poll;
+        let this = &mut *self;
+        if this.finished {
+            return Poll::Ready(None);
+        }
+        loop {
+            match this.source.poll_next_unpin(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Some(Ok(chunk))) if chunk.is_empty() => continue,
+                Poll::Ready(Some(Ok(chunk))) => {
+                    if let Some(previous) = this.held.replace(chunk) {
+                        return Poll::Ready(Some(Ok(previous)));
+                    }
+                }
+                Poll::Ready(Some(Err(err))) => {
+                    this.finished = true;
+                    this.held = None;
+                    return Poll::Ready(Some(Err(err)));
+                }
+                Poll::Ready(None) => {
+                    this.finished = true;
+                    return Poll::Ready(this.held.take().map(Ok));
+                }
+            }
+        }
+    }
+}
+
+/// このプロセスの [`TmpFileGuard`] が所有している一時ファイルの名前（連番を含むので
+/// プロセス内で一意）。定期の掃除が、取得中のものを消さないために使う。
+static ACTIVE_TMP_FILES: Mutex<BTreeSet<std::ffi::OsString>> = Mutex::new(BTreeSet::new());
+
+/// `name` が、取得中の一時ファイルか（REQ-0074）。
+pub(crate) fn is_active_temp_file(name: &std::ffi::OsStr) -> bool {
+    ACTIVE_TMP_FILES.lock().unwrap().contains(name)
+}
+
+fn set_temp_file_active(path: &Path, active: bool) {
+    if let Some(name) = path.file_name() {
+        let mut files = ACTIVE_TMP_FILES.lock().unwrap();
+        if active {
+            files.insert(name.to_os_string());
+        } else {
+            files.remove(name);
+        }
+    }
+}
+
+/// 取得途中の一時ファイルの後始末。破棄された時（取得が失敗した時に加え、呼び出し側が
+/// 接続を閉じて取得の Future ごと破棄された時も）に、一時ファイルを直ちに消す。
+/// 定期の掃除（古い一時ファイルの削除）は、これを逃れたものだけが対象になる。
+struct TmpFileGuard {
+    state: Arc<std::sync::Mutex<TmpState>>,
+}
+
+/// 一時ファイルの作成と後始末の状態。作成を行う側（`spawn_blocking`）と
+/// [`TmpFileGuard`] が共有する。
+enum TmpState {
+    /// 作成中（まだ作られていないか、作られた直後）。
+    Creating,
+    /// 作成して、このガードが所有している（破棄で消す）。
+    Created(PathBuf),
+    /// 作成中に呼び出し側が破棄された。作成する側が、作れたら自分で消す。
+    Abandoned,
+    /// blob へ確定した（消してはならない）。
+    Disarmed,
+}
+
+impl TmpFileGuard {
+    fn creating() -> Self {
+        Self {
+            state: Arc::new(std::sync::Mutex::new(TmpState::Creating)),
+        }
+    }
+
+    fn path(&self) -> PathBuf {
+        match &*self.state.lock().unwrap() {
+            TmpState::Created(path) => path.clone(),
+            _ => panic!("作成済みの一時ファイルのパス"),
+        }
+    }
+
+    /// 一時ファイルが blob へ確定した（もう消してはならない）。
+    fn disarm(&mut self) {
+        let mut state = self.state.lock().unwrap();
+        if let TmpState::Created(path) = std::mem::replace(&mut *state, TmpState::Disarmed) {
+            set_temp_file_active(&path, false);
+        }
+    }
+}
+
+impl Drop for TmpFileGuard {
+    /// 同期の `remove_file` を直接呼ぶ。`Drop` からは非同期の処理を待てず、unlink は
+    /// 短時間で終わる。`spawn_blocking` に移すと、ランタイムの終了時や、破棄の直後に
+    /// 一時ファイルの有無を確かめる処理（REQ-0074）に対して後始末が遅れるため、そのままにしている。
+    fn drop(&mut self) {
+        let mut state = self.state.lock().unwrap();
+        match std::mem::replace(&mut *state, TmpState::Disarmed) {
+            TmpState::Created(path) => {
+                let _ = std::fs::remove_file(&path);
+                set_temp_file_active(&path, false);
+            }
+            // 作成中。作成する側が、作れたら消す。
+            TmpState::Creating => *state = TmpState::Abandoned,
+            TmpState::Abandoned | TmpState::Disarmed => {}
+        }
+    }
 }
 
 impl<S> BlobCache<S> {
@@ -1035,8 +1446,68 @@ impl<S> BlobCache<S> {
         Self {
             root: root.into(),
             source,
-            in_flight: Mutex::new(HashMap::new()),
+            in_flight: Arc::new(Mutex::new(HashMap::new())),
+            relay_wait_limit: RELAY_WAIT_LIMIT,
+            fetch_slots: None,
+            fetch_limit: None,
+            free_space: Arc::new(filesystem_free_space),
+            reserved_bytes: Arc::new(AtomicU64::new(0)),
+            space_lock: Arc::new(std::sync::Mutex::new(())),
+            last_relay_warning: Mutex::new(None),
         }
+    }
+
+    /// 上流から同時に取得する数を `limit` 件までにする（REQ-0091）。
+    pub fn with_fetch_limit(mut self, limit: usize) -> Self {
+        self.set_fetch_limit(limit);
+        self
+    }
+
+    pub fn set_fetch_limit(&mut self, limit: usize) {
+        self.fetch_slots = Some(Arc::new(Semaphore::new(limit)));
+        self.fetch_limit = Some(limit);
+    }
+
+    pub fn fetch_limit(&self) -> Option<usize> {
+        self.fetch_limit
+    }
+
+    /// 中継の後ろで待つ時間の上限を差し替える（テスト用。本番は [`RELAY_WAIT_LIMIT`]）。
+    pub fn set_relay_wait_limit(&mut self, limit: Duration) {
+        self.relay_wait_limit = limit;
+    }
+
+    pub fn relay_wait_limit(&self) -> Duration {
+        self.relay_wait_limit
+    }
+
+    /// `digest` の錠を持っている、または待っている要求の数（テスト用）。要求が錠の待ち行列に
+    /// 入ったことを、固定の待ち時間に頼らず確かめるため。
+    #[doc(hidden)]
+    pub fn in_flight_requests(&self, digest: &str) -> usize {
+        self.in_flight
+            .lock()
+            .unwrap()
+            .get(digest)
+            .map_or(0, |entry| entry.waiters.load(Ordering::SeqCst))
+    }
+
+    /// 空き容量の取得方法を差し替える（テスト用）。
+    pub fn set_free_space(&mut self, free_space: FreeSpaceFn) {
+        self.free_space = free_space;
+    }
+
+    /// 上流から取得する枠を 1 つ確保する。空きが無ければ空くまで待つ。待っている間に
+    /// 呼び出し元の Future が破棄されても、枠は何も確保していないので減らない。
+    async fn acquire_fetch_slot(&self) -> Option<OwnedSemaphorePermit> {
+        let slots = self.fetch_slots.as_ref()?;
+        // セマフォは閉じない。
+        Some(
+            Arc::clone(slots)
+                .acquire_owned()
+                .await
+                .expect("取得の枠のセマフォは閉じない"),
+        )
     }
 
     async fn exists(&self, path: &Path) -> Result<bool, BlobFetchError> {
@@ -1047,7 +1518,7 @@ impl<S> BlobCache<S> {
 
     /// ダイジェストごとの進行中ロックを予約する。返り値を drop すると
     /// （キャンセルされた場合を含め）必ず1回だけ解放される。
-    fn acquire_in_flight(&self, digest: &str) -> InFlightReservation<'_, S> {
+    fn acquire_in_flight(&self, digest: &str) -> InFlightReservation {
         let entry = {
             let mut map = self.in_flight.lock().unwrap();
             let entry = map.entry(digest.to_string()).or_default().clone();
@@ -1055,24 +1526,34 @@ impl<S> BlobCache<S> {
             entry
         };
         InFlightReservation {
-            cache: self,
+            map: Arc::clone(&self.in_flight),
             digest: digest.to_string(),
             entry,
         }
     }
 
-    fn release_in_flight(&self, digest: &str, entry: Arc<InFlightEntry>) {
-        let mut map = self.in_flight.lock().unwrap();
-        if entry.waiters.fetch_sub(1, Ordering::SeqCst) == 1 {
-            // 自分が最後の待機者だった場合のみ削除する。削除する前に
-            // map の中身が自分の掴んでいたエントリと同じかを確かめるのは、
-            // このチェックの直前に別の呼び出しが数え終えて新しいエントリを
-            // 作り直していた場合、それを消してしまわないようにするため。
-            if let Some(current) = map.get(digest) {
-                if Arc::ptr_eq(current, &entry) {
-                    map.remove(digest);
-                }
-            }
+    /// 同じダイジェストの錠を待つ。`None` は、待ちが上限を超え、かつ錠を持つ要求が中継中
+    /// なので、待つのをやめる、という意味。保存する要求の後ろでは上限を超えても待ち続ける
+    /// （保存が終われば内容を使えるので、独立に取得すると上流への取得が無駄に増える）。
+    /// 上限を超えた後に中継が始まれば、その時点でやめる。
+    ///
+    /// `timeout` で錠の待ちを打ち切って取り直すと待ち順を失うため、同じ待ちを持ち続ける。
+    /// この Future を破棄しても（クライアントの切断）、待ち行列から外れるだけで何も残らない。
+    async fn lock_unless_relay_outlasts(
+        &self,
+        entry: &InFlightEntry,
+    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        let mut relaying = entry.relaying.subscribe();
+        let limit = self.relay_wait_limit;
+        let give_up = async move {
+            tokio::time::sleep(limit).await;
+            // 送り手は `entry` が持つので、閉じることはない。
+            let _ = relaying.wait_for(|relaying| *relaying).await;
+        };
+        tokio::select! {
+            biased;
+            guard = Arc::clone(&entry.lock).lock_owned() => Some(guard),
+            () = give_up => None,
         }
     }
 
@@ -1103,6 +1584,15 @@ where
     ///
     /// 同じダイジェストへの並行な要求は、最初の1件だけが実際に取得を行い、
     /// 残りはその完了を待ってから保存済みの内容を返す。
+    ///
+    /// 注意: これは保存領域の空き容量の下限（REQ-0092）を判定しない。空きが下限を割って
+    /// いても保存する。クライアントへ配信する経路では使わず、[`BlobCache::get_or_relay`]
+    /// を使うこと（このメソッドは、部品の単体テストと、空きの判定が要らない内部の用途のため）。
+    ///
+    /// また、クライアントへ配信する経路で、同じインスタンスの [`BlobCache::get_or_relay`] と
+    /// 併用してはならない。このメソッドは同じダイジェストの錠を期限なしで待つため、中継の
+    /// 後ろに入ると、REQ-0091 の待ちの上限（[`RELAY_WAIT_LIMIT`]）が効かず、遅いクライアントが
+    /// 受信を終えるまで待たされる。
     pub async fn get(
         &self,
         upstream: &Upstream,
@@ -1145,16 +1635,187 @@ where
                 .map_err(BlobFetchError::Io)?;
         }
 
-        let (tmp_path, mut writer) = create_unique_tmp_file(path).await?;
-        if let Err(err) = self
-            .source
+        // 上流から取得する枠。一時ファイルを作る前に待つ（待っている間は何も確保しない）。
+        let _slot = self.acquire_fetch_slot().await;
+        let (mut tmp, mut writer) = create_unique_tmp_file(path).await?;
+        self.source
             .fetch_into(upstream, repository, digest, &mut writer)
-            .await
-        {
-            let _ = tokio::fs::remove_file(&tmp_path).await;
-            return Err(err);
+            .await?;
+        finalize_tmp_file(&mut tmp, writer, path).await
+    }
+}
+
+impl<S> BlobCache<S>
+where
+    S: BlobOpener,
+{
+    /// 保存済みならそのパスを返し、無ければ上流から取得して保存する（[`BlobCache::get`]
+    /// と同じ）。ただし、保存領域のファイルシステムの空きが下限を割りそうな時は、
+    /// 保存せず、上流から受け取る内容を中継する（REQ-0092）。
+    ///
+    /// `free_space_floor` は空き容量の下限（バイト）。判定は、保存を始める前に 1 回だけ行い、
+    /// 取得の途中では切り替えない。中継の間は、同じダイジェストの後続の要求を、中継が
+    /// 終わるまで待たせる（上流からの取得を 1 本に保つため。共有のバッファは持たない）。
+    /// 待たされた要求は、終わった後に保存済みかの確認と空きの判定をやり直す。
+    /// ただし、待ちが [`RELAY_WAIT_LIMIT`] を超えても中継が続いている時は、待つのをやめて
+    /// 独立に中継する（REQ-0091）。この要求は錠を持たないので、保存はしない
+    /// （錠を持つ要求の保存と競合するため）。
+    pub async fn get_or_relay(
+        &self,
+        upstream: &Upstream,
+        repository: &str,
+        digest: &str,
+        free_space_floor: u64,
+    ) -> Result<BlobSupply, BlobFetchError> {
+        let path = self.blob_path(digest)?;
+        if self.exists(&path).await? {
+            return Ok(BlobSupply::Stored(path));
         }
-        finalize_tmp_file(tmp_path, writer, path).await
+
+        let reservation = self.acquire_in_flight(digest);
+        let Some(guard) = self.lock_unless_relay_outlasts(&reservation.entry).await else {
+            drop(reservation);
+            // 取得の枠は通常どおり待つ。待つ間に保存されていれば、それを使う。
+            let slot = self.acquire_fetch_slot().await;
+            if self.exists(&path).await? {
+                return Ok(BlobSupply::Stored(path));
+            }
+            let opened = self.source.open(upstream, repository, digest).await?;
+            return Ok(relayed_supply(opened.content_length, opened.stream, slot));
+        };
+        if self.exists(&path).await? {
+            return Ok(BlobSupply::Stored(path));
+        }
+
+        // 取得の枠。他のダイジェストの取得が 32 件を超えている間はここで待つ。
+        let slot = self.acquire_fetch_slot().await;
+        let OpenedBlob {
+            content_length,
+            mut stream,
+        } = self.source.open(upstream, repository, digest).await?;
+
+        let Some(mut space) = self.reserve_space(content_length, free_space_floor) else {
+            // 中継。取得の枠と、同じダイジェストの錠・予約は、中継が終わる（クライアントが
+            // 受信を終えるか、接続を閉じてストリームが破棄される）まで持つ（REQ-0091）。
+            // 同じダイジェストの後続の要求は、その間この錠で待ち、手放された後に、
+            // 保存済みかの確認と空きの判定を最初からやり直す。待つ側は何も確保しない
+            // （バッファも枠も持たない）。待ちが上限を超えた要求は、独立に中継する（上を参照）。
+            // 本文を読まない接続が枠を占める長さは、書き込み停止の期限（REQ-0096）と送信元ごとの
+            // 接続数の上限（REQ-0097）で抑える。最後のチャンクの保留は、範囲の切り出しの後に
+            // 呼び出し側が行う（`RelayedBlob` を参照）。
+            let hold = RelayHold {
+                _slot: slot,
+                _relaying: RelayingMark::set(&reservation.entry),
+                _lock: guard,
+                _reservation: reservation,
+            };
+            return Ok(relayed_supply(content_length, stream, hold));
+        };
+
+        if let Some(parent) = path.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(BlobFetchError::Io)?;
+        }
+        let (mut tmp, mut writer) = create_unique_tmp_file(&path).await?;
+        {
+            use tokio::io::AsyncWriteExt;
+            // 緩衝（`BufWriter`）に入れただけの分は、まだファイルシステムの空きに反映されない。
+            // 見込みは、flush で書き込みが終わってから戻す（先に戻すと、空きの判定が、
+            // 書かれていない分を数え落とす）。
+            //
+            // 書き込みの途中で破棄された（クライアントの切断）時は、`space` の破棄で見込みを
+            // すぐ戻すが、tokio のブロッキングの書き込みは 1 回分（高々 2 MiB）だけ後から
+            // 完了しうる。その間は見込みがその分少ない。一時ファイルは破棄で削除され、書き込みが
+            // 終わって閉じれば全て解放されるので、ずれは一瞬で、下限（最低 1 GiB）に比べて小さい。
+            // これを埋めるには破棄の後まで書き込みを追う処理が要るため、受け入れる。
+            let mut unflushed = 0u64;
+            while let Some(chunk) = stream.next().await {
+                // ダイジェストの不一致は最後の要素の `Err` として届く（REQ-0024）。
+                let chunk = chunk.map_err(BlobFetchError::Io)?;
+                writer.write_all(&chunk).await.map_err(BlobFetchError::Io)?;
+                unflushed += chunk.len() as u64;
+                if unflushed >= WRITE_BUFFER_SIZE as u64 {
+                    writer.flush().await.map_err(BlobFetchError::Io)?;
+                    space.consume(std::mem::take(&mut unflushed));
+                }
+            }
+            writer.flush().await.map_err(BlobFetchError::Io)?;
+            space.consume(unflushed);
+        }
+        drop(space);
+        drop(slot);
+        let stored = finalize_tmp_file(&mut tmp, writer, &path).await?;
+        drop(guard);
+        Ok(BlobSupply::Stored(stored))
+    }
+
+    /// 保存を始めてよいかを判定し、よければ書く見込みの量を確保する。
+    /// `None` は、空きが下限を割りそうなので保存せず中継する、という意味。
+    ///
+    /// 空き（利用者が使える量）から、取得中の他の保存がこれから書く見込みの量と、
+    /// この blob の大きさを引いた残りが下限に満たなければ中継する。
+    /// 空きを調べられない時は、従来どおり保存する。
+    ///
+    /// 上流が長さを示さない時は、大きさが分からないので、保守的に見る。取得の途中で
+    /// 保存から中継へは切り替えられない（すでに書いた内容を捨てて取り直すことになる）ため、
+    /// 保存を始める前に、下限に加えて `max(下限, 1 GiB)` の余裕（長さの分からない blob が
+    /// 書く量の見込み）が残らなければ中継にする。余裕を見込んでも書く量は予約しない
+    /// （長さが分からず、予約する値が無い）。
+    fn reserve_space(&self, size: Option<u64>, floor: u64) -> Option<SpaceReservation> {
+        let margin = if size.is_none() {
+            floor.max(UNKNOWN_LENGTH_MARGIN_MINIMUM)
+        } else {
+            0
+        };
+        let size = size.unwrap_or(0);
+        // 空きの読み取りから見込みの加算までを、見込みの減算（`SpaceReservation::consume` /
+        // `drop`）と直列にする。間に他の保存が書き終えて見込みを戻すと、書く前の古い空きと
+        // 戻った後の見込みを組み合わせて、空きを多く見積もってしまう。
+        let serialized = self.space_lock.lock().unwrap();
+        let free = match (self.free_space)(&self.root) {
+            Ok(free) => free,
+            Err(err) => {
+                tracing::warn!(%err, "保存領域の空き容量を調べられないため、そのまま保存します");
+                // 判定はできないが、長さが分かっていれば、書く見込みは足す。足さないと、
+                // 空きを調べられるようになった後の判定が、この保存の書き込み中の分を数え落とす。
+                self.reserved_bytes.fetch_add(size, Ordering::SeqCst);
+                return Some(SpaceReservation {
+                    pool: Arc::clone(&self.reserved_bytes),
+                    lock: Arc::clone(&self.space_lock),
+                    remaining: size,
+                });
+            }
+        };
+        let others = self.reserved_bytes.fetch_add(size, Ordering::SeqCst);
+        let needed = floor
+            .saturating_add(others)
+            .saturating_add(size)
+            .saturating_add(margin);
+        if free < needed {
+            self.reserved_bytes.fetch_sub(size, Ordering::SeqCst);
+            drop(serialized);
+            self.warn_relay_only(free, floor);
+            return None;
+        }
+        Some(SpaceReservation {
+            pool: Arc::clone(&self.reserved_bytes),
+            lock: Arc::clone(&self.space_lock),
+            remaining: size,
+        })
+    }
+
+    fn warn_relay_only(&self, free: u64, floor: u64) {
+        let mut last = self.last_relay_warning.lock().unwrap();
+        let now = std::time::Instant::now();
+        if last.is_none_or(|at| now.duration_since(at) >= RELAY_WARNING_INTERVAL) {
+            *last = Some(now);
+            tracing::warn!(
+                free_bytes = free,
+                floor_bytes = floor,
+                "保存領域の空き容量が下限を割りそうなため、blob を保存せず中継だけ行います"
+            );
+        }
     }
 }
 
@@ -1166,6 +1827,10 @@ impl<S> BlobCache<S> {
     /// `get` と異なり `source` を使わず、呼び出し側が既に持っている内容を
     /// そのまま書き込む。マニフェストのタグ参照はダイジェストを事前に
     /// 知り得ないため、`get`（ダイジェストが既知であることが前提）は使えない。
+    ///
+    /// 注意: クライアントへ配信する経路で、同じインスタンスの [`BlobCache::get_or_relay`] と
+    /// 併用してはならない。[`BlobCache::get`] と同じく、同じダイジェストの錠を期限なしで待つため、
+    /// 中継の後ろに入ると REQ-0091 の待ちの上限が効かない。
     pub async fn store(&self, digest: &str, content: &[u8]) -> Result<PathBuf, BlobFetchError> {
         let path = self.blob_path(digest)?;
         if self.exists(&path).await? {
@@ -1196,12 +1861,11 @@ impl<S> BlobCache<S> {
                 .map_err(BlobFetchError::Io)?;
         }
 
-        let (tmp_path, mut writer) = create_unique_tmp_file(path).await?;
-        if let Err(err) = write_all_and_flush(&mut writer, content).await {
-            let _ = tokio::fs::remove_file(&tmp_path).await;
-            return Err(BlobFetchError::Io(err));
-        }
-        finalize_tmp_file(tmp_path, writer, path).await
+        let (mut tmp, mut writer) = create_unique_tmp_file(path).await?;
+        write_all_and_flush(&mut writer, content)
+            .await
+            .map_err(BlobFetchError::Io)?;
+        finalize_tmp_file(&mut tmp, writer, path).await
     }
 }
 
@@ -1223,7 +1887,7 @@ async fn write_all_and_flush(
 /// fsync し、rename 後は親ディレクトリも fsync してディレクトリエントリ
 /// の更新自体を永続化する。
 async fn finalize_tmp_file(
-    tmp_path: PathBuf,
+    tmp: &mut TmpFileGuard,
     writer: BufWriter<tokio::fs::File>,
     path: &Path,
 ) -> Result<PathBuf, BlobFetchError> {
@@ -1233,9 +1897,11 @@ async fn finalize_tmp_file(
         .await
         .map_err(BlobFetchError::Io)?;
     drop(writer);
-    tokio::fs::rename(&tmp_path, path)
+    tokio::fs::rename(tmp.path(), path)
         .await
         .map_err(BlobFetchError::Io)?;
+    // 確定した。以降は blob そのもので、一時ファイルとして消してはならない。
+    tmp.disarm();
     if let Some(parent) = path.parent() {
         let dir = tokio::fs::File::open(parent)
             .await
@@ -1243,6 +1909,104 @@ async fn finalize_tmp_file(
         dir.sync_all().await.map_err(BlobFetchError::Io)?;
     }
     Ok(path.to_path_buf())
+}
+
+#[cfg(test)]
+mod withhold_tests {
+    use super::withhold_last_chunk;
+    use futures_util::StreamExt;
+    use std::sync::Arc;
+
+    /// REQ-0091 / REQ-0092: 保留していた最後のチャンクを送る時にも、上流のストリーム
+    /// （取得の枠の持ち主）は手放さない。送り終えて、ストリームが破棄された時に手放す。
+    #[tokio::test]
+    async fn withheld_stream_keeps_the_source_alive_until_it_is_dropped() {
+        let owner = Arc::new(());
+        let kept = Arc::clone(&owner);
+        let source = futures_util::stream::iter([
+            Ok(bytes::Bytes::from_static(b"first")),
+            Ok(bytes::Bytes::from_static(b"last")),
+        ])
+        .map(move |item| {
+            let _held = &kept;
+            item
+        })
+        .boxed();
+        let mut stream = withhold_last_chunk(source);
+
+        assert_eq!(stream.next().await.unwrap().unwrap(), "first");
+        assert_eq!(stream.next().await.unwrap().unwrap(), "last");
+        assert_eq!(
+            Arc::strong_count(&owner),
+            2,
+            "最後のチャンクを送る時に手放した"
+        );
+        assert!(stream.next().await.is_none());
+        assert_eq!(Arc::strong_count(&owner), 2, "読み終えても、破棄までは持つ");
+        drop(stream);
+        assert_eq!(Arc::strong_count(&owner), 1);
+    }
+}
+
+#[cfg(test)]
+mod tmp_file_cancellation_tests {
+    use super::{create_unique_tmp_file, create_unique_tmp_file_with};
+    use std::time::Duration;
+
+    fn tmp_files(dir: &std::path::Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp."))
+            .collect()
+    }
+
+    /// REQ-0074: 一時ファイルを開いている最中に呼び出し側の Future が破棄されても、
+    /// 開く処理（`spawn_blocking`）はそのまま完了する。その結果の一時ファイルは残らない。
+    #[tokio::test]
+    async fn temp_file_opened_after_the_caller_was_dropped_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("blob");
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (proceed_tx, proceed_rx) = std::sync::mpsc::channel::<()>();
+
+        let creation = create_unique_tmp_file_with(&target, move || {
+            let _ = entered_tx.send(());
+            let _ = proceed_rx.recv_timeout(Duration::from_secs(10));
+        });
+        // 開く直前（ブロッキングの処理の中）で止まっている間に、呼び出し側を破棄する。
+        let timed_out = tokio::time::timeout(Duration::from_millis(200), creation)
+            .await
+            .is_err();
+        assert!(timed_out, "開く処理が止まっていない");
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("開く処理が始まっていない");
+        proceed_tx.send(()).unwrap();
+
+        // 開く処理が終わり、放棄を見て消すまで待つ。
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(tmp_files(dir.path()), Vec::<String>::new());
+    }
+
+    /// 作成に成功して受け取った後の破棄は、従来どおり一時ファイルを消す。確定したら消さない。
+    #[tokio::test]
+    async fn created_temp_file_is_removed_on_drop_unless_disarmed() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("blob");
+        let (guard, writer) = create_unique_tmp_file(&target).await.unwrap();
+        assert_eq!(tmp_files(dir.path()).len(), 1);
+        drop(writer);
+        drop(guard);
+        assert!(tmp_files(dir.path()).is_empty());
+
+        let (mut guard, writer) = create_unique_tmp_file(&target).await.unwrap();
+        drop(writer);
+        guard.disarm();
+        drop(guard);
+        assert_eq!(tmp_files(dir.path()).len(), 1, "確定した後は消さない");
+    }
 }
 
 #[cfg(test)]

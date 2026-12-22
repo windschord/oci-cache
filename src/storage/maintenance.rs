@@ -6,6 +6,7 @@
 //! |---|---|
 //! | アクセス記録の永続化 | 短い（`flush_interval`） |
 //! | 容量超過の blob の退避（起動直後は索引の再構成も） | 短い（`evict_interval`）。容量超過の通知でも起動 |
+//! | 取得途中の残骸（古い一時ファイル）の削除 | 1 時間（`temp_sweep_interval`）。長い周期の作業にも含まれる |
 //! | タグから外れたマニフェストの回収、残骸の削除、記録の整理（REQ-0082）、索引の最適化 | 長い（`housekeeping_interval`）。回収はタグの置換・削除の通知でも起動 |
 //!
 //! マニフェストの回収を blob の退避と別の周期にしているのは、前者がタグ索引の
@@ -37,6 +38,9 @@ pub struct MaintenanceSchedule {
     pub evict_interval: Duration,
     /// 回収・残骸の削除・索引の最適化の間隔。
     pub housekeeping_interval: Duration,
+    /// 取得途中の残骸（古い一時ファイル）だけを削除する間隔。長い周期の作業を待たず、
+    /// 中断された取得が残した一時ファイルが保存領域の空きを使い続けないようにする。
+    pub temp_sweep_interval: Duration,
     /// 保存内容の抜き取り検査の間隔（REQ-0077）。
     pub integrity_interval: Duration,
     /// 通知による起動の最小の間隔。
@@ -49,6 +53,7 @@ impl Default for MaintenanceSchedule {
             flush_interval: Duration::from_secs(30),
             evict_interval: Duration::from_secs(60),
             housekeeping_interval: Duration::from_secs(6 * 60 * 60),
+            temp_sweep_interval: Duration::from_secs(60 * 60),
             integrity_interval: Duration::from_secs(6 * 60 * 60),
             min_gap: Duration::from_secs(10),
         }
@@ -135,7 +140,12 @@ async fn maintenance_loop(layout: Arc<Layout>, schedule: MaintenanceSchedule) {
         Instant::now() + schedule.housekeeping_interval,
         schedule.housekeeping_interval,
     );
-    for ticker in [&mut flush, &mut evict, &mut housekeeping] {
+    // 残骸の掃除。起動時には `Layout` の組み立てが済ませているので、最初は 1 周期後。
+    let mut temp_sweep = interval_at(
+        Instant::now() + schedule.temp_sweep_interval,
+        schedule.temp_sweep_interval,
+    );
+    for ticker in [&mut flush, &mut evict, &mut housekeeping, &mut temp_sweep] {
         ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     }
     // 通知による起動が許される時刻。起動直後の周期の処理と重ねないため、
@@ -165,6 +175,13 @@ async fn maintenance_loop(layout: Arc<Layout>, schedule: MaintenanceSchedule) {
             }
             _ = housekeeping.tick() => {
                 run_housekeeping(&layout).await;
+            }
+            _ = temp_sweep.tick() => {
+                match layout.sweep_temp_files_once().await {
+                    Ok(0) => {}
+                    Ok(removed) => tracing::info!(removed, "取得途中の残骸を削除しました"),
+                    Err(err) => tracing::warn!(%err, "取得途中の残骸の削除に失敗しました"),
+                }
             }
             _ = async {
                 sleep_until(gc_allowed_at).await;
