@@ -2920,3 +2920,92 @@ fn free_space_floor_is_five_percent_of_capacity_with_a_one_gib_minimum() {
     assert_eq!(free_space_floor(1000 * GIB), 50 * GIB);
     assert_eq!(free_space_floor(u64::MAX), u64::MAX / 20);
 }
+
+/// REQ-0062 / REQ-0079 / REQ-0080: redb の依存を更新しても、以前の版が書いた
+/// `index.redb` / `denylist.redb` を同じ内容で開けること。
+///
+/// 他のテストは書くのも読むのも同じ版の redb なので、ファイル形式の非互換は
+/// 検出できない。非互換のまま出すと、既存の運用では起動できなくなり、拒否
+/// リストを引き継げない。`tests/fixtures/redb-4.6/` は redb 4.6.0 を使う版
+/// （9456a67）の `AccessIndex` / `DenyIndex` で書いて `compact` したもの。
+/// 更新の後の版で作り直すと、このテストの意味が無くなる。
+#[test]
+fn files_written_by_redb_4_6_are_read_and_stay_writable() {
+    use oci_cache::storage::{AccessIndex, DenyIndex, DenyKind, StoredTagState};
+
+    let digest = |n: u32| format!("sha256:{n:064x}");
+    let dir = tempdir().unwrap();
+    for name in ["index.redb", "denylist.redb"] {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/redb-4.6")
+            .join(name);
+        std::fs::copy(fixture, dir.path().join(name)).unwrap();
+    }
+
+    let check = || {
+        let index = AccessIndex::open(dir.path().join("index.redb")).unwrap();
+        let records: Vec<(String, u64)> = index
+            .snapshot()
+            .into_iter()
+            .take(2)
+            .map(|r| (r.digest, r.size))
+            .collect();
+        assert_eq!(records, [(digest(1), 111), (digest(2), 222)]);
+        assert!(index.is_manifest(&digest(1)) && !index.is_manifest(&digest(2)));
+        let routing = index.load_routing().unwrap();
+        assert_eq!(routing.fingerprint.as_deref(), Some("fixture-fingerprint"));
+        assert_eq!(
+            routing.entries,
+            [("library/nginx".to_string(), "docker.io".to_string())]
+        );
+        assert_eq!(
+            index.load_tag_states().unwrap(),
+            [StoredTagState {
+                upstream: "docker.io".to_string(),
+                repository: "library/nginx".to_string(),
+                tag: "1.27".to_string(),
+                digest: digest(1),
+                fetched_at_unix_ms: 1_790_000_000_123,
+            }]
+        );
+
+        let deny = DenyIndex::open(dir.path().join("denylist.redb")).unwrap();
+        assert!(deny.is_tag_denied("library/redis", "7"));
+        assert!(deny.is_repository_denied("org/blocked"));
+        // 3 は手動、4 と 5 はタグ（config・層も含む指定）、6 はリポジトリ由来。
+        // 7 は指定の無いリポジトリの層なので、拒否されない
+        for n in 3..=6 {
+            assert!(deny.is_digest_denied(&digest(n)), "{n}");
+        }
+        assert!(!deny.is_digest_denied(&digest(7)));
+        let entries = deny.list();
+        let find = |kind, value: &str| {
+            entries
+                .iter()
+                .find(|e| e.kind == kind && e.value == value)
+                .unwrap()
+        };
+        assert_eq!(
+            find(DenyKind::Digest, &digest(3)).reason,
+            "手動で登録した理由"
+        );
+        assert!(find(DenyKind::Tag, "library/redis:7").include_layers);
+        assert_eq!(
+            find(DenyKind::Digest, &digest(5)).sources,
+            ["library/redis:7"]
+        );
+        assert_eq!(find(DenyKind::Digest, &digest(6)).sources, ["org/blocked"]);
+        (index, deny)
+    };
+
+    {
+        let (index, deny) = check();
+        index.touch(&digest(8), 888);
+        index.flush().unwrap();
+        index.compact().unwrap();
+        deny.add(DenyKind::Digest, &digest(9), "").unwrap();
+    }
+    let (index, deny) = check();
+    assert!(index.contains(&digest(8)));
+    assert!(deny.is_digest_denied(&digest(9)));
+}

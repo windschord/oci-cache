@@ -2,9 +2,9 @@
 name = "oci-cache"
 version = "0.0.0"
 edition = "2021"
-# 依存のうち最も新しい版を要求するのが redb 4.2（1.90）。次いで jsonwebtoken と
+# 依存のうち最も新しい版を要求するのが redb 5（1.90）。次いで jsonwebtoken と
 # icu_* が 1.88、idna_adapter が 1.86。ここを下げるには依存を古い版へ固定する
-# 必要があり、redb 4 は索引の前提（README の技術選定）なので下げない。
+# 必要があり、redb は索引の前提（README の技術選定）なので下げない。
 # この値が実際に守られているかは ci.yml の msrv ジョブが確かめる
 rust-version = "1.90"
 description = "複数の上流レジストリに対応する、パス透過なプルスルーキャッシュ"
@@ -42,7 +42,7 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 bytes = "1"
 
 # 保存とインデックス（REQ-0020 / REQ-0050）
-redb = "4"
+redb = "5"
 sha2 = "0.11"
 hex = "0.4"
 
