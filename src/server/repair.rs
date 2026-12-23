@@ -376,7 +376,6 @@ fn uncommitted(state: &AppState, entry: &DenyEntry, walk: &Walk) -> BTreeSet<Str
 /// 件数と、未取得のダイジェストを返す。
 async fn refresh_pending(state: &AppState, entry: &DenyEntry) -> (usize, BTreeSet<String>) {
     let (recorded, unreadable) = state.layout().recorded_roots().await;
-    state.repairs.set_unreadable_records(!unreadable.is_empty());
     let roots = roots_for(entry, &recorded);
     let walk = if roots.is_empty() {
         Walk::default()
@@ -386,6 +385,11 @@ async fn refresh_pending(state: &AppState, entry: &DenyEntry) -> (usize, BTreeSe
     let missing = unobtained(entry, &walk);
     let uncommitted = uncommitted(state, entry, &walk);
     let count = state.repairs.set_pending(entry, &missing, uncommitted);
+    // ここで数え直すのは 1 件の拒否だけなので、表示は消さない（消すのは、全ての
+    // 拒否を導出し直す巡回）。
+    if !unreadable.is_empty() {
+        state.repairs.set_unreadable_records(true);
+    }
     (count, missing.into_keys().collect())
 }
 
@@ -407,9 +411,10 @@ pub(crate) async fn derive_denials(state: &Arc<AppState>) -> Derivation {
     }
     // タグの記録は、拒否の数によらず一度だけ読む。
     let (recorded, unreadable_records) = state.layout().recorded_roots().await;
-    state
-        .repairs
-        .set_unreadable_records(!unreadable_records.is_empty());
+    // 一覧の表示は、増える方はすぐに付け、消すのは導出を加え終えてからにする。
+    if !unreadable_records.is_empty() {
+        state.repairs.set_unreadable_records(true);
+    }
     for record in &unreadable_records {
         if state.repairs.first_time(record.label()) {
             tracing::error!(record = %record.label(), error = %record.error, "タグの記録を読めません。拒否した内容は、別の名前での取得を止め切れていない可能性があります");
@@ -488,6 +493,9 @@ pub(crate) async fn derive_denials(state: &Arc<AppState>) -> Derivation {
         );
     }
     derived.unreadable_records = !unreadable_records.is_empty();
+    state
+        .repairs
+        .set_unreadable_records(derived.unreadable_records);
     derived
 }
 
@@ -503,6 +511,18 @@ pub(crate) struct Derivation {
     unreadable_records: bool,
     /// 拒否リストへ書けなかった最初の誤り。
     pub(crate) failed: Option<DenyError>,
+}
+
+/// 取得元が拒否しているリポジトリ参照かタグで、`digest` をまだ拒否していないか。
+///
+/// 親を辿れない間は、拒否の対象に含まれるかを確かめられないので、保存を控える。
+/// 拒否していない取得元が他にあっても控える（保存した内容は全ての名前で共有する）。
+fn held_by_source(state: &AppState, digest: &str, sources: &[ManifestSource]) -> bool {
+    !state.deny().is_digest_denied(digest)
+        && sources.iter().any(|source| {
+            state.deny().is_repository_denied(&source.repository)
+                || state.deny().is_tag_denied(&source.repository, &source.tag)
+        })
 }
 
 /// 書き込めない状態が続く間は、一度だけ知らせる。
@@ -553,6 +573,10 @@ async fn fetch_one(
         }
         LocalManifest::Mismatch => {
             state.layout().discard_manifest(digest).await;
+            // 今回の取得が失敗しても、次の巡回で取り直す。
+            state
+                .repairs
+                .add_damaged(digest.to_string(), sources.to_vec());
         }
         LocalManifest::Absent | LocalManifest::DeviceError(_) => {}
         LocalManifest::Unreadable(err) => {
@@ -604,12 +628,23 @@ async fn fetch_one(
             attempt.later = true;
             continue;
         }
+        // 取得の間に拒否が登録されうるので、保存の直前にもう一度確かめる。拒否の
+        // 登録と同じ排他を持ったまま書く。
+        let permit = async {
+            state.run_repair_hook("store").await;
+            let tags = state.layout().lock_tags().await;
+            (!held_by_source(state, digest, sources)).then_some(tags)
+        };
         match state
             .manifest_cache()
-            .restore(upstream, &source.repository, digest)
+            .restore(upstream, &source.repository, digest, permit)
             .await
         {
-            Ok(size) => {
+            Ok(None) => {
+                attempt.later = true;
+                return attempt;
+            }
+            Ok(Some(size)) => {
                 state.layout().record_hit(digest, size).await;
                 tracing::warn!(%digest, upstream = %source.upstream, "保存内容を上流から取り直して修復しました");
                 attempt.done = true;
@@ -785,7 +820,9 @@ async fn pass(state: &Arc<AppState>, restored: &HashSet<String>) -> RepairReport
         .retain(|key, _| targets.contains_key(&key.0));
     // 拒否への追加が済むまで保留する（状態は残し、後の巡回でやり直す）。
     let before = targets.len();
-    targets.retain(|digest, _| !derived.held.contains(digest));
+    targets.retain(|digest, sources| {
+        !derived.held.contains(digest) && !held_by_source(state, digest, sources)
+    });
     report.waiting += before - targets.len();
     let (batch, held) = select_batch(
         targets,
@@ -922,9 +959,14 @@ async fn note_answers(
                 return false;
             }
         }
-        // 捨てた内容を取り直せる上流が 1 つも無い場合も、同じ回数と時間で確かめる
-        // （回収を止め続けないように）。
-        let no_source = settled && attempt.answers.is_empty() && state.layout().is_damaged(digest);
+        // 捨てた内容や無い内容を取り直せる上流が 1 つも無い場合も、同じ回数と時間で
+        // 確かめる（回収を止め続けないように）。
+        let absent_content = state.layout().is_damaged(digest)
+            || state
+                .layout()
+                .blob_path(digest)
+                .is_ok_and(|path| !path.exists());
+        let no_source = settled && attempt.answers.is_empty() && absent_content;
         let absence = absent.entry(digest.to_string()).or_insert_with(|| Absence {
             next_at: None,
             definite: Streak::starting(now),

@@ -6320,7 +6320,20 @@ async fn a_denial_with_an_unreadable_tag_record_stays_visible() {
     assert_eq!(flagged(denylist(&admin).await), 1);
 
     std::fs::remove_dir_all(&broken).unwrap();
+    // 別の拒否の登録は、他の拒否を導出し直さないので、表示を消さない。
+    deny_repository(&admin, ALIAS, false).await;
+    assert!(flagged(denylist(&admin).await) > 0);
+    // 読めるようになっても、導出を加え終えるまでは表示を消さない。
+    let during = Arc::new(std::sync::Mutex::new(Vec::new()));
+    {
+        let (admin, during) = (admin.clone(), during.clone());
+        once_at(&state, "derive", async move {
+            let listed = denylist(&admin).await;
+            *during.lock().unwrap() = listed;
+        });
+    }
     state.run_repair_once().await;
+    assert!(flagged(during.lock().unwrap().clone()) > 0);
     assert_eq!(flagged(denylist(&admin).await), 0);
 }
 
@@ -6371,4 +6384,240 @@ async fn a_recovered_tag_index_is_checked_even_if_another_becomes_unreadable() {
     second.store(true, std::sync::atomic::Ordering::SeqCst);
     state.run_repair_once().await;
     assert_eq!(std::fs::read(&file).unwrap(), img.manifest);
+}
+
+/// `damaged_child_cache` の子を起動時の検査で捨てて、取り直しを待たせた状態。子の
+/// 取得元は `REPO:multi` と、拒否しない `ALIAS:copy` の 2 つ。2 つ目は、親の読み取り
+/// を失敗させる切り替え。
+async fn waiting_child(
+    server: &MockServer,
+) -> (
+    TempDir,
+    Image,
+    Arc<AppState>,
+    Arc<std::sync::atomic::AtomicBool>,
+) {
+    let (dir, child) = damaged_child_cache(server).await;
+    let parent = digest_of(&image_index(&[&child]));
+    oci_cache::storage::Layout::new(dir.path(), Some(u64::MAX))
+        .unwrap()
+        .put_tag("docker.io", ALIAS, "copy", &parent)
+        .await
+        .unwrap();
+    let hex = parent.replace("sha256:", "");
+    let fault = switch(false);
+    let on = fault.clone();
+    let state = restart_with(dir.path(), &server.uri(), |state| {
+        state.with_read_fault_for_test(Arc::new(move |path: &std::path::Path| {
+            (on.load(std::sync::atomic::Ordering::SeqCst) && path.ends_with(&hex))
+                .then(|| std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        }))
+    })
+    .await;
+    (dir, child, state, fault)
+}
+
+/// REQ-0101: 捨てた子の親を辿れない間に、取得元のリポジトリ参照かタグを拒否した
+/// 場合は、子のダイジェストを拒否に加えるまで取り直さない。
+#[tokio::test]
+async fn a_waiting_child_of_a_denied_source_is_not_stored_until_it_is_denied() {
+    for parent in ["unreadable", "evicted", "moved and collected"] {
+        for (kind, value) in [("repository", "nginx"), ("tag", "nginx:multi")] {
+            let server = MockServer::start().await;
+            let (dir, child, state, fault) = waiting_child(&server).await;
+            let admin = build_admin_router(state.clone(), TOKEN);
+            let client = build_router_shared(state.clone());
+            let index = digest_of(&image_index(&[&child]));
+            if parent == "unreadable" {
+                fault.store(true, std::sync::atomic::Ordering::SeqCst);
+            } else {
+                std::fs::remove_file(blob_file(dir.path(), &index)).unwrap();
+            }
+            if parent == "moved and collected" {
+                let other = image("c2", "l2");
+                for (repository, tag) in [(REPO, "multi"), (ALIAS, "copy")] {
+                    state
+                        .layout()
+                        .put_tag("docker.io", repository, tag, &other.manifest_digest)
+                        .await
+                        .unwrap();
+                }
+            }
+            let (status, body) = if kind == "tag" {
+                deny_tag(&admin, value, true).await
+            } else {
+                deny_repository(&admin, value, true).await
+            };
+            let case = format!("{parent}/{kind}: {status} {body}");
+            assert_eq!(body["registered"], true, "{case}");
+
+            let file = blob_file(dir.path(), &child.manifest_digest);
+            for _ in 0..2 {
+                assert!(state.run_repair_once().await.waiting > 0, "{case}");
+                assert!(!file.exists(), "{case}");
+            }
+            assert_ne!(
+                get_status(&client, &alias_manifest(&child.manifest_digest)).await,
+                StatusCode::OK,
+                "{case}"
+            );
+
+            // 解除するか、ダイジェストを直接登録すれば取り直す。
+            if kind == "tag" {
+                assert_eq!(
+                    deny(&admin, "digest", &child.manifest_digest).await,
+                    StatusCode::OK,
+                    "{case}"
+                );
+            } else {
+                assert_eq!(
+                    lift(&admin, kind, value).await.0,
+                    StatusCode::NO_CONTENT,
+                    "{case}"
+                );
+            }
+            let fetched = state.run_repair_once().await.fetched;
+            assert!(fetched.contains(&child.manifest_digest), "{case}");
+        }
+    }
+}
+
+/// REQ-0101: 取り直しで上流へ問い合わせている間に取得元を拒否した場合も、子を保存
+/// しない。
+#[tokio::test]
+async fn a_denial_registered_during_a_refetch_stops_the_store() {
+    let server = MockServer::start().await;
+    let (dir, child, state, fault) = waiting_child(&server).await;
+    fault.store(true, std::sync::atomic::Ordering::SeqCst);
+    let admin = build_admin_router(state.clone(), TOKEN);
+    once_at(&state, "store", async move {
+        let (_, body) = deny_repository(&admin, REPO, false).await;
+        assert_eq!(body["registered"], true, "{body}");
+    });
+    let report = state.run_repair_once().await;
+    assert!(report.fetched.is_empty(), "{report:?}");
+    assert!(report.waiting > 0, "{report:?}");
+    assert!(!blob_file(dir.path(), &child.manifest_digest).exists());
+}
+
+/// REQ-0099: 稼働中の巡回で、ダイジェストが一致しない内容を捨てた後に取得が一時的に
+/// 失敗しても、次の巡回で取り直す。
+#[tokio::test]
+async fn content_discarded_by_a_pass_is_retried_after_a_passing_failure() {
+    let server = MockServer::start().await;
+    let (amd64, _) = partly_cached_index(&server).await;
+    let dir = tempfile::tempdir().unwrap();
+    let state = new_state(dir.path(), &server.uri());
+    let client = build_router_shared(state.clone());
+    let admin = build_admin_router(state.clone(), TOKEN);
+    for reference in ["multi", amd64.manifest_digest.as_str()] {
+        assert_eq!(
+            get_status(&client, &tag_uri(REPO, reference)).await,
+            StatusCode::OK
+        );
+    }
+    assert_eq!(deny_repository(&admin, REPO, false).await.0, StatusCode::OK);
+    let file = blob_file(dir.path(), &amd64.manifest_digest);
+    std::fs::write(&file, b"damaged").unwrap();
+    server.reset().await;
+    register_anonymous_v2(&server).await;
+    fail_manifest(&server, REPO, &amd64.manifest_digest, 1).await;
+    register_manifest(&server, REPO, &amd64.manifest_digest, &amd64.manifest).await;
+
+    assert!(state.run_repair_once().await.fetched.is_empty());
+    assert!(!file.exists());
+    assert_eq!(
+        state.run_repair_once().await.fetched,
+        vec![amd64.manifest_digest.clone()]
+    );
+}
+
+/// REQ-0099: 起動時に辿れず残った印は、回収を止めない。
+#[tokio::test]
+async fn a_leftover_marker_does_not_stop_collection() {
+    let server = MockServer::start().await;
+    let (_, arm64) = partly_cached_index(&server).await;
+    let dir = tempfile::tempdir().unwrap();
+    let state = new_state(dir.path(), &server.uri());
+    let client = build_router_shared(state.clone());
+    assert_eq!(
+        get_status(&client, &tag_uri(REPO, "multi")).await,
+        StatusCode::OK
+    );
+    let marker = blob_file(dir.path(), &arm64.manifest_digest).with_extension("damaged");
+    std::fs::write(marker, b"").unwrap();
+    let orphan = image("c2", "l2");
+    state
+        .layout()
+        .store_blob(&orphan.layer_digest, &orphan.layer)
+        .await
+        .unwrap();
+    state.layout().collect_garbage().await.unwrap();
+    assert!(!blob_file(dir.path(), &orphan.layer_digest).exists());
+}
+
+/// REQ-0099: 捨てて取り直しを待つ子があれば、起動し直した後も層を回収しない。
+#[tokio::test]
+async fn a_discarded_child_still_blocks_collection_after_another_restart() {
+    let server = MockServer::start().await;
+    let (dir, child) = damaged_child_cache(&server).await;
+    fail_manifest(&server, REPO, &child.manifest_digest, u64::MAX).await;
+    restart(dir.path(), &server.uri())
+        .await
+        .flush_pending()
+        .await
+        .unwrap();
+    let state = restart(dir.path(), &server.uri()).await;
+    state.layout().collect_garbage().await.unwrap();
+    assert!(blob_file(dir.path(), &child.layer_digest).exists());
+}
+
+/// REQ-0098 / REQ-0099: タグの記録を作り直す時、捨てて取り直しを待つ内容のタグは
+/// 残し、その層を回収しない。
+#[tokio::test]
+async fn rebuild_keeps_a_tag_whose_discarded_content_waits_for_repair() {
+    let server = MockServer::start().await;
+    register_anonymous_v2(&server).await;
+    let img = image("c1", "l1");
+    let dir = damaged_cache(&server, &img).await;
+    fail_manifest(&server, REPO, &img.manifest_digest, u64::MAX).await;
+    restart(dir.path(), &server.uri())
+        .await
+        .flush_pending()
+        .await
+        .unwrap();
+    break_tag_index(dir.path(), "docker.io");
+
+    let state = restart(dir.path(), &server.uri()).await;
+    assert!(index_json(dir.path()).contains(&img.manifest_digest));
+    state.layout().collect_garbage().await.unwrap();
+    assert!(blob_file(dir.path(), &img.layer_digest).exists());
+}
+
+/// REQ-0099: 捨てていないのに無い内容も、取り直せる上流が分からない状態が続けば、
+/// 回収を止める理由にしない。
+#[tokio::test]
+async fn collection_resumes_for_missing_content_without_a_source() {
+    let server = MockServer::start().await;
+    register_anonymous_v2(&server).await;
+    let img = image("c1", "l1");
+    publish(&server, REPO, "1.27", &img).await;
+    let dir = tempfile::tempdir().unwrap();
+    cache_and_close(dir.path(), &server, &[("1.27", &img)]).await;
+    std::fs::remove_file(blob_file(dir.path(), &img.manifest_digest)).unwrap();
+    // タグの記録がある上流を、設定から外して起動する。
+    let config = RoutingConfig {
+        upstreams: vec![Upstream::new("ghcr.io", server.uri())],
+        ..Default::default()
+    };
+    let state = Arc::new(AppState::new(config, dir.path()));
+    state.repair_storage().await;
+    let layer = blob_file(dir.path(), &img.layer_digest);
+    state.run_repair_once().await;
+    hourly_passes(&state, 1).await;
+    state.layout().collect_garbage().await.unwrap();
+    assert!(layer.exists());
+    hourly_passes(&state, 1).await;
+    state.layout().collect_garbage().await.unwrap();
+    assert!(!layer.exists());
 }

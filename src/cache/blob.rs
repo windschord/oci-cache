@@ -1880,15 +1880,23 @@ impl<S> BlobCache<S> {
     /// 保存済みの内容があっても、`content` に置き換える（読めなくなった内容の
     /// 取り直しに使う。REQ-0099）。一時ファイルを改名して重ねるので、途中で失敗
     /// しても元の内容は残る。
-    pub(crate) async fn replace(
+    ///
+    /// `permit` は、同じダイジェストの錠を取った後に待つ。`None` なら書かずに
+    /// `false` を返し、値は書き終えるまで持つ。
+    pub(crate) async fn replace<P>(
         &self,
         digest: &str,
         content: &[u8],
-    ) -> Result<PathBuf, BlobFetchError> {
+        permit: impl std::future::Future<Output = Option<P>>,
+    ) -> Result<bool, BlobFetchError> {
         let path = self.blob_path(digest)?;
         let reservation = self.acquire_in_flight(digest);
         let _guard = reservation.entry.lock.lock().await;
-        self.write_and_store(content, &path).await
+        let Some(_permit) = permit.await else {
+            return Ok(false);
+        };
+        self.write_and_store(content, &path).await?;
+        Ok(true)
     }
 
     async fn write_and_store(

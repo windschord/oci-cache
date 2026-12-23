@@ -182,9 +182,10 @@ async fn list_denylist(State(admin): State<Arc<AdminState>>) -> Response {
         .list()
         .into_iter()
         .map(|entry| ListedEntry {
-            pending_manifests: admin.app.repairs.pending_of(&entry),
+            // 巡回は未完了の件数を書いてからこの表示を消すので、逆の順に読む。
             unreadable_tag_records: entry.kind != DenyKind::Digest
                 && admin.app.repairs.has_unreadable_records(),
+            pending_manifests: admin.app.repairs.pending_of(&entry),
             entry,
         })
         .collect();

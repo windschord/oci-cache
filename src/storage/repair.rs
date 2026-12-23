@@ -147,7 +147,9 @@ impl Layout {
                     Ok(path) => tokio::fs::try_exists(&path).await.unwrap_or(true),
                     Err(_) => false,
                 };
-                if stored {
+                // 捨てて取り直しを待つ内容のタグは残す（落とすと、健全な層が回収
+                // される）。
+                if stored || self.is_damaged(&state.digest) {
                     entries.push((
                         state.repository.clone(),
                         state.tag.clone(),
@@ -353,6 +355,9 @@ impl Layout {
                 false
             }
             LocalManifest::Absent if indexed => {
+                if self.has_damage_marker(digest) {
+                    self.lock_damaged().insert(digest.to_string());
+                }
                 tracing::error!(
                     %digest,
                     "タグの記録が指すマニフェストがありません。上流から取り直します"
@@ -360,7 +365,11 @@ impl Layout {
                 true
             }
             // 前の起動で壊れていて捨てたもの。取得していない子とは区別する。
-            LocalManifest::Absent if self.has_damage_marker(digest) => true,
+            // 辿れた分は、取り直すまで回収を見送るために覚える。
+            LocalManifest::Absent if self.has_damage_marker(digest) => {
+                self.lock_damaged().insert(digest.to_string());
+                true
+            }
             // 子が無いのは普通（取得していないプラットフォーム）。再検証状態
             // だけが指すものは、退避されていることがある。
             LocalManifest::Absent => return (false, Some(Vec::new())),
@@ -453,6 +462,12 @@ impl Layout {
     /// 壊れていて捨てた内容で、まだ取り直せていないか。
     pub(crate) fn is_damaged(&self, digest: &str) -> bool {
         self.lock_damaged().contains(digest) || self.has_damage_marker(digest)
+    }
+
+    /// このプロセスが捨てた内容か、前の起動で捨てて今回辿れた内容で、まだ取り直せて
+    /// いないか。
+    pub(super) fn is_discarded(&self, digest: &str) -> bool {
+        self.lock_damaged().contains(digest)
     }
 
     fn lock_damaged(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {

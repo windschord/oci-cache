@@ -308,3 +308,29 @@ test("タグを選んだ拒否で登録済みだが問題がある分は、止�
   await expect(message).not.toContainText("失敗:");
   await expect(page.locator('[data-role="denylist-rows"]')).toContainText("未完了のマニフェスト 1 件");
 });
+
+test("読めないタグの記録がある拒否は、止め切れていない可能性を一覧に出す", async ({ page }) => {
+  const repo = uniqueRepo("e2e-unreadable-record/app");
+  await warm(repo, "v1");
+  await page.route("**/admin/api/denylist", (route) =>
+    route.fulfill({
+      json: [
+        {
+          kind: "repository",
+          value: repo,
+          reason: "テスト",
+          registered_at: 0,
+          manual: true,
+          include_layers: false,
+          sources: [],
+          unreadable_tag_records: true,
+        },
+      ],
+    }),
+  );
+  await openAdmin(page, repo);
+
+  await expect(page.locator('[data-role="denylist-rows"]')).toContainText(
+    "読めないタグの記録があります（止め切れていない可能性があります）",
+  );
+});

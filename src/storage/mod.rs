@@ -1327,7 +1327,8 @@ impl Layout {
             // 上流に繰り返し無いと答えられたマニフェストは、参照を持たないものとする。
             // そのマニフェストだけが指す層は回収されうるが、戻れば取得し直せる。
             // 保存し直されたものは、その印を外す。
-            let discarded = self.is_damaged(&digest)
+            // 主記憶の分だけを見る。辿れずに残った印のために回収を止めない。
+            let discarded = self.is_discarded(&digest)
                 && match self.blobs.blob_path(&digest) {
                     Ok(path) => !tokio::fs::try_exists(&path).await.unwrap_or(true),
                     Err(_) => false,

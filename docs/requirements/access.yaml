@@ -619,7 +619,7 @@ requirements:
 
   - id: REQ-0101
     title: 修復の後と起動時の拒否の導出のやり直し
-    statement: システムは、待ち受けを始める前と、保存内容を取り直した後と、未完了のものを再試行する時に、登録済みのリポジトリの拒否とタグの拒否の両方について、手元の内容から導出できるダイジェストを拒否に加えなければならない。拒否している内容は、修復の前と途中と後のいずれでも返してはならない。拒否の対象から辿れるマニフェストは、拒否への追加を終えるまで、取り直して保存してはならない。内容を読んでから書くまでの間に、拒否が解除されて登録し直された場合は、読んだ内容を新しい登録に加えてはならない。保存内容かタグの記録を読めないために導出し切れない拒否は、拒否の一覧で分かるようにし、起動し直さなくても再試行しなければならない
+    statement: システムは、待ち受けを始める前と、保存内容を取り直した後と、未完了のものを再試行する時に、登録済みのリポジトリの拒否とタグの拒否の両方について、手元の内容から導出できるダイジェストを拒否に加えなければならない。拒否している内容は、修復の前と途中と後のいずれでも返してはならない。拒否の対象から辿れるマニフェストは、そのマニフェスト自身のダイジェストを拒否に加えるまで、取り直して保存してはならない。取得元が拒否しているリポジトリ参照かタグであるマニフェストも、そのダイジェストを拒否するまで、同じとする。内容を読んでから書くまでの間に、拒否が解除されて登録し直された場合は、読んだ内容を新しい登録に加えてはならない。保存内容かタグの記録を読めないために導出し切れない拒否は、拒否の一覧で分かるようにし、起動し直さなくても再試行しなければならない
     type: functional
     status: active
     priority: must
@@ -649,6 +649,12 @@ requirements:
         ref: tests/access.rs::a_child_of_an_uncommitted_denial_is_not_stored_by_the_repair
       - kind: server-test
         ref: tests/access.rs::a_denial_with_an_unreadable_tag_record_stays_visible
+      - kind: server-test
+        ref: tests/access.rs::a_waiting_child_of_a_denied_source_is_not_stored_until_it_is_denied
+      - kind: server-test
+        ref: tests/access.rs::a_denial_registered_during_a_refetch_stops_the_store
+      - kind: e2e
+        ref: e2e/tests/admin.spec.js::読めないタグの記録がある拒否は、止め切れていない可能性を一覧に出す
 
 
   - id: REQ-0102

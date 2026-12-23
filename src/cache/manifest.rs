@@ -1075,13 +1075,15 @@ impl ManifestCache {
 
     /// REQ-0099 / REQ-0102: 保存内容が無いか使えないマニフェストを、ダイジェストで
     /// 上流から取得し、内容を照合してから保存（読めない実体があれば置き換え）して
-    /// 記録する。大きさ（バイト）を返す。配信はしない。
-    pub(crate) async fn restore(
+    /// 記録する。大きさ（バイト）を返す。配信はしない。`permit` が `None` を返した
+    /// 時は保存せず `None`（取得の間に拒否された場合。[`BlobCache::replace`]）。
+    pub(crate) async fn restore<P>(
         &self,
         upstream: &Upstream,
         repository: &str,
         digest: &str,
-    ) -> Result<u64, BlobFetchError> {
+        permit: impl std::future::Future<Output = Option<P>>,
+    ) -> Result<Option<u64>, BlobFetchError> {
         let content = self
             .source
             .fetch_by_digest(upstream, repository, digest)
@@ -1092,9 +1094,11 @@ impl ManifestCache {
                 "取得した内容がダイジェストと一致しません",
             )));
         }
-        self.digest_store.replace(digest, &content).await?;
+        if !self.digest_store.replace(digest, &content, permit).await? {
+            return Ok(None);
+        }
         self.record(digest);
-        Ok(content.len() as u64)
+        Ok(Some(content.len() as u64))
     }
 
     /// ダイジェスト参照のマニフェストを、記録が無いときに上流から取り直して
