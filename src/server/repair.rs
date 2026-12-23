@@ -830,7 +830,7 @@ async fn pass(state: &Arc<AppState>, restored: &HashSet<String>) -> RepairReport
         if let Some(err) = &next.failed {
             report_derive_failure(state, err);
             report.waiting += 1;
-        } else if derived.failed.is_some() {
+        } else {
             state.repairs.forget_report("derive");
         }
     } else if derived.failed.is_none() {
@@ -1113,6 +1113,28 @@ mod tests {
             BTreeMap::from([(digest.clone(), vec![source("b"), source("c")])]),
         );
         assert_eq!(targets[&digest], ["a", "b", "c"].map(source));
+    }
+
+    /// REQ-0101: 取り直した後の最後の導出が成功したら、次の失敗は改めて知らせる。
+    #[tokio::test]
+    async fn a_successful_derivation_after_a_refetch_clears_the_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::routing::RoutingConfig {
+            upstreams: vec![crate::routing::Upstream::new(
+                "docker.io",
+                "http://127.0.0.1:1".to_string(),
+            )],
+            ..Default::default()
+        };
+        let state = Arc::new(AppState::new(config, dir.path()));
+        // 手元で読めるので、上流へ問い合わせずに修復できる対象になる。
+        let digest = "sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a";
+        state.layout().store_blob(digest, b"{}").await.unwrap();
+        state.repairs.add_damaged(digest.to_string(), Vec::new());
+        assert!(state.repairs.first_time("derive".to_string()));
+        let report = run_pass(state.clone(), HashSet::new()).await;
+        assert_eq!(report.fetched, [digest]);
+        assert!(state.repairs.first_time("derive".to_string()));
     }
 
     /// REQ-0099: 1 回の巡回の上限は、上流ごとに分け合う。

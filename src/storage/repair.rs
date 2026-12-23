@@ -506,11 +506,13 @@ impl Layout {
     ) -> Result<bool, crate::cache::BlobFetchError> {
         let _guard = self.tag_write_lock.lock().await;
         // 実体が残っている（読めないだけの）内容を指す記録は、消さない。
-        let exists = match self.blobs.blob_path(digest) {
-            Ok(path) => tokio::fs::try_exists(&path).await.unwrap_or(true),
-            Err(_) => false,
+        let exists = || async {
+            match self.blobs.blob_path(digest) {
+                Ok(path) => tokio::fs::try_exists(&path).await.unwrap_or(true),
+                Err(_) => false,
+            }
         };
-        if exists || denied() {
+        if exists().await || denied() {
             return Ok(false);
         }
         let index = self.tag_index(&source.upstream)?;
@@ -526,7 +528,22 @@ impl Layout {
             .remove(&source.repository, &source.tag)
             .await
             .map_err(io)?;
-        Ok(true)
+        // 内容の保存はこの排他を取らないので、確かめてから消すまでの間に保存され
+        // うる。保存されていれば、記録を戻す。
+        if !exists().await {
+            return Ok(true);
+        }
+        if let Err(err) = index.put(&source.repository, &source.tag, digest).await {
+            tracing::error!(
+                %digest,
+                upstream = %source.upstream,
+                repository = %source.repository,
+                tag = %source.tag,
+                %err,
+                "消したタグの記録を戻せませんでした。次の要求で記録し直します"
+            );
+        }
+        Ok(false)
     }
 
     /// 手元で読めることを確かめたマニフェストを、保存の記録へ戻す。

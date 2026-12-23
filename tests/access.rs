@@ -6065,6 +6065,36 @@ async fn a_record_whose_content_was_just_stored_is_not_removed() {
     assert!(index_json(dir.path()).contains(&img.manifest_digest));
 }
 
+/// REQ-0099: 実体が無いことを確かめた後、記録を消し終える前に内容が保存されても、
+/// タグの記録は残る。
+#[tokio::test]
+async fn a_record_whose_content_arrives_during_removal_is_put_back() {
+    let img = image("c1", "l1");
+    let dir = tempfile::tempdir().unwrap();
+    let layout = oci_cache::storage::Layout::new(dir.path(), Some(u64::MAX)).unwrap();
+    layout
+        .put_tag("docker.io", REPO, "1.27", &img.manifest_digest)
+        .await
+        .unwrap();
+    let source = oci_cache::storage::ManifestSource {
+        upstream: "docker.io".to_string(),
+        repository: REPO.to_string(),
+        tag: "1.27".to_string(),
+    };
+    let file = blob_file(dir.path(), &img.manifest_digest);
+    // `denied` は、実体の有無を確かめた後、記録を消す前に呼ばれる。
+    let removed = layout
+        .forget_tag_if(&source, &img.manifest_digest, || {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, &img.manifest).unwrap();
+            false
+        })
+        .await
+        .unwrap();
+    assert!(!removed);
+    assert!(index_json(dir.path()).contains(&img.manifest_digest));
+}
+
 /// REQ-0099: 消す直前に拒否されたタグの記録は、消さない。
 #[tokio::test]
 async fn a_record_denied_just_before_removal_is_kept() {
