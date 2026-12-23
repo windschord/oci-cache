@@ -153,7 +153,7 @@ data/
 | HTTP サーバ | axum 0.8 | |
 | 上流通信 | oci-client 0.17 | oras-project 配下。`pull_blob_stream_partial` でレジューム可 |
 | HTTP クライアント | reqwest 0.13 | **oci-client が 0.13 に依存**。0.12 に固定すると TLS スタックが二重になる。feature は `rustls`（0.12 の `rustls-tls` から改名） |
-| 索引 | redb 4 | 単一ファイル。sled は 2024-10 以降停滞しているため不採用 |
+| 索引 | redb 5 | 単一ファイル。sled は 2024-10 以降停滞しているため不採用 |
 | UI 同梱 | rust-embed 8 | `include_dir` は更新が止まっているため不採用 |
 | 設定 | figment 0.10 | TOML パースは figment 経由。`toml` を直接依存に足すと版が二重になる |
 

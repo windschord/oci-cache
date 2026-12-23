@@ -595,7 +595,7 @@ impl AccessIndex {
             .db
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // `Balanced` は redb 4 の `compact()` と同じ詰め方（redb 5 の既定）で、
+        // `Balanced` は redb 4 の `compact()` と同じ方式（redb 5 の既定）で、
         // 依存の更新で挙動を変えないために選ぶ。`Maximum` はページの中の空きも
         // 詰め直すが、その分長くかかり（その間は定期の書き出しが待たされる）、
         // 詰めた直後の挿入が遅くなる。こちらは 6 時間ごとに記録の更新が続く
