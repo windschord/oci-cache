@@ -14,16 +14,16 @@
 //!
 //! 回数と時刻は主記憶だけに持つので、起動し直すと数え直す。
 //!
-//! 「未修復」は専用には保存しない。起動時に捨てた内容は主記憶の表に持ち、タグ
+//! 「未修復」の一覧は保存しない。起動時に捨てた内容は主記憶の表に持ち、タグ
 //! 索引が指すのに無いマニフェストと、「config と層も止める」拒否の未保存の子は、
-//! 毎回の導出で数え直す。どちらも保存済みの記録から求まるので、途中で停止しても
-//! 次の起動で同じ続きから始まる。
+//! 毎回の導出で数え直す。捨てた内容は印が残る（`crate::storage` の修復）ので、
+//! 途中で停止しても次の起動で同じ続きから始まる。
 //!
 //! 取得は `ManifestCache` を通すので、匿名の取得だけ（REQ-0013）、上流との通信の
 //! 期限（REQ-0090）、大きさの上限（REQ-0087）、ダイジェストの照合がそのまま効く。
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -147,6 +147,8 @@ pub(crate) struct Repairs {
     /// 一時的な失敗の回数。少ないものから取りに行き、失敗し続ける 1 件が同じ上流の
     /// 他の取り直しを塞ぎ続けないようにする。
     failures: Mutex<BTreeMap<String, u32>>,
+    /// 取得元ごとの一時的な失敗の回数（次に試す取得元を選ぶ）。
+    source_failures: Mutex<BTreeMap<SourceKey, u32>>,
     absent: Mutex<BTreeMap<String, Absence>>,
     /// 拒否ごとの、まだ取得できていないマニフェスト（一覧の表示に使う）。
     pending: Mutex<BTreeMap<(&'static str, String), Vec<String>>>,
@@ -160,8 +162,8 @@ pub(crate) struct Repairs {
     registration_wait: Mutex<Option<Duration>>,
     /// 直前の登録の待ちが時間切れになり、その後の巡回がまだ終わっていない。
     upstream_slow: AtomicBool,
-    /// 使えないタグの記録があり、裏でやり直す。
-    index_unreadable: AtomicBool,
+    /// 使えないタグの記録がある上流の数。0 でなければ裏でやり直す。
+    faulty_indexes: AtomicUsize,
     /// 巡回は同時に 1 つだけ。
     pass: tokio::sync::Mutex<()>,
     wake: Notify,
@@ -203,8 +205,8 @@ impl Repairs {
         );
     }
 
-    pub(crate) fn set_index_unreadable(&self, unreadable: bool) {
-        self.index_unreadable.store(unreadable, Ordering::Relaxed);
+    pub(crate) fn set_faulty_indexes(&self, count: usize) {
+        self.faulty_indexes.store(count, Ordering::Relaxed);
     }
 
     pub(crate) fn wake(&self) {
@@ -214,6 +216,18 @@ impl Repairs {
     /// `key` を初めて知らせる時だけ `true`。
     fn first_time(&self, key: String) -> bool {
         self.reported.lock().unwrap().insert(key)
+    }
+
+    /// 状態が戻ったものは、次に起きた時に改めて知らせる。
+    fn forget_report(&self, key: &str) {
+        self.reported.lock().unwrap().remove(key);
+    }
+
+    fn forget_reports_under(&self, prefix: &str) {
+        self.reported
+            .lock()
+            .unwrap()
+            .retain(|key| !key.starts_with(prefix));
     }
 
     /// まだ取得できていないものと、拒否に加え終えていないものを覚える。件数を返す。
@@ -289,10 +303,11 @@ fn roots_for(entry: &DenyEntry, recorded: &[(String, TagRoot)]) -> Vec<TagRoot> 
         .collect()
 }
 
-/// 拒否し切るために、まだ取得できていないマニフェスト。config と層を止める拒否
-/// では、未保存の子と、再検証状態だけが指す未保存のものも数える。
+/// 拒否し切るために、まだ取得できていないか読めないマニフェスト。config と層を
+/// 止める拒否では、未保存の子と、再検証状態だけが指す未保存のものも数える。
 fn unobtained(entry: &DenyEntry, walk: &Walk) -> BTreeMap<String, Vec<ManifestSource>> {
     let mut missing = walk.missing_roots.clone();
+    merge_targets(&mut missing, walk.unreadable_files.clone());
     if entry.include_layers {
         merge_targets(&mut missing, walk.missing_children.clone());
         merge_targets(&mut missing, walk.missing_revalidated.clone());
@@ -310,36 +325,32 @@ fn denials(state: &AppState) -> Vec<DenyEntry> {
         .collect()
 }
 
-/// `contents` のうち、この拒否の由来でまだ拒否していないものを含むマニフェスト。
-async fn uncommitted(
-    state: &AppState,
-    entry: &DenyEntry,
-    contents: &TagContents,
-) -> BTreeSet<String> {
+/// `walk` で分かった内容のうち、拒否し切れていないマニフェスト。この拒否の由来で
+/// まだ拒否していないものを含むか、読めずに先を辿れないもの。
+///
+/// 内容は読み直さず、`walk` が読んだものだけで判断する。読み直す間に退避などで
+/// 読めなくなると、「含むものが無い」と取り違える。
+fn uncommitted(state: &AppState, entry: &DenyEntry, walk: &Walk) -> BTreeSet<String> {
     let committed = |digest: &String| {
         validate_value(DenyKind::Digest, digest).is_err()
             || state.deny().has_source(digest, &entry.value)
     };
-    let mut found: BTreeSet<String> = contents
+    let mut found: BTreeSet<String> = walk
+        .contents
         .manifests
         .iter()
         .filter(|digest| !committed(digest))
         .cloned()
         .collect();
-    if entry.include_layers && !contents.blobs.iter().all(committed) {
-        // どのマニフェストの分かは、失敗した時にだけ調べる。
-        for manifest in &contents.manifests {
-            if !state
-                .layout()
-                .leaves_of(manifest)
-                .await
+    if entry.include_layers {
+        found.extend(
+            walk.leaves
                 .iter()
-                .all(committed)
-            {
-                found.insert(manifest.clone());
-            }
-        }
+                .filter(|(_, leaves)| !leaves.iter().all(committed))
+                .map(|(manifest, _)| manifest.clone()),
+        );
     }
+    found.extend(walk.unusable.iter().cloned());
     found
 }
 
@@ -354,7 +365,7 @@ async fn refresh_pending(state: &AppState, entry: &DenyEntry) -> (usize, BTreeSe
         state.layout().walk_detail(roots).await
     };
     let missing = unobtained(entry, &walk);
-    let uncommitted = uncommitted(state, entry, &walk.contents).await;
+    let uncommitted = uncommitted(state, entry, &walk);
     let count = state.repairs.set_pending(entry, &missing, uncommitted);
     (count, missing.into_keys().collect())
 }
@@ -364,16 +375,16 @@ async fn refresh_pending(state: &AppState, entry: &DenyEntry) -> (usize, BTreeSe
 ///
 /// 導出を持たない版で登録した拒否と、書き込みの前に停止した分を補う。内容を
 /// 読めないタグがあっても続ける（拒否の名前と読めた分は有効で、起動を止めると
-/// 管理操作もできなくなる）。拒否リストへ書けない場合は、拒否が欠けたまま配信
-/// しないよう誤りにする。
-pub(crate) async fn derive_denials(
-    state: &Arc<AppState>,
-) -> Result<(BTreeMap<String, Vec<ManifestSource>>, bool), DenyError> {
+/// 管理操作もできなくなる）。拒否リストへ書けない拒否があっても残りを続け、最初の
+/// 誤りを返す。起動時は、拒否が欠けたまま配信しないようこの誤りで中止する。
+pub(crate) async fn derive_denials(state: &Arc<AppState>) -> Derivation {
+    // 登録の世代は、タグの記録を読む前に控える。読んだ後で解除と再登録があれば、
+    // 読んだ内容は新しい登録のものではないので、書き込まない。
     let entries = denials(state);
-    let mut targets = BTreeMap::new();
+    let mut derived = Derivation::default();
     state.repairs.retain_pending(&entries);
     if entries.is_empty() {
-        return Ok((targets, false));
+        return derived;
     }
     // タグの記録は、拒否の数によらず一度だけ読む。
     let (recorded, unreadable_records) = state.layout().recorded_roots().await;
@@ -382,6 +393,7 @@ pub(crate) async fn derive_denials(
             tracing::error!(record = %record.label(), error = %record.error, "タグの記録を読めません。拒否した内容は、別の名前での取得を止め切れていない可能性があります");
         }
     }
+    state.run_repair_hook("derive").await;
     for entry in entries {
         let mut walk = state
             .layout()
@@ -390,10 +402,13 @@ pub(crate) async fn derive_denials(
         let supported = |digest: &String| validate_value(DenyKind::Digest, digest).is_ok();
         walk.contents.manifests.retain(supported);
         walk.contents.blobs.retain(supported);
-        if !walk.unreadable.is_empty()
-            && state
+        if walk.unreadable.is_empty() {
+            state
                 .repairs
-                .first_time(format!("unreadable:{}:{:?}", entry.value, walk.unreadable))
+                .forget_reports_under(&format!("unreadable:{}:", entry.value));
+        } else if state
+            .repairs
+            .first_time(format!("unreadable:{}:{:?}", entry.value, walk.unreadable))
         {
             tracing::error!(
                 target = %entry.value,
@@ -417,26 +432,57 @@ pub(crate) async fn derive_denials(
             );
         }
         let missing = unobtained(&entry, &walk);
-        merge_targets(&mut targets, missing.clone());
+        merge_targets(&mut derived.targets, missing.clone());
         let contents = TagContents {
             manifests: walk.contents.manifests.clone(),
             blobs: walk.contents.blobs.clone(),
         };
         let extended = match entry.kind {
-            DenyKind::Repository => extend_repository(state, &entry.value, contents).await,
+            DenyKind::Repository => {
+                extend_repository(state, &entry.value, entry.generation, contents).await
+            }
             DenyKind::Tag => match entry.value.rsplit_once(':') {
-                Some((repository, tag)) => extend_tag(state, repository, tag, contents).await,
+                Some((repository, tag)) => {
+                    extend_tag(state, repository, tag, entry.generation, contents).await
+                }
                 None => Ok(()),
             },
             DenyKind::Digest => Ok(()),
         };
-        // 書き込みに失敗した分も、未完了として一覧に出す。
-        let uncommitted = uncommitted(state, &entry, &walk.contents).await;
-        state.repairs.set_pending(&entry, &missing, uncommitted);
-        extended?;
+        // 解除されたか登録し直された拒否の分は、覚えない。
+        if state.deny().is_current(&entry) {
+            // 書き込みに失敗した分も、未完了として一覧に出す。
+            let uncommitted = uncommitted(state, &entry, &walk);
+            state.repairs.set_pending(&entry, &missing, uncommitted);
+        }
+        if let Err(err) = extended {
+            derived.failed.get_or_insert(err);
+        }
     }
-    Ok((targets, !unreadable_records.is_empty()))
+    derived.unreadable_records = !unreadable_records.is_empty();
+    derived
 }
+
+/// [`derive_denials`] の結果。
+#[derive(Default)]
+pub(crate) struct Derivation {
+    /// 取り直すか読み直すマニフェストと、その取得元。
+    targets: BTreeMap<String, Vec<ManifestSource>>,
+    /// 読めないタグの記録があった。
+    unreadable_records: bool,
+    /// 拒否リストへ書けなかった最初の誤り。
+    pub(crate) failed: Option<DenyError>,
+}
+
+/// 書き込めない状態が続く間は、一度だけ知らせる。
+fn report_derive_failure(state: &AppState, err: &DenyError) {
+    if state.repairs.first_time("derive".to_string()) {
+        tracing::error!(error = %err, "拒否の導出を保存できませんでした。後で再試行します");
+    }
+}
+
+/// 取得元（ダイジェスト、上流、リポジトリ参照）。
+type SourceKey = (String, String, String);
 
 /// 1 件の修復を試みた結果。
 #[derive(Default)]
@@ -446,6 +492,8 @@ struct Attempt {
     later: bool,
     /// 取得元（上流とリポジトリ参照）ごとの明確な答え。
     answers: Vec<((String, String), Answer)>,
+    /// 一時的に失敗した取得元。
+    transient: Vec<(String, String)>,
 }
 
 async fn fetch_one(
@@ -488,15 +536,32 @@ async fn fetch_one(
         }
     }
     // REQ-0092: 空きが下限を割っている間は保存しない。
-    if !state.layout().has_free_space() {
+    if state.layout().has_free_space() {
+        state.repairs.forget_report("free-space");
+    } else {
         if state.repairs.first_time("free-space".to_string()) {
             tracing::warn!("保存領域の空きが下限を割っているため、取り直しを後に回します");
         }
         attempt.later = true;
         return attempt;
     }
+    // 一時的な失敗の少ない取得元から試す。同じ上流の 1 つのリポジトリが失敗し
+    // 続けても、次の巡回では別のリポジトリを試す（上流へは 1 回の巡回で失敗を
+    // 重ねない）。
+    let mut ordered: Vec<&ManifestSource> = sources.iter().collect();
+    {
+        let failed = state.repairs.source_failures.lock().unwrap();
+        ordered.sort_by_key(|source| {
+            let key = (
+                digest.to_string(),
+                source.upstream.clone(),
+                source.repository.clone(),
+            );
+            failed.get(&key).copied().unwrap_or(0)
+        });
+    }
     let mut tried = BTreeSet::new();
-    for source in sources {
+    for source in ordered {
         if !tried.insert((&source.upstream, &source.repository)) {
             continue;
         }
@@ -525,6 +590,15 @@ async fn fetch_one(
                     .push(((source.upstream.clone(), source.repository.clone()), answer)),
                 None => {
                     attempt.later = true;
+                    let key = (source.upstream.clone(), source.repository.clone());
+                    attempt.transient.push(key.clone());
+                    *state
+                        .repairs
+                        .source_failures
+                        .lock()
+                        .unwrap()
+                        .entry((digest.to_string(), key.0, key.1))
+                        .or_default() += 1;
                     *state
                         .repairs
                         .failures
@@ -566,16 +640,32 @@ fn definite_answer(err: &BlobFetchError) -> Option<Answer> {
 /// 対象を、今回取りに行くものと、次の巡回へ回す数に分ける。`skip`（直前に修復
 /// できたものと、次の時刻を待つもの）は除く。除かないと、対象に残り続けるものが
 /// ある時に、間を置かない巡回が終わらなくなる。
+///
+/// 取りに行くものは、上流（`upstream_of`）ごとに順番に選ぶ。応答しない上流の分は
+/// 問い合わせずに残る（失敗の回数が増えない）ので、並び順のままだと上限を占め、
+/// 他の上流の取り直しが後回しになる。
 fn select_batch<T>(
     targets: impl IntoIterator<Item = (String, T)>,
     skip: &HashSet<String>,
     failures: &BTreeMap<String, u32>,
+    upstream_of: impl Fn(&T) -> String,
 ) -> (Vec<(String, T)>, usize) {
     let mut eligible: Vec<(String, T)> = targets
         .into_iter()
         .filter(|(digest, _)| !skip.contains(digest))
         .collect();
     eligible.sort_by_key(|(digest, _)| failures.get(digest).copied().unwrap_or(0));
+    let mut ranks: BTreeMap<String, usize> = BTreeMap::new();
+    let mut ranked: Vec<(usize, (String, T))> = eligible
+        .into_iter()
+        .map(|target| {
+            let rank = ranks.entry(upstream_of(&target.1)).or_default();
+            *rank += 1;
+            (*rank, target)
+        })
+        .collect();
+    ranked.sort_by_key(|(rank, _)| *rank);
+    let mut eligible: Vec<(String, T)> = ranked.into_iter().map(|(_, target)| target).collect();
     let held = eligible.len().saturating_sub(MAX_FETCHES_PER_PASS);
     eligible.truncate(MAX_FETCHES_PER_PASS);
     (eligible, held)
@@ -596,22 +686,32 @@ fn deferred(state: &AppState) -> HashSet<String> {
 }
 
 /// 読めなかったタグの記録が読めるようになっていれば、起動時の検査をやり直す。
+/// 使えない記録がまだあれば `false`。
 async fn retry_tag_indexes(state: &Arc<AppState>) -> bool {
-    if !state.repairs.index_unreadable.load(Ordering::Relaxed) {
+    let before = state.repairs.faulty_indexes.load(Ordering::Relaxed);
+    if before == 0 {
         return true;
     }
-    // 読み取れないままなら、待つ。解析できないもの（作り直しに失敗した分を含む）は、
-    // 起動時の検査をやり直して作り直す。
+    // 解析できないもの（作り直しに失敗した分を含む）は、作り直しをやり直す。
+    let (_, broken) = state.layout().faulty_tag_indexes().await;
+    let rebuilt = if broken > 0 {
+        state.layout().rebuild_broken_tag_indexes().await
+    } else {
+        0
+    };
     let (unreadable, broken) = state.layout().faulty_tag_indexes().await;
-    if unreadable > 0 && broken == 0 {
+    let now = unreadable + broken;
+    // 使える記録が増えていなければ、検査はやり直さない（同じ内容を何度も知らせる）。
+    if rebuilt == 0 && now >= before {
+        state.repairs.set_faulty_indexes(now);
         return false;
     }
-    tracing::warn!("使えなかったタグの記録があるため、起動時の検査をやり直します");
+    tracing::warn!("タグの記録を使えるようになったため、起動時の検査をやり直します");
     state.repair_storage().await;
     if let Err(err) = state.backfill_manifest_records().await {
         tracing::warn!(%err, "保存済みのマニフェストを記録できませんでした");
     }
-    !state.repairs.index_unreadable.load(Ordering::Relaxed)
+    state.repairs.faulty_indexes.load(Ordering::Relaxed) == 0
 }
 
 /// 修復と導出を 1 回巡回する。`restored` は、間を置かない巡回の中ですでに修復
@@ -626,14 +726,13 @@ pub(crate) async fn run_pass(state: Arc<AppState>, restored: HashSet<String>) ->
 async fn pass(state: &Arc<AppState>, restored: &HashSet<String>) -> RepairReport {
     let mut report = RepairReport::default();
     let indexes_readable = retry_tag_indexes(state).await;
-    let (mut targets, unreadable_records) = match derive_denials(state).await {
-        Ok(derived) => derived,
-        Err(err) => {
-            tracing::error!(error = %err, "拒否の導出を保存できませんでした。後で再試行します");
-            report.waiting = 1;
-            return report;
-        }
-    };
+    let derived = derive_denials(state).await;
+    let (mut targets, unreadable_records) = (derived.targets, derived.unreadable_records);
+    // 拒否の書き込みに失敗しても、他の取り直しは続ける。
+    if let Some(err) = &derived.failed {
+        report_derive_failure(state, err);
+        report.waiting += 1;
+    }
     let damaged = state.repairs.damaged.lock().unwrap().clone();
     merge_targets(&mut targets, damaged);
     state
@@ -643,12 +742,28 @@ async fn pass(state: &Arc<AppState>, restored: &HashSet<String>) -> RepairReport
         .unwrap()
         .retain(|digest, _| targets.contains_key(digest));
     let mut skip = deferred(state);
-    report.waiting = restored
+    report.waiting += restored
         .iter()
         .filter(|digest| targets.contains_key(*digest))
         .count();
     skip.extend(restored.iter().cloned());
-    let (batch, held) = select_batch(targets, &skip, &state.repairs.failures.lock().unwrap());
+    state
+        .repairs
+        .source_failures
+        .lock()
+        .unwrap()
+        .retain(|key, _| targets.contains_key(&key.0));
+    let (batch, held) = select_batch(
+        targets,
+        &skip,
+        &state.repairs.failures.lock().unwrap(),
+        |sources| {
+            sources
+                .first()
+                .map(|source| source.upstream.clone())
+                .unwrap_or_default()
+        },
+    );
     report.more = held > 0;
     report.waiting += held + usize::from(unreadable_records || !indexes_readable);
     let blocked = Mutex::new(HashSet::new());
@@ -679,12 +794,19 @@ async fn pass(state: &Arc<AppState>, restored: &HashSet<String>) -> RepairReport
             }
             state.repairs.damaged.lock().unwrap().remove(&digest);
             state.repairs.failures.lock().unwrap().remove(&digest);
+            state
+                .repairs
+                .source_failures
+                .lock()
+                .unwrap()
+                .retain(|key, _| key.0 != digest);
+            state.layout().clear_damage_marker(&digest);
             state.repairs.absent.lock().unwrap().remove(&digest);
             state.layout().clear_missing(&digest);
             // 次に壊れた時は、改めて知らせる。
             {
                 let mut reported = state.repairs.reported.lock().unwrap();
-                for kind in ["later", "missing", "unreadable-file"] {
+                for kind in ["later", "missing", "no-source", "unreadable-file", "forget"] {
                     reported.remove(&format!("{kind}:{digest}"));
                 }
             }
@@ -700,18 +822,19 @@ async fn pass(state: &Arc<AppState>, restored: &HashSet<String>) -> RepairReport
     // 取り直した内容から、拒否を導出し直す（REQ-0101）。子の下の子が分かった時は
     // 次の巡回で取りに行く。
     if !report.fetched.is_empty() {
-        match derive_denials(state).await {
-            Ok((next, _)) => {
-                let mut skip = deferred(state);
-                skip.extend(restored.iter().cloned());
-                skip.extend(report.fetched.iter().cloned());
-                report.more |= next.keys().any(|digest| !skip.contains(digest));
-            }
-            Err(err) => {
-                tracing::error!(error = %err, "拒否の導出を保存できませんでした。後で再試行します");
-                report.waiting += 1;
-            }
+        let next = derive_denials(state).await;
+        let mut skip = deferred(state);
+        skip.extend(restored.iter().cloned());
+        skip.extend(report.fetched.iter().cloned());
+        report.more |= next.targets.keys().any(|digest| !skip.contains(digest));
+        if let Some(err) = &next.failed {
+            report_derive_failure(state, err);
+            report.waiting += 1;
+        } else if derived.failed.is_some() {
+            state.repairs.forget_report("derive");
         }
+    } else if derived.failed.is_none() {
+        state.repairs.forget_report("derive");
     }
     let now = state.repairs.now();
     report.next_retry = state
@@ -747,6 +870,16 @@ async fn note_answers(
     let settled = !attempt.later;
     {
         let mut absent = state.repairs.absent.lock().unwrap();
+        // 「続いた」の数え直し: 一時的な失敗が挟まったら、その取得元の 404 と、
+        // 取得できない状態の回数を、最初から数える（REQ-0099）。
+        if !attempt.transient.is_empty() {
+            if let Some(absence) = absent.get_mut(digest) {
+                for source in &attempt.transient {
+                    absence.not_found.remove(source);
+                }
+                absence.definite = Streak::starting(now);
+            }
+        }
         if !settled {
             if let Some(absence) = absent.get_mut(digest) {
                 absence.next_at = None;
@@ -815,25 +948,19 @@ async fn forget_tags(
     sources: &[ManifestSource],
     confirmed: &[(String, String)],
 ) {
-    // 実体が残っている（読めないだけの）内容を指す記録は、消さない。
-    let exists = match state.layout().blob_path(digest) {
-        Ok(path) => tokio::fs::try_exists(path).await.unwrap_or(true),
-        Err(_) => false,
-    };
-    if exists {
-        return;
-    }
+    state.run_repair_hook("forget").await;
     for source in sources {
         let key = (source.upstream.clone(), source.repository.clone());
-        // 拒否しているタグの記録は残す。消すと、何が取得できていないかが一覧から
-        // 分からなくなる。
-        if !confirmed.contains(&key)
-            || state.deny().is_repository_denied(&source.repository)
-            || state.deny().is_tag_denied(&source.repository, &source.tag)
-        {
+        if !confirmed.contains(&key) {
             continue;
         }
-        match state.layout().forget_tag_if(source, digest).await {
+        // 拒否しているタグの記録は残す。消すと、取り直しと拒否の導出の起点が
+        // 失われる。確かめるのは、記録を消すのと同じ排他の中で行う。
+        let denied = || {
+            state.deny().is_repository_denied(&source.repository)
+                || state.deny().is_tag_denied(&source.repository, &source.tag)
+        };
+        match state.layout().forget_tag_if(source, digest, denied).await {
             Ok(true) => tracing::warn!(
                 %digest,
                 upstream = %source.upstream,
@@ -841,15 +968,19 @@ async fn forget_tags(
                 tag = %source.tag,
                 "上流に無い状態が続くため、タグの記録を消しました。次の要求で記録し直します"
             ),
-            // タグが別の内容を指している。消すものは無い。
+            // 消す対象ではない（拒否中、実体がある、別の内容を指している）。
             Ok(false) => {}
             // 次の再試行でもう一度消す。
-            Err(err) => tracing::warn!(
-                %digest,
-                upstream = %source.upstream,
-                %err,
-                "タグの記録を消せませんでした。後でもう一度消します"
-            ),
+            Err(err) => {
+                if state.repairs.first_time(format!("forget:{digest}")) {
+                    tracing::warn!(
+                        %digest,
+                        upstream = %source.upstream,
+                        %err,
+                        "タグの記録を消せませんでした。後でもう一度消します"
+                    );
+                }
+            }
         }
     }
 }
@@ -984,6 +1115,18 @@ mod tests {
         assert_eq!(targets[&digest], ["a", "b", "c"].map(source));
     }
 
+    /// REQ-0099: 1 回の巡回の上限は、上流ごとに分け合う。
+    #[test]
+    fn upstreams_share_the_batch() {
+        let targets = (0..MAX_FETCHES_PER_PASS * 2)
+            .map(|i| (format!("{i:04}"), "down"))
+            .chain([("z".to_string(), "up")]);
+        let (batch, _) = select_batch(targets, &HashSet::new(), &BTreeMap::new(), |upstream| {
+            upstream.to_string()
+        });
+        assert!(batch.iter().any(|(_, upstream)| *upstream == "up"));
+    }
+
     /// REQ-0099: 修復できたのに対象に残り続けるものがあっても、間を置かない巡回は
     /// 続かない。
     #[test]
@@ -994,7 +1137,9 @@ mod tests {
         let mut restored = HashSet::new();
         let mut passes = 0;
         loop {
-            let (batch, held) = select_batch(targets.clone(), &restored, &BTreeMap::new());
+            let (batch, held) = select_batch(targets.clone(), &restored, &BTreeMap::new(), |()| {
+                String::new()
+            });
             passes += 1;
             restored.extend(batch.into_iter().map(|(digest, ())| digest));
             if held == 0 {
@@ -1002,7 +1147,7 @@ mod tests {
             }
             assert!(passes <= 2, "巡回が終わらない");
         }
-        let (batch, held) = select_batch(targets, &restored, &BTreeMap::new());
+        let (batch, held) = select_batch(targets, &restored, &BTreeMap::new(), |()| String::new());
         assert!(batch.is_empty() && held == 0);
     }
 }

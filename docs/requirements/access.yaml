@@ -619,7 +619,7 @@ requirements:
 
   - id: REQ-0101
     title: 修復の後と起動時の拒否の導出のやり直し
-    statement: システムは、待ち受けを始める前と、保存内容を取り直した後と、未完了のものを再試行する時に、登録済みのリポジトリの拒否とタグの拒否の両方について、手元の内容から導出できるダイジェストを拒否に加えなければならない。拒否している内容は、修復の前と途中と後のいずれでも返してはならない
+    statement: システムは、待ち受けを始める前と、保存内容を取り直した後と、未完了のものを再試行する時に、登録済みのリポジトリの拒否とタグの拒否の両方について、手元の内容から導出できるダイジェストを拒否に加えなければならない。拒否している内容は、修復の前と途中と後のいずれでも返してはならない。内容を読んでから書くまでの間に、拒否が解除されて登録し直された場合は、読んだ内容を新しい登録に加えてはならない。保存内容を読めないために導出し切れない拒否は、拒否の一覧で分かるようにし、起動し直さなくても再試行しなければならない
     type: functional
     status: active
     priority: must
@@ -638,6 +638,10 @@ requirements:
       - https://github.com/windschord/oci-cache/pull/68
     verification:
       - kind: server-test
+        ref: tests/access.rs::a_pass_does_not_add_old_content_to_a_new_registration
+      - kind: server-test
+        ref: tests/access.rs::a_denial_blocked_by_unreadable_content_is_pending_and_retried
+      - kind: server-test
         ref: tests/access.rs::startup_completes_tag_denials_interrupted_during_registration
       - kind: server-test
         ref: tests/access.rs::denied_content_stays_denied_through_every_repair_step
@@ -645,7 +649,7 @@ requirements:
 
   - id: REQ-0102
     title: 保存していないマニフェストの取得による config と層の拒否
-    statement: 運用者が config と層（layer）も止める指定でタグかリポジトリ参照を拒否した時、システムは導出に必要で保存していないマニフェスト（マニフェストリストの子を含む）を上流レジストリから取得し、その config と層も拒否しなければならない。取得した内容は、拒否している間は返してはならない。取得できていないもの、または拒否に加え終えていないものがある間は、登録の操作に成功と応答せず、拒否の一覧とログで分かるようにし、後で再試行しなければならない。登録の応答は上流レジストリの応答を 5 秒より長く待ってはならない
+    statement: 運用者が config と層（layer）も止める指定でタグかリポジトリ参照を拒否した時、システムは導出に必要で保存していないマニフェスト（マニフェストリストの子を含む）を上流レジストリから取得し、その config と層も拒否しなければならない。取得した内容は、拒否している間は返してはならない。取得できていないもの、内容を読めないか解析できないもの、または拒否に加え終えたと確かめられないものがある間は、登録の操作に成功と応答せず、拒否の一覧とログで分かるようにし、後で再試行しなければならない。登録の応答は上流レジストリの応答を 5 秒より長く待ってはならない
     type: functional
     status: active
     priority: must
@@ -670,6 +674,10 @@ requirements:
       - https://github.com/windschord/oci-cache/pull/68
     verification:
       - kind: server-test
+        ref: tests/access.rs::a_child_that_cannot_be_read_again_is_not_counted_as_denied
+      - kind: server-test
+        ref: tests/access.rs::a_fetched_child_that_cannot_be_parsed_stays_pending
+      - kind: server-test
         ref: tests/access.rs::denial_with_layers_covers_children_that_are_not_cached
       - kind: server-test
         ref: tests/access.rs::pending_children_are_reported_and_completed_later
@@ -678,7 +686,7 @@ requirements:
       - kind: server-test
         ref: tests/access.rs::registration_does_not_wait_for_a_slow_upstream
       - kind: e2e
-        ref: e2e/tests/admin.spec.js::タグを選んだ拒否で登録済みだが問題がある分は、拒否した件数に数える
+        ref: e2e/tests/admin.spec.js::タグを選んだ拒否で登録済みだが問題がある分は、止め終えた件数と分けて示す
       - kind: server-test
         ref: tests/access.rs::the_denylist_reports_pending_counts_without_reading_the_manifests
       - kind: server-test

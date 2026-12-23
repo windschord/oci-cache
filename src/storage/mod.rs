@@ -99,6 +99,9 @@ pub struct Layout {
     known_missing: std::sync::Mutex<HashSet<String>>,
     /// 読み取りを失敗させる差し込み口（テスト用）。
     read_fault: Option<ReadFault>,
+    remove_fault: Option<ReadFault>,
+    /// 使えないタグ索引について知らせた（上流, 状態）。
+    index_reports: std::sync::Mutex<HashSet<(String, &'static str)>>,
 }
 
 impl Layout {
@@ -149,6 +152,8 @@ impl Layout {
             max_manifest_bytes: crate::cache::DEFAULT_MAX_MANIFEST_BYTES,
             known_missing: Default::default(),
             read_fault: None,
+            remove_fault: None,
+            index_reports: Default::default(),
         })
     }
 
@@ -1066,11 +1071,6 @@ impl Layout {
         (walked.contents, walked.unreadable)
     }
 
-    /// 保存されているマニフェスト自身の config と layers。読めなければ空。
-    pub(crate) async fn leaves_of(&self, digest: &str) -> Vec<String> {
-        self.referenced_digests(digest, true).await.leaves
-    }
-
     /// [`Layout::walk_contents`] に加えて、保存されていないために先を辿れなかった
     /// マニフェストと、その取得元を返す（REQ-0099 / REQ-0102）。
     pub async fn walk_detail(&self, roots: Vec<TagRoot>) -> Walk {
@@ -1102,6 +1102,7 @@ impl Layout {
         // ダイジェスト → 子。読むのは 1 回だけで、取得元が増えた時は子へ伝え直す。
         let mut children: std::collections::HashMap<String, Vec<String>> = Default::default();
         let mut missing: Vec<(String, u8)> = Vec::new();
+        let mut retryable = Vec::new();
         while let Some((digest, root)) = queue.pop() {
             if !children.contains_key(&digest) {
                 let referenced = self.referenced_digests(&digest, true).await;
@@ -1119,6 +1120,17 @@ impl Layout {
                         (false, false) => 2,
                     };
                     missing.push((digest.clone(), class));
+                }
+                if referenced.unreadable {
+                    walked.unusable.insert(digest.clone());
+                }
+                if referenced.retryable {
+                    retryable.push(digest.clone());
+                }
+                if !referenced.leaves.is_empty() {
+                    walked
+                        .leaves
+                        .insert(digest.clone(), referenced.leaves.clone());
                 }
                 blobs.extend(referenced.leaves);
                 children.insert(digest.clone(), referenced.children);
@@ -1142,6 +1154,12 @@ impl Layout {
             };
             let found = sources.get(&digest).cloned().unwrap_or_default();
             target.insert(digest, found.into_iter().collect());
+        }
+        for digest in retryable {
+            let found = sources.get(&digest).cloned().unwrap_or_default();
+            walked
+                .unreadable_files
+                .insert(digest, found.into_iter().collect());
         }
         // マニフェストと config・layers が同じダイジェストになることは
         // ないが、万一重なっても、止める範囲を広げないよう前者を優先する。
@@ -1251,13 +1269,18 @@ impl Layout {
         let mut roots = Vec::new();
         for upstream_id in self.list_upstream_ids().await? {
             match self.upstream_catalog(&upstream_id).await {
-                Ok(entries) => roots.extend(entries.into_iter().map(|entry| entry.digest)),
+                Ok(entries) => {
+                    self.clear_index_report(&upstream_id, "protect");
+                    roots.extend(entries.into_iter().map(|entry| entry.digest));
+                }
                 Err(err) => {
-                    tracing::warn!(
-                        upstream = %upstream_id,
-                        %err,
-                        "タグの記録を読めないため、退避では再検証状態を代わりに使います"
-                    );
+                    if self.first_index_report(&upstream_id, "protect") {
+                        tracing::warn!(
+                            upstream = %upstream_id,
+                            %err,
+                            "タグの記録を読めないため、退避では再検証状態を代わりに使います"
+                        );
+                    }
                     if let Some(records) = &self.tag_state_records {
                         roots.extend(
                             records
@@ -1357,10 +1380,13 @@ impl Layout {
             missing: true,
             ..ReferencedDigests::default()
         };
+        if self.read_fault.as_ref().and_then(|f| f(&path)).is_some() {
+            return ReferencedDigests::retryable();
+        }
         let file = match tokio::fs::File::open(&path).await {
             Ok(file) => file,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return missing(),
-            Err(_) => return ReferencedDigests::unreadable(),
+            Err(_) => return ReferencedDigests::retryable(),
         };
         let too_large = if file
             .metadata()
@@ -1386,7 +1412,7 @@ impl Layout {
             .await
             .is_err()
         {
-            return ReferencedDigests::unreadable();
+            return ReferencedDigests::retryable();
         }
         if bytes.len() as u64 > self.max_manifest_bytes {
             return if oversize_is_unreadable {
@@ -1398,13 +1424,18 @@ impl Layout {
         // 必要な項目だけを型付きで解釈する（入れ子の深い本文は解釈に失敗し、
         // 辿れないものとして扱う）。
         let Some(doc) = crate::cache::ManifestDoc::parse(&bytes) else {
-            return ReferencedDigests::unreadable();
+            // 保存名と一致しない内容は、稼働中に壊れたもので、取り直せば直る。
+            // 一致する内容は上流が同じものを返すので、取り直さない。
+            return if crate::names::digest_matches(manifest_digest, &bytes) {
+                ReferencedDigests::unreadable()
+            } else {
+                ReferencedDigests::retryable()
+            };
         };
         ReferencedDigests {
             leaves: doc.leaf_digests(),
             children: doc.child_digests(),
-            unreadable: false,
-            missing: false,
+            ..ReferencedDigests::default()
         }
     }
 }
@@ -1453,6 +1484,8 @@ struct ReferencedDigests {
     /// マニフェストを読めない・上限を超える・解釈できないために、参照を辿れ
     /// なかった。参照が無いことを意味しない。
     unreadable: bool,
+    /// 辿れない原因が読み取りの失敗か内容の破損で、後で直りうる。
+    retryable: bool,
     /// 実体が保存されていない。Image Index の子は、クライアントが選んだ
     /// プラットフォームの分しか保存されないのが普通なので、子については
     /// 異常ではない。タグが直接指すマニフェストなら、消えた（検査が削除した等）
@@ -1465,6 +1498,13 @@ impl ReferencedDigests {
         Self {
             unreadable: true,
             ..Self::default()
+        }
+    }
+
+    fn retryable() -> Self {
+        Self {
+            retryable: true,
+            ..Self::unreadable()
         }
     }
 }
@@ -1494,6 +1534,12 @@ pub struct Walk {
     pub contents: TagContents,
     /// 内容を読めず先を辿れなかったタグ。
     pub unreadable: Vec<String>,
+    /// 保存されているが内容を読めないか解析できず、先を辿れないマニフェスト。
+    pub unusable: std::collections::BTreeSet<String>,
+    /// `unusable` のうち、読めるようになるか取り直せば直りうるものと、その取得元。
+    pub unreadable_files: std::collections::BTreeMap<String, Vec<ManifestSource>>,
+    /// マニフェストごとの config と layers（`contents` を作った時に読んだもの）。
+    pub leaves: std::collections::BTreeMap<String, Vec<String>>,
     /// タグ索引が直接指すのに保存されていないマニフェストと、その取得元。
     pub missing_roots: std::collections::BTreeMap<String, Vec<ManifestSource>>,
     /// 再検証状態だけが指し、保存されていないマニフェスト（退避されたものを含む）。

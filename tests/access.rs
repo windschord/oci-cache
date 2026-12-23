@@ -5666,3 +5666,456 @@ async fn removing_a_tag_record_is_retried_after_a_failure() {
     hourly_passes(&state, 1).await;
     assert!(!index_json(dir.path()).contains(&img.manifest_digest));
 }
+
+/// 起動し直して、`dir` の保存領域で状態を組み立てる前に `adjust` を適用する。
+async fn restart_with(
+    root: &std::path::Path,
+    upstream_uri: &str,
+    adjust: impl FnOnce(AppState) -> AppState,
+) -> Arc<AppState> {
+    let config = RoutingConfig {
+        upstreams: vec![Upstream::new("docker.io", upstream_uri.to_string())],
+        probe_timeout: Duration::from_secs(5),
+        ..Default::default()
+    };
+    let state = Arc::new(adjust(AppState::new(config, root)));
+    state.repair_storage().await;
+    state.backfill_manifest_records().await.unwrap();
+    state.derive_denials().await.unwrap();
+    state
+}
+
+/// 修復の節目 `point` で `action` を 1 度だけ行う。
+fn once_at<F>(state: &Arc<AppState>, point: &'static str, action: F)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let action = std::sync::Mutex::new(Some(action));
+    state.set_repair_hook_for_test(Arc::new(move |reached| {
+        let action = (reached == point)
+            .then(|| action.lock().unwrap().take())
+            .flatten();
+        Box::pin(async move {
+            if let Some(action) = action {
+                action.await;
+            }
+        })
+    }));
+}
+
+fn damage_markers(root: &std::path::Path) -> usize {
+    std::fs::read_dir(root.join("blobs/sha256"))
+        .unwrap()
+        .filter(|entry| {
+            entry
+                .as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".damaged")
+        })
+        .count()
+}
+
+/// REQ-0099: 壊れた子のマニフェストを捨てた後、取り直す前に停止しても、次の起動で
+/// 取り直す。
+#[tokio::test]
+async fn a_discarded_child_is_refetched_after_an_interrupted_repair() {
+    let server = MockServer::start().await;
+    register_anonymous_v2(&server).await;
+    let child = image("c1", "l1");
+    register_manifest(&server, REPO, "multi", &image_index(&[&child])).await;
+    register_manifest(&server, REPO, &child.manifest_digest, &child.manifest).await;
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let state = new_state(dir.path(), &server.uri());
+        let client = build_router_shared(state.clone());
+        for uri in [
+            tag_uri(REPO, "multi"),
+            tag_uri(REPO, &child.manifest_digest),
+        ] {
+            assert_eq!(get_status(&client, &uri).await, StatusCode::OK);
+        }
+        state.flush_pending().await.unwrap();
+    }
+    std::fs::write(blob_file(dir.path(), &child.manifest_digest), b"damaged").unwrap();
+    restart(dir.path(), &server.uri())
+        .await
+        .flush_pending()
+        .await
+        .unwrap();
+    assert!(!blob_file(dir.path(), &child.manifest_digest).exists());
+
+    let state = restart(dir.path(), &server.uri()).await;
+    assert_eq!(
+        state.run_repair_once().await.fetched,
+        vec![child.manifest_digest.clone()]
+    );
+    assert_eq!(damage_markers(dir.path()), 0);
+}
+
+/// REQ-0099: 内容を捨てられなくても、取り直して置き換える。
+#[tokio::test]
+async fn a_damaged_manifest_that_cannot_be_removed_is_still_refetched() {
+    let server = MockServer::start().await;
+    register_anonymous_v2(&server).await;
+    let img = image("c1", "l1");
+    let dir = damaged_cache(&server, &img).await;
+    let hex = img
+        .manifest_digest
+        .strip_prefix("sha256:")
+        .unwrap()
+        .to_string();
+    let state = restart_with(dir.path(), &server.uri(), |state| {
+        state.with_remove_fault_for_test(Arc::new(move |path: &std::path::Path| {
+            path.ends_with(&hex)
+                .then(|| std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        }))
+    })
+    .await;
+    assert_eq!(
+        state.run_repair_once().await.fetched,
+        vec![img.manifest_digest.clone()]
+    );
+    assert_eq!(
+        std::fs::read(blob_file(dir.path(), &img.manifest_digest)).unwrap(),
+        img.manifest
+    );
+}
+
+/// REQ-0104 / REQ-0101: 巡回が内容を読んでから書くまでの間に、拒否を解除して、移った
+/// タグで登録し直すと、古い内容は新しい登録に加えない。
+#[tokio::test]
+async fn a_pass_does_not_add_old_content_to_a_new_registration() {
+    for kind in ["tag", "repository"] {
+        let server = MockServer::start().await;
+        register_anonymous_v2(&server).await;
+        let (old, new) = (image("c-old", "l-old"), image("c-new", "l-new"));
+        publish(&server, REPO, "1.27", &old).await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(moving_tag_state(dir.path(), &server.uri()));
+        let client = build_router_shared(state.clone());
+        let admin = build_admin_router(state.clone(), TOKEN);
+        cache_image(&client, REPO, "1.27", &old).await;
+        let value = if kind == "tag" {
+            format!("{REPO}:1.27")
+        } else {
+            REPO.to_string()
+        };
+        if kind == "tag" {
+            deny_tag(&admin, &value, false).await;
+        } else {
+            deny_repository(&admin, &value, false).await;
+        }
+
+        server.reset().await;
+        register_anonymous_v2(&server).await;
+        publish(&server, REPO, "1.27", &new).await;
+        {
+            let (client, admin, value) = (client.clone(), admin.clone(), value.clone());
+            once_at(&state, "derive", async move {
+                assert_eq!(lift(&admin, kind, &value).await.0, StatusCode::NO_CONTENT);
+                assert_eq!(
+                    resolve_tag(&client, REPO, "docker.io", false).await,
+                    StatusCode::OK
+                );
+                if kind == "tag" {
+                    deny_tag(&admin, &value, false).await;
+                } else {
+                    deny_repository(&admin, &value, false).await;
+                }
+            });
+        }
+        state.run_repair_once().await;
+
+        assert_denied(&client, &alias_manifest(&old.manifest_digest), false).await;
+        assert_denied(&client, &alias_manifest(&new.manifest_digest), true).await;
+    }
+}
+
+/// REQ-0102: 取得した子の config・層を拒否に加えたと確かめられない間は、子を読めない
+/// ことがあっても、成功と応答しない。
+#[tokio::test]
+async fn a_child_that_cannot_be_read_again_is_not_counted_as_denied() {
+    // 奇数回目と偶数回目のどちらの読み取りが失敗しても、同じ結果になる。
+    for failing in [0, 1] {
+        let server = MockServer::start().await;
+        register_anonymous_v2(&server).await;
+        let child = image("c1", "l1");
+        register_manifest(&server, REPO, "multi", &image_index(&[&child])).await;
+        register_manifest(&server, REPO, &child.manifest_digest, &child.manifest).await;
+        let dir = tempfile::tempdir().unwrap();
+        let hex = child
+            .manifest_digest
+            .strip_prefix("sha256:")
+            .unwrap()
+            .to_string();
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        let state = restart_with(dir.path(), &server.uri(), |state| {
+            state.with_read_fault_for_test(Arc::new(move |path: &std::path::Path| {
+                // 保存された後、1 回おきに読めない。
+                (path.ends_with(&hex)
+                    && path.exists()
+                    && reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) % 2 == failing)
+                    .then(|| std::io::Error::from_raw_os_error(5))
+            }))
+        })
+        .await;
+        let client = build_router_shared(state.clone());
+        let admin = build_admin_router(state.clone(), TOKEN);
+        assert_eq!(
+            get_status(&client, &tag_uri(REPO, "multi")).await,
+            StatusCode::OK
+        );
+        state.fail_denial_extend_for_test(true);
+        let (status, body) = deny_tag(&admin, &format!("{REPO}:multi"), true).await;
+        assert_eq!(
+            status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{failing}: {body}"
+        );
+        assert_eq!(body["registered"], true, "{body}");
+    }
+}
+
+/// REQ-0102: 取得した子を解析できず、config・層が分からない時は、成功と応答しない。
+#[tokio::test]
+async fn a_fetched_child_that_cannot_be_parsed_stays_pending() {
+    let server = MockServer::start().await;
+    register_anonymous_v2(&server).await;
+    let child = b"not a manifest".to_vec();
+    let index = serde_json::to_vec(&serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.index.v1+json",
+        "manifests": [{
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "digest": digest_of(&child),
+            "size": child.len(),
+        }],
+    }))
+    .unwrap();
+    register_manifest(&server, REPO, "multi", &index).await;
+    register_manifest(&server, REPO, &digest_of(&child), &child).await;
+    let apps = build_apps(&server.uri());
+    assert_eq!(
+        get_status(&apps.client, &tag_uri(REPO, "multi")).await,
+        StatusCode::OK
+    );
+    let (status, body) = deny_repository(&apps.admin, REPO, true).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(body["registered"], true, "{body}");
+    assert!(denylist(&apps.admin)
+        .await
+        .iter()
+        .any(|entry| entry["pending_manifests"] == serde_json::json!([digest_of(&child)])));
+}
+
+/// REQ-0101 / REQ-0102: 保存内容を読めず導出し切れない拒否は、一覧に未完了として
+/// 出し、起動し直さなくても、読めるようになれば加える。
+#[tokio::test]
+async fn a_denial_blocked_by_unreadable_content_is_pending_and_retried() {
+    for layers in [false, true] {
+        let server = MockServer::start().await;
+        register_anonymous_v2(&server).await;
+        let img = image("c1", "l1");
+        publish(&server, REPO, "1.27", &img).await;
+        let dir = tempfile::tempdir().unwrap();
+        let hex = img
+            .manifest_digest
+            .strip_prefix("sha256:")
+            .unwrap()
+            .to_string();
+        let fault = switch(false);
+        let on = fault.clone();
+        let state = restart_with(dir.path(), &server.uri(), |state| {
+            state.with_read_fault_for_test(Arc::new(move |path: &std::path::Path| {
+                (on.load(std::sync::atomic::Ordering::SeqCst) && path.ends_with(&hex))
+                    .then(|| std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            }))
+        })
+        .await;
+        let client = build_router_shared(state.clone());
+        let admin = build_admin_router(state.clone(), TOKEN);
+        cache_image(&client, REPO, "1.27", &img).await;
+        fault.store(true, std::sync::atomic::Ordering::SeqCst);
+        let (status, body) = deny_tag(&admin, &format!("{REPO}:1.27"), layers).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        let pending = serde_json::json!([img.manifest_digest]);
+        assert!(denylist(&admin)
+            .await
+            .iter()
+            .any(|entry| entry["pending_manifests"] == pending));
+        assert_eq!(state.run_repair_once().await.waiting, 1);
+
+        fault.store(false, std::sync::atomic::Ordering::SeqCst);
+        state.run_repair_once().await;
+        assert_denied(&client, &alias_blob(&img.layer_digest), layers).await;
+        for entry in denylist(&admin).await {
+            assert!(entry.get("pending_manifests").is_none(), "{entry}");
+        }
+    }
+}
+
+/// REQ-0099 / REQ-0102: 拒否の書き込みに失敗しても、他の取り直しは続ける。
+#[tokio::test]
+async fn a_failing_denial_write_does_not_stop_other_repairs() {
+    let server = MockServer::start().await;
+    let (_, arm64) = partly_cached_index(&server).await;
+    publish_child(&server, &arm64).await;
+    let img = image("c1", "l1");
+    publish(&server, REPO, "1.27", &img).await;
+    let dir = tempfile::tempdir().unwrap();
+    let state = new_state(dir.path(), &server.uri());
+    let client = build_router_shared(state.clone());
+    let admin = build_admin_router(state.clone(), TOKEN);
+    assert_eq!(
+        get_status(&client, &tag_uri(REPO, "multi")).await,
+        StatusCode::OK
+    );
+    cache_image(&client, REPO, "1.27", &img).await;
+    state.fail_denial_extend_for_test(true);
+    deny_tag(&admin, &format!("{REPO}:multi"), true).await;
+
+    std::fs::write(blob_file(dir.path(), &img.manifest_digest), b"damaged").unwrap();
+    state.repair_storage().await;
+    let report = state.run_repair_once().await;
+    assert_eq!(report.fetched, vec![img.manifest_digest.clone()]);
+    assert!(report.waiting > 0);
+}
+
+/// REQ-0099: 同じ上流の 1 つのリポジトリが失敗し続けても、次の巡回で別のリポジトリ
+/// から取り直す。
+#[tokio::test]
+async fn a_failing_repository_does_not_hide_another_on_the_same_upstream() {
+    let server = MockServer::start().await;
+    register_anonymous_v2(&server).await;
+    let child = image("c1", "l1");
+    let index = image_index(&[&child]);
+    for repository in [REPO, ALIAS] {
+        register_manifest(&server, repository, "multi", &index).await;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let state = new_state(dir.path(), &server.uri());
+        let client = build_router_shared(state.clone());
+        let admin = build_admin_router(state.clone(), TOKEN);
+        for repository in [REPO, ALIAS] {
+            assert_eq!(
+                get_status(&client, &tag_uri(repository, "multi")).await,
+                StatusCode::OK
+            );
+        }
+        for repository in [REPO, ALIAS] {
+            deny_repository(&admin, repository, true).await;
+        }
+        state.flush_pending().await.unwrap();
+    }
+    // 取得元は名前の順に試すので、先になる `library/alias` を失敗させる。
+    fail_manifest(&server, ALIAS, &child.manifest_digest, u64::MAX).await;
+    register_manifest(&server, REPO, &child.manifest_digest, &child.manifest).await;
+    let state = restart(dir.path(), &server.uri()).await;
+    assert_eq!(state.run_repair_once().await.waiting, 1);
+    assert_eq!(
+        state.run_repair_once().await.fetched,
+        vec![child.manifest_digest.clone()]
+    );
+}
+
+/// REQ-0099: 404 の間に一時的な失敗が挟まったら、回数と時刻を数え直す。
+#[tokio::test]
+async fn a_passing_failure_restarts_the_count_of_missing_answers() {
+    let server = MockServer::start().await;
+    register_anonymous_v2(&server).await;
+    let img = image("c1", "l1");
+    let dir = damaged_cache(&server, &img).await;
+    let target = format!("/v2/{REPO}/manifests/{}", img.manifest_digest);
+    for (priority, status, times) in [(1, 404, 2), (2, 500, 1), (3, 404, u64::MAX)] {
+        Mock::given(method("GET"))
+            .and(path(target.clone()))
+            .respond_with(ResponseTemplate::new(status))
+            .up_to_n_times(times)
+            .with_priority(priority)
+            .mount(&server)
+            .await;
+    }
+    let state = restart(dir.path(), &server.uri()).await;
+    state.run_repair_once().await;
+    hourly_passes(&state, 3).await;
+    assert!(index_json(dir.path()).contains(&img.manifest_digest));
+    hourly_passes(&state, 2).await;
+    assert!(!index_json(dir.path()).contains(&img.manifest_digest));
+}
+
+/// REQ-0099: 消す直前に内容が保存されたタグの記録は、消さない。
+#[tokio::test]
+async fn a_record_whose_content_was_just_stored_is_not_removed() {
+    let server = MockServer::start().await;
+    register_anonymous_v2(&server).await;
+    let img = image("c1", "l1");
+    let dir = damaged_cache(&server, &img).await;
+    answer_manifest(&server, REPO, &img.manifest_digest, 404).await;
+    let state = restart(dir.path(), &server.uri()).await;
+    let file = blob_file(dir.path(), &img.manifest_digest);
+    let content = img.manifest.clone();
+    once_at(&state, "forget", async move {
+        std::fs::write(file, content).unwrap();
+    });
+    state.run_repair_once().await;
+    hourly_passes(&state, 2).await;
+    assert!(index_json(dir.path()).contains(&img.manifest_digest));
+}
+
+/// REQ-0099: 消す直前に拒否されたタグの記録は、消さない。
+#[tokio::test]
+async fn a_record_denied_just_before_removal_is_kept() {
+    for kind in ["tag", "repository"] {
+        let server = MockServer::start().await;
+        register_anonymous_v2(&server).await;
+        let img = image("c1", "l1");
+        let dir = damaged_cache(&server, &img).await;
+        answer_manifest(&server, REPO, &img.manifest_digest, 404).await;
+        let state = restart(dir.path(), &server.uri()).await;
+        let admin = build_admin_router(state.clone(), TOKEN);
+        once_at(&state, "forget", async move {
+            if kind == "tag" {
+                deny_tag(&admin, &format!("{REPO}:1.27"), false).await;
+            } else {
+                deny_repository(&admin, REPO, false).await;
+            }
+        });
+        state.run_repair_once().await;
+        hourly_passes(&state, 2).await;
+        assert!(
+            index_json(dir.path()).contains(&img.manifest_digest),
+            "{kind}"
+        );
+    }
+}
+
+/// REQ-0100: 作り直しに失敗し続けても、同じ知らせを繰り返さない。
+#[tokio::test]
+async fn a_rebuild_that_keeps_failing_is_logged_once() {
+    const UPSTREAM: &str = "rebuild-log.example";
+    let server = MockServer::start().await;
+    register_anonymous_v2(&server).await;
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = dir.path().join("upstreams").join(UPSTREAM);
+    std::fs::create_dir_all(upstream.join("index.json.broken/occupied")).unwrap();
+    std::fs::write(upstream.join("index.json"), b"{broken").unwrap();
+    let log = captured_log();
+    let state = restart(dir.path(), &server.uri()).await;
+    for _ in 0..3 {
+        assert_eq!(state.run_repair_once().await.waiting, 1);
+    }
+    let text = String::from_utf8_lossy(&log.0.lock().unwrap()).into_owned();
+    for message in [
+        "タグの記録が壊れています",
+        "タグの記録を作り直せませんでした",
+    ] {
+        let lines = text
+            .lines()
+            .filter(|line| line.contains(UPSTREAM) && line.contains(message))
+            .count();
+        assert_eq!(lines, 1, "{message}");
+    }
+}

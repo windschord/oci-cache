@@ -82,6 +82,7 @@ pub(super) async fn derive(state: &AppState, roots: Vec<TagRoot>) -> (TagContent
 pub(super) async fn extend_repository(
     state: &Arc<AppState>,
     repository: &str,
+    generation: u64,
     contents: TagContents,
 ) -> Result<(), DenyError> {
     state.check_denial_extend_failure(&contents.blobs)?;
@@ -92,7 +93,12 @@ pub(super) async fn extend_repository(
         state.check_denial_extend_panic();
         state
             .deny()
-            .extend_repository(&repository, &contents.manifests, &contents.blobs)
+            .extend_repository(
+                &repository,
+                generation,
+                &contents.manifests,
+                &contents.blobs,
+            )
             .map(|_| ())
     })
     .await?
@@ -103,6 +109,7 @@ pub(super) async fn extend_tag(
     state: &Arc<AppState>,
     repository: &str,
     tag: &str,
+    generation: u64,
     contents: TagContents,
 ) -> Result<(), DenyError> {
     state.check_denial_extend_failure(&contents.blobs)?;
@@ -110,7 +117,13 @@ pub(super) async fn extend_tag(
     tokio::task::spawn_blocking(move || {
         state
             .deny()
-            .extend_tag(&repository, &tag, &contents.manifests, &contents.blobs)
+            .extend_tag(
+                &repository,
+                &tag,
+                generation,
+                &contents.manifests,
+                &contents.blobs,
+            )
             .map(|_| ())
     })
     .await?
@@ -147,6 +160,9 @@ async fn register_task(
         hook().await;
     }
     let entry = {
+        // 修復がタグの記録を消すのと直列にする（拒否の確定より後に、拒否した
+        // リポジトリの記録を消さないように）。
+        let _tags = state.layout().lock_tags().await;
         let (state, repository) = (state.clone(), repository.clone());
         tokio::task::spawn_blocking(move || {
             state.deny().add_repository(
@@ -171,7 +187,7 @@ async fn register_task(
     state
         .check_second_write_failure()
         .map_err(RepositoryDenyError::PartlySaved)?;
-    extend_repository(&state, &repository, contents)
+    extend_repository(&state, &repository, entry.generation, contents)
         .await
         .map_err(RepositoryDenyError::PartlySaved)?;
 
@@ -208,6 +224,13 @@ pub(crate) async fn deny_resolved(
 ) {
     let (state, repository) = (state.clone(), repository.to_string());
     let (tag, digest) = (tag.to_string(), digest.to_string());
+    // 解決した内容は、今の登録にだけ加える。内容を読む間に解除して登録し直されると、
+    // 新しい登録で運用者が選んでいない内容まで止めてしまう。
+    let tag_registration = state.deny().tag_generation(&repository, &tag);
+    let repository_registration = state
+        .deny()
+        .repository_entry(&repository)
+        .map(|entry| entry.generation);
     let task = tokio::spawn(async move {
         let root = TagRoot {
             upstream: String::new(),
@@ -221,19 +244,25 @@ pub(crate) async fn deny_resolved(
         }
         // タグの拒否にも、登録した時と同じ範囲（子のマニフェスト、指定があれば
         // config・層）を加える。
-        let tagged = extend_tag(&state, &repository, &tag, contents.clone()).await;
+        let tagged = match tag_registration {
+            Some(generation) => {
+                extend_tag(&state, &repository, &tag, generation, contents.clone()).await
+            }
+            // この後で拒否された分は、登録の側が再検証状態を読み直して加える。
+            None => Ok(()),
+        };
         if let Err(err) = tagged {
             tracing::error!(error = %err, "拒否されたタグが解決した内容を拒否へ加えられませんでした");
         }
         // 子が未保存なら、config と層を止める拒否のために取りに行かせる。
         state.repairs.wake();
-        if !state.deny().is_repository_denied(&repository) {
+        let Some(generation) = repository_registration else {
             return;
-        }
+        };
         if let Some(hook) = state.repository_denial_hook() {
             hook().await;
         }
-        if let Err(err) = extend_repository(&state, &repository, contents).await {
+        if let Err(err) = extend_repository(&state, &repository, generation, contents).await {
             tracing::error!(error = %err, repository = %repository, "拒否したリポジトリが解決した内容を拒否へ加えられませんでした");
         }
     });

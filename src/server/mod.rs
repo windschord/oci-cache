@@ -44,6 +44,14 @@ pub use admin::{build_admin_router, build_admin_router_with_sources};
 pub use repair::{RepairReport, RepairSchedule};
 pub(crate) use repository_denial::deny_resolved;
 pub use repository_denial::RepositoryDenialHook;
+
+/// 修復の節目で呼ぶ関数（テスト用）。
+#[doc(hidden)]
+pub type RepairHook = Arc<
+    dyn Fn(&'static str) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        + Send
+        + Sync,
+>;
 pub use tls::{serve, serve_tls_on, serve_with_limits, ListenerLimits};
 
 /// マニフェスト応答が本文の内容から計算したダイジェストを示すヘッダ
@@ -89,6 +97,7 @@ pub struct AppState {
     panic_in_denial_extend: bool,
     repository_denial_hook: Option<RepositoryDenialHook>,
     tag_denial_hook: Option<RepositoryDenialHook>,
+    repair_hook: std::sync::Mutex<Option<RepairHook>>,
     /// REQ-0099 / REQ-0102: 上流へ問い合わせる修復の状態。
     repairs: repair::Repairs,
     fail_denial_extend: std::sync::atomic::AtomicBool,
@@ -166,6 +175,7 @@ impl AppState {
             root,
             repository_denial_hook: None,
             tag_denial_hook: None,
+            repair_hook: Default::default(),
             repairs: repair::Repairs::default(),
             fail_denial_extend: Default::default(),
             fail_second_denial_write: false,
@@ -229,8 +239,8 @@ impl AppState {
     /// 配信を始める前に、[`AppState::backfill_manifest_records`] より先に呼ぶ。
     pub async fn repair_storage(&self) {
         self.layout.rebuild_broken_tag_indexes().await;
-        self.repairs
-            .set_index_unreadable(self.layout.faulty_tag_indexes().await != (0, 0));
+        let (unreadable, broken) = self.layout.faulty_tag_indexes().await;
+        self.repairs.set_faulty_indexes(unreadable + broken);
         let denied: Vec<String> = self
             .deny
             .list()
@@ -247,7 +257,33 @@ impl AppState {
     /// 登録した拒否と、登録の途中で停止した分を含む）。配信を始める前に、
     /// [`AppState::backfill_manifest_records`] の後で呼ぶ。
     pub async fn derive_denials(self: &Arc<Self>) -> Result<(), crate::storage::DenyError> {
-        repair::derive_denials(self).await.map(|_| ())
+        match repair::derive_denials(self).await.failed {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
+    /// 修復の節目（`derive`: タグの記録を読んでから拒否へ書くまで、`forget`: タグの
+    /// 記録を消す前）で呼ぶ関数を差し込む（テスト用）。
+    #[doc(hidden)]
+    pub fn set_repair_hook_for_test(&self, hook: RepairHook) {
+        *self.repair_hook.lock().unwrap() = Some(hook);
+    }
+
+    pub(crate) async fn run_repair_hook(&self, point: &'static str) {
+        let hook = self.repair_hook.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook(point).await;
+        }
+    }
+
+    /// 保存内容の削除を失敗させる（テスト用）。
+    #[doc(hidden)]
+    pub fn with_remove_fault_for_test(mut self, fault: crate::storage::ReadFault) -> Self {
+        Arc::get_mut(&mut self.layout)
+            .expect("組み立ての途中で呼ぶ")
+            .set_remove_fault(fault);
+        self
     }
 
     /// 修復と拒否の導出を 1 回巡回する。

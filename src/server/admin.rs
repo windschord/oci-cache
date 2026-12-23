@@ -265,7 +265,7 @@ impl AddError {
                 ))
             }
             AddError::Pending(count) => registered_error_json(&format!(
-                "拒否は登録しました。ただしマニフェストを {count} 件まだ取得できておらず、その config と層は止まっていません。一時的な失敗は自動で再試行します（拒否の一覧で確認できます）。上流に無いものは取得できないので、止めたいダイジェストを直接登録してください"
+                "拒否は登録しました。ただし {count} 件のマニフェストは、取得できていないか、読めないか、拒否への追加が済んでおらず、その config と層が止まっていない可能性があります。一時的な失敗は自動で再試行します（拒否の一覧で確認できます）。上流に無いものは取得できないので、止めたいダイジェストを直接登録してください"
             )),
             AddError::Incomplete(tags) => {
                 // 応答が長くなりすぎないよう、並べるタグは一部にする（全件はログに残る）。
@@ -397,7 +397,7 @@ async fn add_tag(app: Arc<AppState>, request: AddRequest) -> Result<DenyEntry, A
     if !late.is_empty() {
         let (contents, unreadable) = derive(&app, late).await;
         let saved = match app.check_second_write_failure() {
-            Ok(()) => extend_tag(&app, repository, tag, contents).await,
+            Ok(()) => extend_tag(&app, repository, tag, entry.generation, contents).await,
             Err(err) => Err(err),
         };
         if let Err(err) = saved {
