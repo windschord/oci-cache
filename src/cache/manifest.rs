@@ -502,12 +502,21 @@ impl ManifestCache {
     }
 
     /// 保存できた内容は、取り直しを待たない（REQ-0099）。回収が読み落とさないように、
-    /// 消すのは保存した後、記録と同時にする。
+    /// 消すのは保存した後で、記録を書き出してからにする（書き出す前に停止しても、
+    /// 次の起動で記録し直せるように）。
     fn remove_damage_marker(&self, digest: &str) {
         let Ok(path) = self.digest_store.blob_path(digest) else {
             return;
         };
-        if let Err(err) = std::fs::remove_file(path.with_extension("damaged")) {
+        let marker = path.with_extension("damaged");
+        if marker.symlink_metadata().is_err() {
+            return;
+        }
+        if let Some(Err(err)) = self.persist.as_ref().map(|index| index.flush()) {
+            tracing::warn!(%digest, %err, "取り直した記録を書き出せません");
+            return;
+        }
+        if let Err(err) = std::fs::remove_file(marker) {
             if err.kind() != std::io::ErrorKind::NotFound {
                 tracing::warn!(%digest, %err, "取り直しの印を消せませんでした");
             }

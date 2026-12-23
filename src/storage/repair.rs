@@ -318,6 +318,15 @@ impl Layout {
     ) -> (bool, Vec<String>) {
         let broken = match self.inspect_manifest(digest).await {
             LocalManifest::Intact(Some(children)) => {
+                // 内容があるのに印が残るのは、取り直した記録を書き出す前に止まった
+                // 場合がある。記録し直して、書き出してから印を消す。
+                if self.is_discarded(digest) {
+                    self.access.record_manifest(digest);
+                    if let Err(err) = self.flush_access().await {
+                        tracing::warn!(%digest, %err, "取り直した記録を書き出せません");
+                        return (false, children);
+                    }
+                }
                 self.clear_damage_marker(digest);
                 return (false, children);
             }
@@ -478,15 +487,18 @@ impl Layout {
         Ok(discarded)
     }
 
-    pub(crate) fn clear_damage_marker(&self, digest: &str) {
+    /// 印が残らなければ `true`。
+    pub(crate) fn clear_damage_marker(&self, digest: &str) -> bool {
         self.clear_index_report(digest, "discard");
         let Some(marker) = self.damage_marker(digest) else {
-            return;
+            return true;
         };
-        if let Err(err) = std::fs::remove_file(marker) {
-            if err.kind() != std::io::ErrorKind::NotFound {
+        match std::fs::remove_file(marker) {
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
                 tracing::warn!(%digest, %err, "取り直しの印を消せませんでした");
+                false
             }
+            _ => true,
         }
     }
 

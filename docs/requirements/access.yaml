@@ -710,6 +710,8 @@ requirements:
         ref: src/server/repair.rs::an_older_read_neither_overwrites_nor_removes_newer_state
       - kind: server-test
         ref: tests/access.rs::a_child_revealed_by_a_restored_parent_is_fetched_without_a_signal
+      - kind: server-test
+        ref: tests/access.rs::an_unreadable_record_found_after_a_refetch_is_retried
 
   - id: REQ-0103
     title: 読めない記録や内容がある時のタグの拒否の登録

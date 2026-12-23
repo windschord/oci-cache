@@ -287,8 +287,11 @@ impl Repairs {
             .lock()
             .unwrap()
             .retain(|key, _| key.0 != digest);
+        // 印を消せない間は、確かめた状態を残し、次の巡回でもう一度消す。
+        if !state.layout().clear_damage_marker(digest) {
+            return;
+        }
         self.absent.lock().unwrap().remove(digest);
-        state.layout().clear_damage_marker(digest);
         state.layout().clear_missing(digest);
         let mut reported = self.reported.lock().unwrap();
         for kind in ["later", "missing", "no-source", "unreadable-file", "forget"] {
@@ -910,7 +913,6 @@ async fn pass(state: &Arc<AppState>, attempted: &HashSet<String>) -> RepairRepor
     let indexes_readable = retry_tag_indexes(state).await;
     let mut failed = false;
     let mut derived = derive_again(state, &mut failed).await;
-    let unreadable_records = derived.unreadable_records;
     queue_discarded(state).await;
     let mut targets = std::mem::take(&mut derived.targets);
     merge_targets(&mut targets, state.repairs.damaged.lock().unwrap().clone());
@@ -970,7 +972,7 @@ async fn pass(state: &Arc<AppState>, attempted: &HashSet<String>) -> RepairRepor
         .filter(|digest| !held.contains(*digest) && !skip.contains(*digest))
         .count();
     report.more |= over > 0;
-    report.waiting += over + usize::from(unreadable_records || !indexes_readable);
+    report.waiting += over + usize::from(!indexes_readable);
     let before = report.fetched.len();
     fetch_batch(state, batch, &blocked, &mut report).await;
     // 取り直した内容から、拒否を導出し直す（REQ-0101）。子の下の子が分かった時は
@@ -978,6 +980,7 @@ async fn pass(state: &Arc<AppState>, attempted: &HashSet<String>) -> RepairRepor
     if report.fetched.len() > before {
         derived = derive_again(state, &mut failed).await;
     }
+    report.waiting += usize::from(derived.unreadable_records);
     if !report.fetched.is_empty() {
         derived.targets.retain(|digest, _| !skip.contains(digest));
         report.more |= !derived.targets.is_empty();
@@ -1122,6 +1125,8 @@ async fn note_answers(
                     absence.not_found.remove(source);
                 }
                 absence.definite = Streak::starting(now);
+                // 回収の除外も同じ回数に基づくので、合わせて取り下げる。
+                state.layout().clear_missing(digest);
             }
         }
         if !settled {
@@ -1179,12 +1184,12 @@ async fn note_answers(
         forget_tags(state, digest, sources, &forget).await;
     }
     if confirmed {
+        // 印を消せなくても、回収は再開する（消せた時は `forget` が外す）。
+        confirm_missing(state, digest);
         // 取得元が分からないものは、印を残しても直せないので、消して対象から外す。
         if sources.is_empty() && state.layout().is_discarded(digest) {
             tracing::warn!(%digest, "取得元が分からないため、壊れた内容の取り直しをやめます");
             state.repairs.forget(state, digest);
-        } else {
-            confirm_missing(state, digest);
         }
     }
     settled

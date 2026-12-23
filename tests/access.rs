@@ -7055,3 +7055,139 @@ async fn storing_discarded_content_by_a_request_removes_its_marker() {
     );
     assert_eq!(damage_markers(dir.path()), 0);
 }
+
+/// REQ-0099: 取り直した子の記録が永続化される前に停止しても、次の起動で記録し直し、
+/// その層を回収しない。
+#[tokio::test]
+async fn a_restored_child_is_recorded_again_after_an_interrupted_flush() {
+    let server = MockServer::start().await;
+    let (dir, child) = damaged_child_cache(&server).await;
+    // 捨てた起動で、記録の削除を永続化する。
+    restart(dir.path(), &server.uri())
+        .await
+        .flush_pending()
+        .await
+        .unwrap();
+    {
+        let state = restart(dir.path(), &server.uri()).await;
+        assert_eq!(
+            state.run_repair_once().await.fetched,
+            vec![child.manifest_digest.clone()]
+        );
+    }
+    let state = restart(dir.path(), &server.uri()).await;
+    state.layout().collect_garbage().await.unwrap();
+    assert!(blob_file(dir.path(), &child.layer_digest).exists());
+}
+
+/// REQ-0099: 取り直せないと確かめた後に一時的な失敗があれば、数え直す間は回収を
+/// 見送る。
+#[tokio::test]
+async fn a_passing_failure_withdraws_the_confirmed_absence() {
+    let server = MockServer::start().await;
+    let (dir, child) = damaged_child_cache(&server).await;
+    answer_manifest(&server, REPO, &child.manifest_digest, 404).await;
+    let state = restart(dir.path(), &server.uri()).await;
+    state.run_repair_once().await;
+    hourly_passes(&state, 2).await;
+    server.reset().await;
+    register_anonymous_v2(&server).await;
+    answer_manifest(&server, REPO, &child.manifest_digest, 500).await;
+    hourly_passes(&state, 1).await;
+    state.layout().collect_garbage().await.unwrap();
+    assert!(blob_file(dir.path(), &child.layer_digest).exists());
+}
+
+/// REQ-0099: 取得元の無い内容の印を消せない間も、確かめた状態は保って回収を続け、
+/// 後でもう一度消す。
+#[tokio::test]
+async fn a_marker_that_cannot_be_removed_stays_confirmed() {
+    let server = MockServer::start().await;
+    register_anonymous_v2(&server).await;
+    let img = image("c1", "l1");
+    publish(&server, REPO, &img.manifest_digest, &img).await;
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let state = new_state(dir.path(), &server.uri());
+        let client = build_router_shared(state.clone());
+        let admin = build_admin_router(state.clone(), TOKEN);
+        assert_eq!(
+            get_status(&client, &tag_uri(REPO, &img.manifest_digest)).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            deny(&admin, "digest", &img.manifest_digest).await,
+            StatusCode::OK
+        );
+        state.flush_pending().await.unwrap();
+    }
+    std::fs::write(blob_file(dir.path(), &img.manifest_digest), b"damaged").unwrap();
+    let state = restart(dir.path(), &server.uri()).await;
+    // ディレクトリはファイルとして消せない。
+    let marker = blob_file(dir.path(), &img.manifest_digest).with_extension("damaged");
+    std::fs::remove_file(&marker).unwrap();
+    std::fs::create_dir(&marker).unwrap();
+    let orphan = store_orphan(&state).await;
+    state.run_repair_once().await;
+    hourly_passes(&state, 2).await;
+    state.layout().collect_garbage().await.unwrap();
+    assert!(!blob_file(dir.path(), &orphan).exists());
+
+    std::fs::remove_dir(&marker).unwrap();
+    std::fs::write(&marker, b"").unwrap();
+    hourly_passes(&state, 1).await;
+    assert_eq!(damage_markers(dir.path()), 0);
+}
+
+/// REQ-0101: 取り直した後の導出で初めて分かった読めないタグの記録も、後で再試行する。
+#[tokio::test]
+async fn an_unreadable_record_found_after_a_refetch_is_retried() {
+    let server = MockServer::start().await;
+    register_anonymous_v2(&server).await;
+    let img = image("c1", "l1");
+    publish(&server, REPO, "1.27", &img).await;
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let state = new_state(dir.path(), &server.uri());
+        let client = build_router_shared(state.clone());
+        let admin = build_admin_router(state.clone(), TOKEN);
+        cache_image(&client, REPO, "1.27", &img).await;
+        deny_repository(&admin, REPO, false).await;
+        state.flush_pending().await.unwrap();
+    }
+    std::fs::write(blob_file(dir.path(), &img.manifest_digest), b"damaged").unwrap();
+    let state = restart(dir.path(), &server.uri()).await;
+    let broken = dir.path().join("upstreams/ghcr.io");
+    once_at(&state, "derive", async move {
+        std::fs::create_dir_all(&broken).unwrap();
+        std::fs::write(broken.join("index.json"), b"{broken").unwrap();
+    });
+    let report = state.run_repair_once().await;
+    assert_eq!(report.fetched, vec![img.manifest_digest.clone()]);
+    assert!(report.waiting > 0, "{report:?}");
+}
+
+/// REQ-0099: 取り直した内容を保存し、記録を書き出す前に停止した場合（印が残る）も、
+/// 次の起動で記録し直す。
+#[tokio::test]
+async fn a_stored_child_with_its_marker_left_is_recorded_at_the_next_start() {
+    let server = MockServer::start().await;
+    let (dir, child) = damaged_child_cache(&server).await;
+    restart(dir.path(), &server.uri())
+        .await
+        .flush_pending()
+        .await
+        .unwrap();
+    // 保存までは済んだ状態にする。
+    std::fs::write(
+        blob_file(dir.path(), &child.manifest_digest),
+        &child.manifest,
+    )
+    .unwrap();
+    assert_eq!(damage_markers(dir.path()), 1);
+    restart(dir.path(), &server.uri()).await;
+    assert_eq!(damage_markers(dir.path()), 0);
+    let state = restart(dir.path(), &server.uri()).await;
+    state.layout().collect_garbage().await.unwrap();
+    assert!(blob_file(dir.path(), &child.layer_digest).exists());
+}
