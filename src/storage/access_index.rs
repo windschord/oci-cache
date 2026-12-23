@@ -11,7 +11,7 @@
 //! 永続化する。永続化前にプロセスが終了しても失われるのは直近の参照順序の
 //! 更新だけで、blob 本体は失われない（再起動後は実体から再構成する）。
 //!
-//! 同じファイルに、ルーティングメモ（REQ-0079）とタグの再検証状態（REQ-0080）
+//! 同じファイルに、ルーティングメモ（REQ-0106）とタグの再検証状態（REQ-0107）
 //! も保持する。これらも同じ方式で、記録は呼び出し側の主記憶に持ち、変更だけを
 //! ここへ積んで [`AccessIndex::flush`] が同じ書き込みで永続化する（応答の経路で
 //! redb の書き込みを待たない）。負のキャッシュ（REQ-0004）と統計は保持しない。
@@ -29,14 +29,14 @@ use redb::{Builder, CompactionMode, Database, ReadableDatabase, ReadableTable, T
 
 const SIZE_TABLE: TableDefinition<&str, u64> = TableDefinition::new("blob_size");
 const ACCESS_TABLE: TableDefinition<&str, u64> = TableDefinition::new("blob_last_access");
-/// ルーティングメモ（REQ-0079）。リポジトリ参照 → 上流の識別子。
+/// ルーティングメモ（REQ-0106）。リポジトリ参照 → 上流の識別子。
 const ROUTING_TABLE: TableDefinition<&str, &str> = TableDefinition::new("routing_memo");
 /// ルーティングメモを記録した時の設定順序の指紋など、単独の値。
 const META_TABLE: TableDefinition<&str, &str> = TableDefinition::new("meta");
 const ROUTING_FINGERPRINT_KEY: &str = "routing_order_fingerprint";
 /// 作り直した索引で、マニフェストの記録がまだ揃っていない印（REQ-0105）。値は使わない。
 const RECORDS_PENDING_KEY: &str = "manifest_records_pending";
-/// タグの再検証状態（REQ-0080）。`上流 NUL リポジトリ NUL タグ` → (ダイジェスト, 最終再検証の UNIX 時刻（ミリ秒）)。
+/// タグの再検証状態（REQ-0107）。`上流 NUL リポジトリ NUL タグ` → (ダイジェスト, 最終再検証の UNIX 時刻（ミリ秒）)。
 ///
 /// 秒で保存していた旧形式の表（`tag_state`）とは名前を分けてある。同じ名前で
 /// 単位だけ変えると、旧い値をミリ秒として読んでしまい、誤って「大昔」に解釈する。
@@ -502,7 +502,7 @@ impl AccessIndex {
         }
     }
 
-    /// 永続化されたルーティングメモを読む（起動時に 1 回、REQ-0079）。
+    /// 永続化されたルーティングメモを読む（起動時に 1 回、REQ-0106）。
     pub fn load_routing(&self) -> Result<StoredRouting, redb::Error> {
         let db = self
             .db
@@ -547,7 +547,7 @@ impl AccessIndex {
         state.routing_fingerprint = Some(fingerprint.to_string());
     }
 
-    /// タグの再検証状態を全て破棄する（接続先の設定が変わった時。REQ-0080）。
+    /// タグの再検証状態を全て破棄する（接続先の設定が変わった時。REQ-0107）。
     /// 次の `flush` で永続化する。
     pub fn reset_tags(&self) {
         let mut state = self.lock();
@@ -555,7 +555,7 @@ impl AccessIndex {
         state.tags.ops.clear();
     }
 
-    /// 永続化されたタグの再検証状態を全件読む（起動時に 1 回、REQ-0080）。
+    /// 永続化されたタグの再検証状態を全件読む（起動時に 1 回、REQ-0107）。
     /// 全消去が未反映なら、表に残っている内容は破棄済みとして空を返す。
     pub fn load_tag_states(&self) -> Result<Vec<StoredTagState>, redb::Error> {
         if self.lock().tags.clear {

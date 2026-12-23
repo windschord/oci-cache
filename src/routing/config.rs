@@ -90,7 +90,7 @@ pub struct RoutingConfig {
 }
 
 impl RoutingConfig {
-    /// 設定の指紋（REQ-0058 / REQ-0079 / REQ-0080）。
+    /// 設定の指紋（REQ-0058 / REQ-0106 / REQ-0107）。
     ///
     /// 上流の並び順に加えて、各上流の接続先を決める属性（`base_url`、
     /// 信頼するトークン発行元 `token_host`）を含める。id を変えずに接続先だけ

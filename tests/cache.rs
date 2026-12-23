@@ -2880,7 +2880,7 @@ async fn tag_manifest_with_matching_digest_header_is_stored_and_served() {
     assert!(dir.path().join("blobs/sha256").join(hex).exists());
 }
 
-// タグの再検証状態の再起動後の保持（REQ-0080）。
+// タグの再検証状態の再起動後の保持（REQ-0107）。
 //
 // 「再起動」は、同じデータディレクトリに対して `AppState` を作り直すことで
 // 表す。`index.redb` は同時に 1 か所しか開けないので、先に作った状態は
@@ -2898,7 +2898,7 @@ async fn first_run_fetching_latest(dir: &std::path::Path, upstream: &MockServer,
     state.layout().flush_access().await.unwrap();
 }
 
-/// REQ-0080: 再起動の直後でも、有効期間内のタグは上流へ問い合わせない（`HEAD` も
+/// REQ-0107: 再起動の直後でも、有効期間内のタグは上流へ問い合わせない（`HEAD` も
 /// `GET` も 0 回）。
 #[tokio::test]
 async fn fresh_tag_state_survives_restart_through_the_server() {
@@ -2918,7 +2918,7 @@ async fn fresh_tag_state_survives_restart_through_the_server() {
     );
 }
 
-/// REQ-0080 / REQ-0011: 有効期間を過ぎていれば、再起動後でも上流へ再検証する。
+/// REQ-0107 / REQ-0011: 有効期間を過ぎていれば、再起動後でも上流へ再検証する。
 #[tokio::test]
 async fn expired_tag_state_is_revalidated_after_restart_through_the_server() {
     let manifest = server_manifest();
@@ -2955,7 +2955,7 @@ async fn expired_tag_state_is_revalidated_after_restart_through_the_server() {
     assert_eq!(heads, 1, "期限切れのタグを再検証していない");
 }
 
-/// REQ-0080: 保存時刻が現在より未来（時計が戻った）の状態は信用せず、上流へ
+/// REQ-0107: 保存時刻が現在より未来（時計が戻った）の状態は信用せず、上流へ
 /// 問い合わせる。
 #[tokio::test]
 async fn tag_state_saved_in_the_future_is_not_trusted_after_restart() {
@@ -2989,7 +2989,7 @@ async fn tag_state_saved_in_the_future_is_not_trusted_after_restart() {
     );
 }
 
-/// REQ-0080 / REQ-0014: 保存時刻が未来の状態は読み捨てず期限切れとして読み込むので、
+/// REQ-0107 / REQ-0014: 保存時刻が未来の状態は読み捨てず期限切れとして読み込むので、
 /// 再起動後に上流へ届かなくても、保存済みの内容を stale（Warning 110）で返せる。
 #[tokio::test]
 async fn tag_state_saved_in_the_future_is_served_stale_when_upstream_is_down() {
@@ -3020,7 +3020,7 @@ async fn tag_state_saved_in_the_future_is_served_stale_when_upstream_is_down() {
     );
 }
 
-/// REQ-0080: 上流の id と順序が同じでも接続先（`base_url`）が変わっていれば、
+/// REQ-0107: 上流の id と順序が同じでも接続先（`base_url`）が変わっていれば、
 /// 旧い接続先で確かめたタグの再検証状態は使わず、新しい接続先へ問い合わせる。
 #[tokio::test]
 async fn tag_state_is_discarded_on_restart_when_upstream_base_url_changed() {
@@ -3047,7 +3047,7 @@ async fn tag_state_is_discarded_on_restart_when_upstream_base_url_changed() {
     );
 }
 
-/// REQ-0080: 秒で保存していた旧形式の値は誤って解釈せず読み捨てる。
+/// REQ-0107: 秒で保存していた旧形式の値は誤って解釈せず読み捨てる。
 #[tokio::test]
 async fn legacy_second_based_tag_state_is_ignored() {
     let manifest = server_manifest();
@@ -3078,7 +3078,7 @@ async fn legacy_second_based_tag_state_is_ignored() {
     );
 }
 
-/// REQ-0080: 通常の停止前に呼ぶ `flush_pending` が、定期の書き出しを待たずに
+/// REQ-0107: 通常の停止前に呼ぶ `flush_pending` が、定期の書き出しを待たずに
 /// 保留中のタグの再検証状態を `index.redb` へ書き出す。
 #[tokio::test]
 async fn flush_pending_writes_tag_state_before_shutdown() {

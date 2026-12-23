@@ -177,7 +177,7 @@ impl AppState {
                     source,
                 }
             })?;
-        // REQ-0079 / REQ-0080: ルーティングメモとタグの再検証状態は、保存領域の
+        // REQ-0106 / REQ-0107: ルーティングメモとタグの再検証状態は、保存領域の
         // 索引（`index.redb`）に保持する。同じファイルを開けるのは 1 か所だけなので、
         // `Layout` が開いた索引を共有する。
         let index = layout.access_index();
@@ -503,7 +503,7 @@ impl AppState {
     /// 保留中の変更（アクセス記録・ルーティングメモ・タグの再検証状態。いずれも
     /// `index.redb` へ定期に書き出される）を今すぐ書き出す。通常の停止
     /// （SIGTERM / Ctrl-C）の前に呼び、定期の書き出しの間に溜まった変更を
-    /// 失わないようにする（REQ-0079 / REQ-0080）。
+    /// 失わないようにする（REQ-0106 / REQ-0107）。
     pub async fn flush_pending(&self) -> Result<(), crate::cache::BlobFetchError> {
         self.layout.flush_access().await
     }

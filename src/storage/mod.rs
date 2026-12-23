@@ -167,7 +167,7 @@ impl Layout {
     }
 
     /// アクセス記録の索引（`index.redb`）。ルーティングメモとタグの再検証状態
-    /// （REQ-0079 / REQ-0080）も同じファイルに保持するため、共有する。
+    /// （REQ-0106 / REQ-0107）も同じファイルに保持するため、共有する。
     pub fn access_index(&self) -> Arc<AccessIndex> {
         Arc::clone(&self.access)
     }
