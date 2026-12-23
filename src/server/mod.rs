@@ -113,12 +113,29 @@ pub enum StartupError {
         #[source]
         source: std::io::Error,
     },
-    #[error("拒否リスト（{path}）を開けませんでした: {source}")]
+    #[error("拒否リスト（{path}）を開けませんでした: {source}{}", data_dir_hint(.source))]
     DenyList {
         path: PathBuf,
         #[source]
         source: crate::storage::DenyError,
     },
+}
+
+/// 拒否リストは最初に開くので、保存先そのものの問題もここで分かる（REQ-0105）。
+fn data_dir_hint(source: &crate::storage::DenyError) -> &'static str {
+    use std::io::ErrorKind::{PermissionDenied, ReadOnlyFilesystem};
+    let about_dir = match source {
+        crate::storage::DenyError::Storage(redb::Error::DatabaseAlreadyOpen) => true,
+        crate::storage::DenyError::Storage(redb::Error::Io(err)) => {
+            matches!(err.kind(), PermissionDenied | ReadOnlyFilesystem)
+        }
+        _ => false,
+    };
+    if about_dir {
+        "（保存先のディレクトリを別のプロセスが使っているか、書き込めない可能性があります）"
+    } else {
+        ""
+    }
 }
 
 impl AppState {

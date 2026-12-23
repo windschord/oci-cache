@@ -110,6 +110,9 @@ impl Layout {
     /// `capacity_bytes` が `None` なら、保存先ファイルシステムの全容量の
     /// 50% を既定値として使う（REQ-0026）。`Some` を渡せばそれを使う
     /// （REQ-0027）。
+    ///
+    /// 同じ保存先に対する組み立ては、同時に 1 つだけにすること（索引の作り直しが
+    /// 重なると壊れる）。サーバは `denylist.redb` を先に開くことでこれを保証する。
     pub fn new(root: impl Into<PathBuf>, capacity_bytes: Option<u64>) -> std::io::Result<Self> {
         Self::with_source(root, capacity_bytes, Arc::new(OciBlobSource::new()))
     }
@@ -117,6 +120,9 @@ impl Layout {
     /// 上流からの取得元を呼び出し側と共有する。認証状態を取得経路ごとに
     /// 別々に持たないため（`AppState` が blob・マニフェスト・保存領域で
     /// 1つを共有する）。
+    ///
+    /// 同じ保存先に対する組み立ては、同時に 1 つだけにすること（索引の作り直しが
+    /// 重なると壊れる）。サーバは `denylist.redb` を先に開くことでこれを保証する。
     pub fn with_source(
         root: impl Into<PathBuf>,
         capacity_bytes: Option<u64>,
@@ -1251,11 +1257,18 @@ impl Layout {
             if recorded_before && !pending {
                 continue;
             }
-            if pending && !self.is_accounted(&digest, tagged.contains(&digest)).await {
-                complete = false;
-                continue;
-            }
-            let Some(doc) = self.read_manifest_doc(&digest).await else {
+            let doc = if pending {
+                match self.account(&digest, tagged.contains(&digest)).await {
+                    Some(doc) => doc,
+                    None => {
+                        complete = false;
+                        continue;
+                    }
+                }
+            } else {
+                self.read_manifest_doc(&digest).await
+            };
+            let Some(doc) = doc else {
                 continue;
             };
             if !doc.looks_like_manifest() {
@@ -1287,18 +1300,24 @@ impl Layout {
         Ok(recorded)
     }
 
-    /// 作り直した索引の記録を揃える上で、`digest` を数え終えたか。捨てたもの、
+    /// 作り直した索引の記録を揃える上で、`digest` を数え終えたなら、辿るための解析
+    /// 結果（無ければ `Some(None)`）を返す。`None` は揃っていない。捨てたもの、
     /// 読めないもの、タグ索引が指すのに無いもの（`tagged`）は、取り直せないと
-    /// 確かめられる（REQ-0099）まで数え終えない。
-    async fn is_accounted(&self, digest: &str, tagged: bool) -> bool {
-        if self.lock_missing().contains(digest) {
-            return true;
-        }
+    /// 確かめられる（REQ-0099）まで数え終えない。判定と解析が食い違わないように、
+    /// 内容の読み取りは 1 回にする。
+    async fn account(
+        &self,
+        digest: &str,
+        tagged: bool,
+    ) -> Option<Option<crate::cache::ManifestDoc>> {
         match self.inspect_manifest(digest).await {
-            repair::LocalManifest::Intact(_) => true,
-            repair::LocalManifest::Absent => !tagged && !self.is_discarded(digest),
-            repair::LocalManifest::Oversize => !tagged,
-            _ => false,
+            repair::LocalManifest::Intact(doc) => Some(doc),
+            _ if self.lock_missing().contains(digest) => Some(None),
+            repair::LocalManifest::Absent => {
+                (!tagged && !self.is_discarded(digest)).then_some(None)
+            }
+            repair::LocalManifest::Oversize => (!tagged).then_some(None),
+            _ => None,
         }
     }
 

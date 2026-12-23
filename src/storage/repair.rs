@@ -76,8 +76,8 @@ pub(crate) struct FaultyIndexes {
 pub(crate) enum LocalManifest {
     /// 保存されていない。
     Absent,
-    /// 保存名と内容が一致する。解析できれば子のダイジェストを持つ。
-    Intact(Option<Vec<String>>),
+    /// 保存名と内容が一致する。解析できれば解析結果を持つ。
+    Intact(Option<ManifestDoc>),
     /// 読み直しても保存名と内容が一致しない。
     Mismatch,
     /// 装置の誤りで読めない。内容が壊れているとは限らない。
@@ -317,7 +317,8 @@ impl Layout {
         expects_manifest: bool,
     ) -> (bool, Vec<String>) {
         let broken = match self.inspect_manifest(digest).await {
-            LocalManifest::Intact(Some(children)) => {
+            LocalManifest::Intact(Some(doc)) => {
+                let children = doc.child_digests();
                 // 内容があるのに印が残るのは、取り直した記録を書き出す前に止まった
                 // 場合がある。記録し直して、書き出してから印を消す。
                 if self.is_discarded(digest) {
@@ -387,7 +388,7 @@ impl Layout {
         }
         match read {
             Ok(Some(bytes)) if digest_matches(digest, &bytes) => {
-                LocalManifest::Intact(ManifestDoc::parse(&bytes).map(|doc| doc.child_digests()))
+                LocalManifest::Intact(ManifestDoc::parse(&bytes))
             }
             Ok(Some(_)) => LocalManifest::Mismatch,
             Ok(None) => LocalManifest::Oversize,

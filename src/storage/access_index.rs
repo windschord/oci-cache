@@ -322,6 +322,9 @@ impl AccessIndex {
     ///
     /// 置き換えは別名で作った索引の改名 1 回なので、どこで停止しても、次の起動で
     /// 開くのは壊れたままのファイル（やり直す）か、作り直し終えた索引になる。
+    ///
+    /// 同じ保存先に対する組み立ては、同時に 1 つだけにすること（索引の作り直しが
+    /// 重なると壊れる）。サーバは `denylist.redb` を先に開くことでこれを保証する。
     pub fn open_or_rebuild(path: impl AsRef<Path>) -> Result<Self, redb::Error> {
         let path = path.as_ref();
         let new = path.with_extension("redb.new");
