@@ -274,6 +274,7 @@ CI は次のワークフローに分けてある。
 | `conformance.yml` | 取得系の仕様準拠（REQ-0030）。実際の docker.io に対して Green |
 | `e2e.yml` | 管理画面のブラウザテスト（`e2e/`、Playwright）。管理画面・管理 API に関わる変更のときだけ実行 |
 | `client-compat.yml` | 実クライアント（Docker の containerd image store・containerd）との互換と amd64 / arm64 の起動確認。手動と週 1 回 |
+| `pr-checks.yml` | プルリク本文の「作業時チェック」に、`CLAUDE.md` の10個の問いへの答えがそろっているか。下書きの間は警告だけ |
 | `release.yml` | タグを起点に両アーキテクチャの配布物を作ってリリースへ添付する（REQ-0053）。手順は [docs/release.md](docs/release.md) |
 
 conformance を手元で回す場合は Go・`curl`・`jq` が要る。
