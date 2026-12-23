@@ -655,7 +655,10 @@ requirements:
         ref: tests/access.rs::a_denial_registered_during_a_refetch_stops_the_store
       - kind: e2e
         ref: e2e/tests/admin.spec.js::読めないタグの記録がある拒否は、止め切れていない可能性を一覧に出す
-
+      - kind: server-test
+        ref: tests/access.rs::a_child_is_not_stored_in_the_pass_that_restores_its_denied_parent
+      - kind: server-test
+        ref: tests/access.rs::an_older_pass_does_not_clear_the_unreadable_record_flag
 
   - id: REQ-0102
     title: 保存していないマニフェストの取得による config と層の拒否
@@ -703,8 +706,8 @@ requirements:
         ref: tests/access.rs::the_denylist_reports_pending_counts_without_reading_the_manifests
       - kind: server-test
         ref: tests/access.rs::a_fetched_child_that_is_not_yet_denied_is_still_pending
-
-
+      - kind: test
+        ref: src/server/repair.rs::an_older_read_neither_overwrites_nor_removes_newer_state
 
   - id: REQ-0103
     title: 読めない記録や内容がある時のタグの拒否の登録

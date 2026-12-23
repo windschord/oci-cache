@@ -139,7 +139,9 @@ impl Layout {
                     },
                     Err(_) => false,
                 };
-                if !stored {
+                // 捨てて取り直しを待つ内容の記録は残す（タグの記録の作り直しと、
+                // 取り直しの起点になる）。
+                if !stored && !self.is_discarded(&state.digest) {
                     missing.push(state.clone());
                 }
             }

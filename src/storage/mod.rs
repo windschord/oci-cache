@@ -97,9 +97,8 @@ pub struct Layout {
     max_manifest_bytes: u64,
     /// 上流に繰り返し無いと答えられたマニフェスト（主記憶のみ。[`Layout::mark_missing`]）。
     known_missing: std::sync::Mutex<HashSet<String>>,
-    /// 壊れていて捨て、まだ取り直せていないマニフェスト（主記憶。印のファイルと併せて
-    /// [`Layout::is_damaged`] が見る）。
-    damaged: std::sync::Mutex<HashSet<String>>,
+    /// 取り直しの巡回は同時に 1 つだけで、その間は回収もしない。
+    repair_pass: AsyncMutex<()>,
     /// 読み取りを失敗させる差し込み口（テスト用）。
     read_fault: Option<ReadFault>,
     remove_fault: Option<ReadFault>,
@@ -154,7 +153,7 @@ impl Layout {
             prune_hook: None,
             max_manifest_bytes: crate::cache::DEFAULT_MAX_MANIFEST_BYTES,
             known_missing: Default::default(),
-            damaged: Default::default(),
+            repair_pass: AsyncMutex::new(()),
             read_fault: None,
             remove_fault: None,
             index_reports: Default::default(),
@@ -440,10 +439,13 @@ impl Layout {
     /// 別のタグが、回収対象の共有レイヤーを指すマニフェストへ更新されると、
     /// そのレイヤーを消してしまうため。失敗した分は回収待ちへ戻す。
     pub async fn collect_pending_garbage(&self) -> Result<Vec<String>, BlobFetchError> {
-        let pending: Vec<String> = std::mem::take(&mut *self.lock_pending());
-        if pending.is_empty() {
+        if self.lock_pending().is_empty() {
             return Ok(Vec::new());
         }
+        let Some(_permit) = self.collection_permit().await? else {
+            return Ok(Vec::new());
+        };
+        let pending: Vec<String> = std::mem::take(&mut *self.lock_pending());
         let _guard = self.tag_write_lock.lock().await;
         // 排他の間はタグの集合が変わらないため、現行の集合は 1 回だけ求める。
         let live = match self.compute_live_set().await {
@@ -824,8 +826,11 @@ impl Layout {
     /// REQ-0025: どのタグ（どの上流も含む）からも辿れなくなった blob を
     /// 削除する。戻り値は削除したダイジェストの一覧。
     pub async fn collect_garbage(&self) -> Result<Vec<String>, BlobFetchError> {
-        let live = self.compute_live_set().await?;
         let mut removed = Vec::new();
+        let Some(_permit) = self.collection_permit().await? else {
+            return Ok(removed);
+        };
+        let live = self.compute_live_set().await?;
         if !live.unreadable.is_empty() {
             tracing::warn!(
                 unreadable = ?live.unreadable,
@@ -1150,6 +1155,13 @@ impl Layout {
                 }
             }
         }
+        walked.reached = manifests
+            .iter()
+            .map(|digest| {
+                let found = sources.get(digest).cloned().unwrap_or_default();
+                (digest.clone(), found.into_iter().collect())
+            })
+            .collect();
         for (digest, class) in missing {
             let target = match class {
                 0 => &mut walked.missing_roots,
@@ -1322,26 +1334,24 @@ impl Layout {
                 .referenced_digests(&digest, direct.contains(&digest))
                 .await;
             // タグが直接指すマニフェストが無い場合も、辿れない（子が無いのは普通）。
-            // 壊れていて捨てた子は、取り直すまで何を参照しているか分からないので、
-            // 同じく辿れないものとする（取得していない子とは区別する）。
             // 上流に繰り返し無いと答えられたマニフェストは、参照を持たないものとする。
             // そのマニフェストだけが指す層は回収されうるが、戻れば取得し直せる。
             // 保存し直されたものは、その印を外す。
-            // 主記憶の分だけを見る。辿れずに残った印のために回収を止めない。
-            let discarded = self.is_discarded(&digest)
-                && match self.blobs.blob_path(&digest) {
-                    Ok(path) => !tokio::fs::try_exists(&path).await.unwrap_or(true),
-                    Err(_) => false,
-                };
-            let missing = referenced.missing || discarded;
-            let known_missing = if missing {
+            let known_missing = if referenced.missing {
                 self.lock_missing().contains(&digest)
             } else {
-                self.lock_missing().remove(&digest);
+                // 読まずに済ませた子は、実体がある時だけ印を外す。
+                if self
+                    .blobs
+                    .blob_path(&digest)
+                    .is_ok_and(|path| path.exists())
+                {
+                    self.lock_missing().remove(&digest);
+                }
                 false
             };
             if referenced.unreadable
-                || (missing && !known_missing && (discarded || direct.contains(&digest)))
+                || (referenced.missing && !known_missing && direct.contains(&digest))
             {
                 live.unreadable.push(digest.clone());
             }
@@ -1559,6 +1569,8 @@ pub struct Walk {
     pub missing_revalidated: std::collections::BTreeMap<String, Vec<ManifestSource>>,
     /// 保存されていない子のマニフェスト（取得していないプラットフォームの分など）。
     pub missing_children: std::collections::BTreeMap<String, Vec<ManifestSource>>,
+    /// 辿った全てのマニフェストと、その取得元。
+    pub reached: std::collections::BTreeMap<String, Vec<ManifestSource>>,
 }
 
 /// タグが直接指すマニフェスト（[`Layout::walk_contents`] の起点）。

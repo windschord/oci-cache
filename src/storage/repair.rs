@@ -11,11 +11,14 @@
 //!    取り直せた時に置き換える。
 //!
 //! 捨てたもの、読めないもの、タグ索引が指すのに無いものは、呼び出し側が上流から
-//! 取り直す。タグ索引が指したまま実体が無いことは、そのまま「未修復」の記録になる。
-//! 子のマニフェストは、捨てると取得していないものと区別できないので、捨てる前に
-//! 空の印（`blobs/<algorithm>/<hex>.damaged`）を残し、途中で停止しても次の起動で
-//! 取り直す。壊れた内容を残したまま取り直しを待つ方式は、配信の経路がマニフェストの
-//! 内容を照合しないので採らない。
+//! 取り直す。
+//!
+//! 捨てる時は `blobs/<algorithm>/<hex>` を `<hex>.damaged` へ改名する。1 回の操作で
+//! 配信されなくなり、取り直し待ちの印も残る（空き容量は要らず、順序も無い）。印の
+//! あるものは、取り直せたか、取り直せないと確かめられるまで回収を見送らせる。
+//! 保存名ではないので、配信、回収、使用量のいずれの対象にもならない。壊れた内容を
+//! 残したまま取り直しを待つ方式は、配信の経路がマニフェストの内容を照合しないので
+//! 採らない。
 //!
 //! 読むのはマニフェスト（大きさは REQ-0087 の上限以下）だけで、config と層は
 //! 読まない。層まで読むと起動が保存量に比例して延びるためで、層の破損は抜き取り
@@ -149,7 +152,7 @@ impl Layout {
                 };
                 // 捨てて取り直しを待つ内容のタグは残す（落とすと、健全な層が回収
                 // される）。
-                if stored || self.is_damaged(&state.digest) {
+                if stored || self.is_discarded(&state.digest) {
                     entries.push((
                         state.repository.clone(),
                         state.tag.clone(),
@@ -225,10 +228,11 @@ impl Layout {
         faulty
     }
 
-    /// タグの記録と `denied`（拒否リストのダイジェスト）から辿れるマニフェストを
-    /// 確かめ、壊れたものを捨てて、取り直しが要るものを返す（REQ-0099）。
+    /// タグの記録、`denied`（拒否リストのダイジェスト）、捨てた印から辿れる
+    /// マニフェストを確かめ、壊れたものを捨てて、取り直しが要るものを返す
+    /// （REQ-0099）。
     pub async fn discard_damaged_manifests(&self, denied: &[String]) -> Vec<DamagedManifest> {
-        let (recorded, unreadable) = self.recorded_roots().await;
+        let (recorded, _) = self.recorded_roots().await;
         let mut targets = BTreeMap::new();
         for (_, root) in &recorded {
             let target: &mut Target = targets.entry(root.digest.clone()).or_default();
@@ -242,18 +246,15 @@ impl Layout {
             }
         }
         // 前の起動で捨てて、取り直す前に止まったもの。
-        for digest in denied {
-            if self.has_damage_marker(digest) {
-                targets.entry(digest.clone()).or_default();
+        match self.discarded_manifests().await {
+            Ok(discarded) => {
+                for digest in discarded {
+                    targets.entry(digest).or_default();
+                }
             }
+            Err(err) => tracing::error!(%err, "取り直しを待つ内容の一覧を読めません"),
         }
-        let (damaged, visited, followed) = self.discard_damaged_from(targets).await;
-        // 取り直すものが無く、記録と内容を全て辿れたのに行き着かない印は、もう
-        // 使わない。そうでない間は、辿れない先の印を残す。
-        if damaged.is_empty() && unreadable.is_empty() && followed {
-            self.remove_damage_markers_except(&visited).await;
-        }
-        damaged
+        self.discard_damaged_from(targets).await
     }
 
     /// `digest` とそこから辿れるマニフェストを確かめる。取り直した親から、保存済みの
@@ -266,26 +267,21 @@ impl Layout {
         let sources = sources.iter().cloned().collect();
         self.discard_damaged_from(BTreeMap::from([(digest.to_string(), (false, sources))]))
             .await
-            .0
     }
 
     async fn discard_damaged_from(
         &self,
         mut targets: BTreeMap<String, Target>,
-    ) -> (Vec<DamagedManifest>, HashSet<String>, bool) {
+    ) -> Vec<DamagedManifest> {
         let mut queue: Vec<String> = targets.keys().cloned().collect();
         // ダイジェスト → 子。確かめるのは 1 回だけで、取得元が増えた時は子へ伝え直す。
         let mut checked: HashMap<String, Vec<String>> = HashMap::new();
         let mut damaged: HashSet<String> = HashSet::new();
-        // 保存されている内容の先を、全て辿れたか。
-        let mut followed = true;
         while let Some(digest) = queue.pop() {
             let (indexed, sources) = targets.get(&digest).cloned().unwrap_or_default();
             if !checked.contains_key(&digest) {
                 let expects_manifest = indexed || self.access.is_manifest(&digest);
                 let (broken, children) = self.check_one(&digest, indexed, expects_manifest).await;
-                followed &= children.is_some();
-                let children = children.unwrap_or_default();
                 if broken {
                     damaged.insert(digest.clone());
                 }
@@ -301,34 +297,32 @@ impl Layout {
                 }
             }
         }
-        let visited = checked.into_keys().collect();
-        let damaged = targets
+        targets
             .into_iter()
             .filter(|(digest, _)| damaged.contains(digest))
             .map(|(digest, (_, sources))| DamagedManifest {
                 digest,
                 sources: sources.into_iter().collect(),
             })
-            .collect();
-        (damaged, visited, followed)
+            .collect()
     }
 
-    /// 1 件を確かめて、壊れたものは捨てる。取り直しが要るかと、子を返す。子が
-    /// `None` なら、保存されている内容の先を辿れない。
+    /// 1 件を確かめて、壊れたものは捨てる。取り直しが要るかと、子を返す。
     async fn check_one(
         &self,
         digest: &str,
         indexed: bool,
         expects_manifest: bool,
-    ) -> (bool, Option<Vec<String>>) {
+    ) -> (bool, Vec<String>) {
         let broken = match self.inspect_manifest(digest).await {
             LocalManifest::Intact(Some(children)) => {
                 self.clear_damage_marker(digest);
-                return (false, Some(children));
+                return (false, children);
             }
             // 保存名と一致するので、上流が同じ内容を返す。取り直しても直らない
             // ため、捨てずに記録だけする（繰り返さない）。
             LocalManifest::Intact(None) => {
+                self.clear_damage_marker(digest);
                 if expects_manifest {
                     tracing::error!(
                         %digest,
@@ -355,27 +349,19 @@ impl Layout {
                 false
             }
             LocalManifest::Absent if indexed => {
-                if self.has_damage_marker(digest) {
-                    self.lock_damaged().insert(digest.to_string());
-                }
                 tracing::error!(
                     %digest,
                     "タグの記録が指すマニフェストがありません。上流から取り直します"
                 );
                 true
             }
-            // 前の起動で壊れていて捨てたもの。取得していない子とは区別する。
-            // 辿れた分は、取り直すまで回収を見送るために覚える。
-            LocalManifest::Absent if self.has_damage_marker(digest) => {
-                self.lock_damaged().insert(digest.to_string());
-                true
-            }
+            // 前の起動で壊れていて捨てたものは、取得していない子とは区別する。
             // 子が無いのは普通（取得していないプラットフォーム）。再検証状態
             // だけが指すものは、退避されていることがある。
-            LocalManifest::Absent => return (false, Some(Vec::new())),
+            LocalManifest::Absent => self.is_discarded(digest),
             LocalManifest::Oversize => false,
         };
-        (broken, None)
+        (broken, Vec::new())
     }
 
     /// 保存されているマニフェストを読んで確かめる。内容は変えない。
@@ -416,68 +402,75 @@ impl Layout {
         Ok(Some(bytes))
     }
 
-    /// 内容が保存名と一致しないマニフェストを捨てる。捨てたら `true`。
+    /// 内容が保存名と一致しないマニフェストを、`<hex>.damaged` へ改名して捨てる。
+    /// 捨てたら `true`。改名できなければ内容は残り、呼び出し側が取り直して置き換える。
     pub(crate) async fn discard_manifest(&self, digest: &str) -> bool {
-        let Ok(path) = self.blobs.blob_path(digest) else {
+        let (Ok(path), Some(marker)) = (self.blobs.blob_path(digest), self.damage_marker(digest))
+        else {
             return false;
         };
-        let reason = "保存名と内容が一致しません";
-        // 取り直すまで回収を見送るために覚える（印を書けない場合にも効く）。
-        self.lock_damaged().insert(digest.to_string());
-        // 取り直す前に停止しても次の起動で分かるように、先に印を残す。印が無いと、
-        // 捨てた子のマニフェストは、取得していないものと区別できない。
-        if let Some(marker) = self.damage_marker(digest) {
-            if let Err(err) = tokio::fs::File::create(&marker).await {
-                tracing::warn!(%digest, %err, "取り直しが要ることを記録できませんでした");
-            }
-        }
-        let removed = match self.remove_fault.as_ref().and_then(|fault| fault(&path)) {
+        let renamed = match self.remove_fault.as_ref().and_then(|fault| fault(&path)) {
             Some(err) => Err(err),
-            None => tokio::fs::remove_file(&path).await,
+            None => tokio::fs::rename(&path, &marker).await,
         };
-        match removed {
-            Ok(()) => {
-                self.access.remove(digest);
-                tracing::error!(%digest, %reason, "壊れた保存内容を捨てました。上流から取り直します");
-                true
-            }
-            Err(err) => {
-                tracing::error!(%digest, %reason, %err, "壊れた保存内容を捨てられませんでした");
-                false
+        if let Err(err) = renamed {
+            tracing::error!(%digest, %err, "保存名と内容が一致しない内容を捨てられませんでした");
+            return false;
+        }
+        self.access.remove(digest);
+        // 改名を電源断の後も残す。
+        if let Some(parent) = path.parent() {
+            let synced = match tokio::fs::File::open(parent).await {
+                Ok(dir) => dir.sync_all().await,
+                Err(err) => Err(err),
+            };
+            if let Err(err) = synced {
+                tracing::warn!(%digest, %err, "保存先の同期に失敗しました");
             }
         }
+        tracing::error!(
+            %digest,
+            reason = "保存名と内容が一致しません",
+            "壊れた保存内容を捨てました。上流から取り直します"
+        );
+        true
     }
 
-    /// 壊れていて捨てたマニフェストの印（`<hex>.damaged`、中身は空）。保存名では
-    /// ないので、配信も回収もされない。
+    /// 捨てたマニフェストの置き場所（`<hex>.damaged`）。
     fn damage_marker(&self, digest: &str) -> Option<std::path::PathBuf> {
         let path = self.blobs.blob_path(digest).ok()?;
         Some(path.with_extension("damaged"))
     }
 
-    fn has_damage_marker(&self, digest: &str) -> bool {
+    /// 壊れていて捨てた内容で、まだ取り直せていないか。
+    pub(crate) fn is_discarded(&self, digest: &str) -> bool {
         self.damage_marker(digest).is_some_and(|path| path.exists())
     }
 
-    /// 壊れていて捨てた内容で、まだ取り直せていないか。
-    pub(crate) fn is_damaged(&self, digest: &str) -> bool {
-        self.lock_damaged().contains(digest) || self.has_damage_marker(digest)
-    }
-
-    /// このプロセスが捨てた内容か、前の起動で捨てて今回辿れた内容で、まだ取り直せて
-    /// いないか。
-    pub(super) fn is_discarded(&self, digest: &str) -> bool {
-        self.lock_damaged().contains(digest)
-    }
-
-    fn lock_damaged(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
-        self.damaged
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    /// 捨てて、まだ取り直せていないマニフェストの一覧。
+    pub(crate) async fn discarded_manifests(&self) -> std::io::Result<Vec<String>> {
+        let mut discarded = Vec::new();
+        for algorithm in super::BLOB_ALGORITHMS {
+            let dir = self.root.join("blobs").join(algorithm);
+            let mut entries = match tokio::fs::read_dir(&dir).await {
+                Ok(entries) => entries,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err),
+            };
+            while let Some(entry) = entries.next_entry().await? {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if let Some(hex) = name.strip_suffix(".damaged") {
+                    let digest = format!("{algorithm}:{hex}");
+                    if crate::names::is_valid_digest(&digest) {
+                        discarded.push(digest);
+                    }
+                }
+            }
+        }
+        Ok(discarded)
     }
 
     pub(crate) fn clear_damage_marker(&self, digest: &str) {
-        self.lock_damaged().remove(digest);
         let Some(marker) = self.damage_marker(digest) else {
             return;
         };
@@ -488,21 +481,53 @@ impl Layout {
         }
     }
 
-    async fn remove_damage_markers_except(&self, keep: &HashSet<String>) {
-        for algorithm in super::BLOB_ALGORITHMS {
-            let dir = self.root.join("blobs").join(algorithm);
-            let Ok(mut entries) = tokio::fs::read_dir(&dir).await else {
-                continue;
-            };
-            while let Ok(Some(entry)) = entries.next_entry().await {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if let Some(hex) = name.strip_suffix(".damaged") {
-                    let digest = format!("{algorithm}:{hex}");
-                    if !keep.contains(&digest) {
-                        self.clear_damage_marker(&digest);
-                    }
-                }
+    /// 回収してよいなら、回収の間だけ持つ巡回の排他を返す。次の間は回収しない
+    /// （REQ-0099）。
+    /// - 取り直しの巡回中（保存してから記録するまでの内容を読み落とさない）。
+    /// - 捨てて取り直しを待つマニフェストがあり、取り直せないとまだ確かめられて
+    ///   いない（何を参照していたか分からない）。
+    ///
+    /// どれが辿れるかは判定しない。判定に穴があると、必要な層を失うため。
+    pub(super) async fn collection_permit(
+        &self,
+    ) -> Result<Option<tokio::sync::MutexGuard<'_, ()>>, crate::cache::BlobFetchError> {
+        let Ok(permit) = self.repair_pass.try_lock() else {
+            return Ok(None);
+        };
+        let discarded = self
+            .discarded_manifests()
+            .await
+            .map_err(crate::cache::BlobFetchError::Io)?;
+        let waiting: Vec<String> = {
+            let missing = self.lock_missing();
+            discarded
+                .into_iter()
+                .filter(|digest| !missing.contains(digest))
+                .collect()
+        };
+        if !waiting.is_empty() {
+            // 回収のたびに繰り返し知らせない（REQ-0100）。
+            if self.first_index_report("", "collection") {
+                tracing::warn!(
+                    waiting = ?waiting,
+                    "取り直しを待つマニフェストがある間は、回収を見送ります"
+                );
             }
+            return Ok(None);
+        }
+        self.clear_index_report("", "collection");
+        Ok(Some(permit))
+    }
+
+    /// 取り直しの巡回を始める。返した値を持つ間は、回収しない。
+    pub(crate) async fn lock_repair_pass(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.repair_pass.lock().await
+    }
+
+    /// 回収待ちが残っていれば、維持管理へもう一度知らせる。
+    pub(crate) fn request_gc_if_pending(&self) {
+        if !self.lock_pending().is_empty() {
+            self.gc_requested.notify_one();
         }
     }
 
