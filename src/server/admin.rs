@@ -305,7 +305,7 @@ async fn add_repository(app: Arc<AppState>, request: AddRequest) -> Result<DenyE
         })
 }
 
-/// REQ-0069 / REQ-0070: タグを拒否し、そのタグが今指している内容のダイジェスト
+/// REQ-0069 / REQ-0104: タグを拒否し、そのタグが今指している内容のダイジェスト
 /// も導出して拒否する。導出はキャッシュ済みの内容だけから行い、上流へは
 /// 問い合わせない。キャッシュに無いタグは導出できないので受け付けない。
 async fn add_tag(app: Arc<AppState>, request: AddRequest) -> Result<DenyEntry, AddError> {
@@ -316,7 +316,7 @@ async fn add_tag(app: Arc<AppState>, request: AddRequest) -> Result<DenyEntry, A
         .expect("validate_value が : を含むことを確かめた");
     // 保存名は `library/nginx` だが、docker.io 以外の上流は `nginx` のまま保存する
     // ことがある。入力の表記（`nginx` / `library/nginx`）によらず、どちらで保存
-    // された内容も拒否に加える（REQ-0070）。
+    // された内容も拒否に加える（REQ-0104）。
     // 登録には入力どおりの名前を渡す（長さなどの検証は正規化前の入力に対して行い、
     // 正規形は `DenyIndex` の中で作る）。正規形はキャッシュの検索にだけ使う。
     let names = stored_names(repository);

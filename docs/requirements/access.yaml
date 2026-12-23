@@ -36,7 +36,7 @@ requirements:
     tags: [security, cache]
     design_refs: [https://github.com/windschord/oci-cache/pull/24, https://github.com/windschord/oci-cache/pull/34, https://github.com/windschord/oci-cache/pull/63]
     rationale:
-      why: REQ-0010 / 0012 は保存済みの内容を上流レジストリへ問い合わせずに返すため、保存後に非公開化された内容や、セキュリティ上の理由で配信が不適切になった内容が保持期限まで配信され続ける。運用者が保持期限を待たずに配信を止める手段がなければ、US-007 が避けようとする、上流レジストリのアクセス制御を迂回する経路が残る。状態番号を要求文に書かなければ 404 や 410 も適合してしまい、止めた理由が利用者へ伝わらない。内容はダイジェスト単位で全リポジトリが共有するため、リポジトリ参照の照合だけでは、拒否したリポジトリの内容が別のリポジトリ参照の要求に返る。そこでタグの拒否（REQ-0070）と同じく、タグから辿れるダイジェストを拒否する。ダイジェストの拒否はどのリポジトリ参照を経由する要求にも及ぶので、同じ内容を持つ別のリポジトリ（ミラーなど）の取得も止まる。導出し切れない時に登録全体を取りやめると、保存内容の状態次第でリポジトリの停止そのものができなくなるため、止められる分は止めたうえで失敗を知らせる
+      why: REQ-0010 / 0012 は保存済みの内容を上流レジストリへ問い合わせずに返すため、保存後に非公開化された内容や、セキュリティ上の理由で配信が不適切になった内容が保持期限まで配信され続ける。運用者が保持期限を待たずに配信を止める手段がなければ、US-007 が避けようとする、上流レジストリのアクセス制御を迂回する経路が残る。状態番号を要求文に書かなければ 404 や 410 も適合してしまい、止めた理由が利用者へ伝わらない。内容はダイジェスト単位で全リポジトリが共有するため、リポジトリ参照の照合だけでは、拒否したリポジトリの内容が別のリポジトリ参照の要求に返る。そこでタグの拒否（REQ-0104）と同じく、タグから辿れるダイジェストを拒否する。ダイジェストの拒否はどのリポジトリ参照を経由する要求にも及ぶので、同じ内容を持つ別のリポジトリ（ミラーなど）の取得も止まる。導出し切れない時に登録全体を取りやめると、保存内容の状態次第でリポジトリの停止そのものができなくなるため、止められる分は止めたうえで失敗を知らせる
       source: 2026-12-14 運用者の指示（Issue 15）。2026-12-21 運用者の承認（セキュリティ監査の対応、Issue 48）
       decided_at: 2026-12-21
       alternatives_rejected:
@@ -311,7 +311,7 @@ requirements:
     title: タグの拒否に伴うマニフェストの拒否
     statement: 運用者がタグを拒否リストへ登録した時、システムはその時点でそのタグが指しているマニフェスト（マニフェストリストの場合は子のマニフェストを含む）のダイジェストも、そのタグに由来するものとして拒否しなければならない。タグ名と導出したダイジェストは 1 回の書き込みで登録し、途中の状態を永続化してはならず、再起動後も同じ状態を保たなければならない
     type: functional
-    status: active
+    status: superseded
     priority: must
     stories: [US-007]
     depends_on: [REQ-0069, REQ-0062]
@@ -322,8 +322,30 @@ requirements:
       why: キャッシュはダイジェスト単位で共有されており、リポジトリ参照やタグ名の照合だけでは、別のリポジトリ参照とダイジェストを指定した取得で、止めたはずの内容が返る（Issue 22）。クライアントは層の名前を知るためにマニフェストを必ず取得するので、マニフェストを止めれば通常の取得は成立しない。マニフェストは他のイメージと共有されることがほとんど無いので、巻き添えも出にくい
       source: 2026-12-15 運用者の指示（Issue 22 の対策として、タグを指定する形で進める）
       decided_at: 2026-12-15
+      retired_why: 登録の途中の状態を永続化しないという文では、登録の間に解決した内容や、後の修復で取得できた内容を後から拒否に加えること（REQ-0099 / REQ-0102）ができないため、その文を改めた REQ-0104 へ置き換えた
       alternatives_rejected:
         - ダイジェスト参照のキャッシュ命中時に、保存時のリポジトリ参照との出所を照合する方式（保存の記録構造の変更が大きい）
+
+  - id: REQ-0104
+    title: タグの拒否に伴うマニフェストの拒否
+    statement: 運用者がタグを拒否リストへ登録した時、システムはその時点でそのタグが指しているマニフェスト（マニフェストリストの場合は子のマニフェストを含む）のダイジェストも、そのタグに由来するものとして拒否しなければならない。タグ名とその時点で導出したダイジェストは 1 回の書き込みで登録し、再起動後も保持しなければならない。登録の間に解決した内容と、後で取得できた内容は、後から加えなければならない
+    type: functional
+    status: active
+    priority: must
+    stories: [US-007]
+    supersedes: [REQ-0070]
+    depends_on: [REQ-0069, REQ-0062]
+    terms: [拒否リスト, ダイジェスト]
+    tags: [security]
+    design_refs: [https://github.com/windschord/oci-cache/pull/25, https://github.com/windschord/oci-cache/pull/34, https://github.com/windschord/oci-cache/pull/63, https://github.com/windschord/oci-cache/pull/68]
+    rationale:
+      why: キャッシュはダイジェスト単位で共有されており、リポジトリ参照やタグ名の照合だけでは、別のリポジトリ参照とダイジェストを指定した取得で、止めたはずの内容が返る（Issue 22）。クライアントは層の名前を知るためにマニフェストを必ず取得するので、マニフェストを止めれば通常の取得は成立しない。マニフェストは他のイメージと共有されることがほとんど無いので、巻き添えも出にくい。登録の間に解決した内容や、後の修復（REQ-0099 / REQ-0102）で取得できた内容も止めなければ、同じ内容が別の名前やダイジェストで返る。そのため、途中の状態を永続化しないという文は、後から加える文に改めた。一方、保存内容が壊れている時に何も登録しない扱いにすると、そのタグを止める手段がなくなるので、その時点で分かる分を先に登録する
+      source: 2026-12-23 運用者の承認（Issue 65）
+      decided_at: 2026-12-23
+      alternatives_rejected:
+        - ダイジェスト参照のキャッシュ命中時に、保存時のリポジトリ参照との出所を照合する方式（保存の記録構造の変更が大きい）
+        - 内容を導出し切れるまで何も登録しない方式（保存内容が壊れていると、そのタグを止められない）
+        - 登録の後に解決または取得した内容を加えない方式（タグ名は止まっていても、その内容が別の名前やダイジェストで返る）
     verification:
       - kind: server-test
         ref: tests/access.rs::denying_a_tag_also_denies_its_manifest_digests
@@ -359,6 +381,10 @@ requirements:
         ref: tests/access.rs::a_partly_saved_tag_denial_says_it_is_registered
       - kind: server-test
         ref: tests/access.rs::tag_denied_while_an_image_index_is_in_flight_denies_its_children
+      - kind: server-test
+        ref: tests/access.rs::tag_denied_while_a_fetch_is_in_flight_denies_what_it_resolved
+      - kind: server-test
+        ref: tests/access.rs::denial_with_layers_covers_children_that_are_not_cached
 
   - id: REQ-0071
     title: config と層の拒否は運用者が選んだ時だけ
@@ -367,7 +393,7 @@ requirements:
     status: active
     priority: must
     stories: [US-007]
-    depends_on: [REQ-0070]
+    depends_on: [REQ-0104]
     terms: [拒否リスト, ダイジェスト]
     tags: [security]
     design_refs: [https://github.com/windschord/oci-cache/pull/25, https://github.com/windschord/oci-cache/pull/63]
@@ -396,7 +422,7 @@ requirements:
     status: active
     priority: must
     stories: [US-007]
-    depends_on: [REQ-0070]
+    depends_on: [REQ-0104]
     terms: [拒否リスト, ダイジェスト]
     tags: [security]
     design_refs: [https://github.com/windschord/oci-cache/pull/25, https://github.com/windschord/oci-cache/pull/63]
@@ -598,7 +624,7 @@ requirements:
     status: active
     priority: must
     stories: [US-010]
-    depends_on: [REQ-0070, REQ-0093, REQ-0099]
+    depends_on: [REQ-0104, REQ-0093, REQ-0099]
     terms: [ダイジェスト]
     tags: [access, security]
     rationale:
@@ -624,7 +650,7 @@ requirements:
     status: active
     priority: must
     stories: [US-010, US-007]
-    depends_on: [REQ-0070, REQ-0071, REQ-0093, REQ-0099]
+    depends_on: [REQ-0104, REQ-0071, REQ-0093, REQ-0099]
     terms: [マニフェスト, 上流レジストリ]
     tags: [access, security]
     rationale:
@@ -667,7 +693,7 @@ requirements:
     status: active
     priority: must
     stories: [US-010, US-007]
-    depends_on: [REQ-0070, REQ-0088, REQ-0093]
+    depends_on: [REQ-0104, REQ-0088, REQ-0093]
     terms: [上流レジストリ]
     tags: [access, security]
     rationale:

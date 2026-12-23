@@ -795,7 +795,7 @@ async fn tag_that_is_not_cached_or_malformed_is_rejected() {
     );
 }
 
-/// REQ-0070: タグを拒否すると、そのタグが指すマニフェストのダイジェストも
+/// REQ-0104: タグを拒否すると、そのタグが指すマニフェストのダイジェストも
 /// 拒否する。別のリポジトリ参照とダイジェストでの取得（#22）も止まる。
 #[tokio::test]
 async fn denying_a_tag_also_denies_its_manifest_digests() {
@@ -838,7 +838,7 @@ async fn denying_a_tag_also_denies_its_manifest_digests() {
     );
 }
 
-/// REQ-0070: `library/nginx:1.27` と書いて登録しても、別の上流に短縮名 `nginx`
+/// REQ-0104: `library/nginx:1.27` と書いて登録しても、別の上流に短縮名 `nginx`
 /// として保存された同じ内容のダイジェストが拒否に加わる（入力の表記で結果が
 /// 変わらない）。
 #[tokio::test]
@@ -871,7 +871,7 @@ async fn denying_library_tag_also_denies_content_stored_under_short_name() {
     );
 }
 
-/// REQ-0069 / REQ-0070: 取得経路で有効な 250 文字の 1 要素名のタグも、管理 API から
+/// REQ-0069 / REQ-0104: 取得経路で有効な 250 文字の 1 要素名のタグも、管理 API から
 /// 拒否できる（正規形 `library/<名前>` は 255 文字を超えるが、検証は入力に対して行う）。
 #[tokio::test]
 async fn long_single_element_tag_can_be_denied_through_the_admin_api() {
@@ -897,7 +897,7 @@ async fn long_single_element_tag_can_be_denied_through_the_admin_api() {
     );
 }
 
-/// REQ-0070: タグが Image Index を指す場合は、その子のマニフェストも拒否する。
+/// REQ-0104: タグが Image Index を指す場合は、その子のマニフェストも拒否する。
 #[tokio::test]
 async fn denying_an_image_index_tag_denies_its_child_manifests() {
     let server = MockServer::start().await;
@@ -1138,7 +1138,7 @@ async fn derived_digest_cannot_be_lifted_on_its_own() {
     );
 }
 
-/// REQ-0062 / REQ-0070: タグの拒否と、それに由来するダイジェストは、再起動後も
+/// REQ-0062 / REQ-0104: タグの拒否と、それに由来するダイジェストは、再起動後も
 /// 有効で、タグの解除でまとめて外れる。
 #[tokio::test]
 async fn tag_denial_and_derived_digests_survive_restart() {
@@ -1547,7 +1547,7 @@ async fn layer_denial_follows_image_index_children() {
     }
 }
 
-/// REQ-0070: 同じ `リポジトリ:タグ` が複数の上流に別の内容で記録されている時、
+/// REQ-0104: 同じ `リポジトリ:タグ` が複数の上流に別の内容で記録されている時、
 /// どちらの内容も拒否する（タグ空間は上流ごとだが、拒否はパスの名前に掛かる）。
 #[tokio::test]
 async fn tag_denial_covers_every_upstream_that_holds_the_tag() {
@@ -1666,7 +1666,7 @@ async fn denying_a_tag_whose_manifest_cannot_be_read_is_registered_and_completed
     );
 }
 
-/// REQ-0069 / REQ-0070: 上流の内容に取得できない書き方のダイジェストが含まれていても、
+/// REQ-0069 / REQ-0104: 上流の内容に取得できない書き方のダイジェストが含まれていても、
 /// タグの拒否は成立する（緊急の停止が、上流の内容次第で使えなくなってはならない）。
 /// 取得できる sha256 と sha512 は、導出して拒否する。
 #[tokio::test]
@@ -1726,7 +1726,7 @@ async fn tag_denial_covers_sha512_and_skips_unsupported_digests() {
     );
 }
 
-/// REQ-0069 / REQ-0070: 取得している間にタグが拒否された要求は、解決した内容を返さず、
+/// REQ-0069 / REQ-0104: 取得している間にタグが拒否された要求は、解決した内容を返さず、
 /// その内容（登録が導出した内容とは別の、新しい内容）のダイジェストも拒否に加える。
 /// 取りこぼすと、タグ名は止まっているのに、新しい内容が別の名前とダイジェストで
 /// 取得できてしまう。
@@ -1919,7 +1919,7 @@ async fn single_element_repository_is_denied_as_library_path() {
     assert_eq!(get_status(&apps.client, &uri).await, StatusCode::OK);
 }
 
-/// REQ-0069 / REQ-0070: タグを `nginx:1.27` と書いて選んでも、`library/nginx:1.27`
+/// REQ-0069 / REQ-0104: タグを `nginx:1.27` と書いて選んでも、`library/nginx:1.27`
 /// として登録し、そのタグとマニフェストを止める。
 #[tokio::test]
 async fn single_element_tag_is_denied_as_library_path() {
@@ -1966,7 +1966,7 @@ async fn single_element_tag_is_denied_as_library_path() {
     );
 }
 
-/// REQ-0070: docker.io 以外の上流は `nginx` を 1 要素の名前のまま保存する。
+/// REQ-0104: docker.io 以外の上流は `nginx` を 1 要素の名前のまま保存する。
 /// `library/nginx` と `nginx` の両方に同じタグがある時、どちらの内容の
 /// ダイジェストも拒否する（正規形でしか引かないと `nginx` 側が漏れる）。
 #[tokio::test]
@@ -3441,7 +3441,7 @@ async fn admin_ui_offers_layers_for_a_repository_denial() {
     assert!(html.contains("denylist-include-layers"));
 }
 
-/// REQ-0093 / REQ-0070: 取得している間にタグとリポジトリの両方が拒否された場合は、
+/// REQ-0093 / REQ-0104: 取得している間にタグとリポジトリの両方が拒否された場合は、
 /// 解決した内容を両方に由来するものとして拒否する。リポジトリの拒否だけを解除
 /// しても、タグの拒否が続く間は返さない。
 #[tokio::test]
@@ -3718,7 +3718,7 @@ async fn layers_from_an_outdated_derivation_are_not_added() {
     }
 }
 
-/// REQ-0093 / REQ-0070: 取得している間にタグが拒否され、解決した内容も別のリポジトリの
+/// REQ-0093 / REQ-0104: 取得している間にタグが拒否され、解決した内容も別のリポジトリの
 /// 拒否で既に止まっている場合も、タグの由来を記録する。記録しないと、そのリポジトリの
 /// 拒否を解除した時に、タグの拒否が残っていても内容が別の名前で取得できてしまう。
 #[tokio::test]
@@ -3880,7 +3880,7 @@ async fn assert_image_denied(client: &axum::Router, img: &Image, layers: bool) {
     }
 }
 
-/// REQ-0070 / REQ-0071 / REQ-0072: タグが解決した新しい内容が別の拒否で止まっていて、
+/// REQ-0104 / REQ-0071 / REQ-0072: タグが解決した新しい内容が別の拒否で止まっていて、
 /// タグ索引が古い内容のままでも、タグの拒否はその内容も導出する。別の拒否を解除しても
 /// 配信は再開せず、タグの拒否を解除するとまとめて外れる。
 #[tokio::test]
@@ -3956,7 +3956,7 @@ async fn tag_denial_derives_content_the_tag_already_resolved_to() {
     }
 }
 
-/// REQ-0070: 最初の解決が別の拒否で止まってタグ索引に記録されていないタグも、解決した
+/// REQ-0104: 最初の解決が別の拒否で止まってタグ索引に記録されていないタグも、解決した
 /// 内容は保存されているので、タグの拒否を登録できる。
 #[tokio::test]
 async fn a_tag_known_only_to_revalidation_can_be_denied() {
@@ -4052,7 +4052,7 @@ async fn late_resolution(
     }
 }
 
-/// REQ-0070 / REQ-0071 / REQ-0072: タグの拒否の登録が記録を読んだ後、確定する前に
+/// REQ-0104 / REQ-0071 / REQ-0072: タグの拒否の登録が記録を読んだ後、確定する前に
 /// タグが解決した内容も、別の拒否で既に止まっていてもタグの由来にする。
 #[tokio::test]
 async fn tag_denial_covers_content_resolved_before_it_was_committed() {
@@ -4097,7 +4097,7 @@ async fn tag_denial_covers_content_resolved_before_it_was_committed() {
     }
 }
 
-/// REQ-0070: タグの拒否を確定した後、増えた分を保存できない場合は、成功と応答せず、
+/// REQ-0104: タグの拒否を確定した後、増えた分を保存できない場合は、成功と応答せず、
 /// タグの拒否は登録されていることを示す。
 #[tokio::test]
 async fn a_partly_saved_tag_denial_says_it_is_registered() {
@@ -4114,7 +4114,7 @@ async fn a_partly_saved_tag_denial_says_it_is_registered() {
     );
 }
 
-/// REQ-0070 / REQ-0071 / REQ-0072: 取得している間にタグが拒否され、解決した内容が
+/// REQ-0104 / REQ-0071 / REQ-0072: 取得している間にタグが拒否され、解決した内容が
 /// マニフェストリストなら、子のマニフェスト（指定があれば保存済みの子の config と層も）を
 /// タグの由来にする。
 #[tokio::test]
