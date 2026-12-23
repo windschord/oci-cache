@@ -120,6 +120,8 @@ async fn run(config: Config) -> std::io::Result<()> {
                 .map_or(0, |admin| admin.max_connections),
     );
     let state = AppState::from_config(&config).map_err(std::io::Error::other)?;
+    // REQ-0098 / REQ-0099: 壊れた保存内容を、配信を始める前に退け、捨てる。
+    state.repair_storage().await;
     // REQ-0088: この版より前に保存された内容を、マニフェストとして記録する。
     // 配信を始める前に済ませる（記録が無いと、保存済みでも上流へ取り直しになる）。
     match state.backfill_manifest_records().await {
@@ -131,14 +133,16 @@ async fn run(config: Config) -> std::io::Result<()> {
         ),
     }
     let state = std::sync::Arc::new(state);
-    // REQ-0093: 登録済みのリポジトリの拒否（導出を持たない版で登録したものを含む）
-    // について、タグから辿れる内容の拒否を、配信を始める前に揃える。
+    // REQ-0093 / REQ-0101: 登録済みのタグとリポジトリの拒否について、手元の内容から
+    // 分かる分の拒否を、配信を始める前に揃える。
     state
-        .derive_repository_denials()
+        .derive_denials()
         .await
         .map_err(std::io::Error::other)?;
     // REQ-0074 / REQ-0081: 退避・回収・索引の最適化を、要求の処理とは別に定期実行する。
     let _maintenance = state.spawn_maintenance(oci_cache::storage::MaintenanceSchedule::default());
+    // REQ-0099 / REQ-0102: 上流からの取り直しは待ち受けを遅らせず、裏で行う。
+    let repair = state.spawn_repair(oci_cache::server::RepairSchedule::default(), None);
     let app = build_router_shared(state.clone());
 
     let listener = TcpListener::bind(&config.listen)?;
@@ -216,6 +220,7 @@ async fn run(config: Config) -> std::io::Result<()> {
             Ok(())
         }
     };
+    repair.abort();
     if let Err(err) = state.flush_pending().await {
         tracing::warn!(%err, "停止前の書き出しに失敗しました。直近の更新は再起動後に取り直します");
     }

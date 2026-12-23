@@ -268,5 +268,69 @@ test("登録済みだが失敗と応答された時は、登録されている�
   await page.getByRole("button", { name: "拒否リストへ登録" }).click();
   const message = page.locator('[data-role="admin-message"]');
   await expect(message).toContainText("拒否リストには登録されています");
+  await expect(message).toContainText("まだすべて止まっていない可能性があります");
+  await expect(message).not.toContainText("この時点から配信されません");
   await expect(message).toContainText("一部を保存できません");
+});
+
+test("タグを選んだ拒否で登録済みだが問題がある分は、止め終えた件数と分けて示す", async ({ page }) => {
+  const repo = uniqueRepo("e2e-partly-tag/app");
+  await warm(repo, "v1");
+  await openAdmin(page, repo);
+  await page.route("**/admin/api/denylist", async (route) => {
+    const request = route.request();
+    if (request.method() === "GET") {
+      return route.fulfill({
+        json: [
+          {
+            kind: "tag",
+            value: `${repo}:v1`,
+            reason: "テスト",
+            registered_at: 0,
+            manual: true,
+            include_layers: true,
+            sources: [],
+            pending_manifests: ["sha256:" + "a".repeat(64)],
+          },
+        ],
+      });
+    }
+    await route.fulfill({ status: 500, json: { error: "未取得があります", registered: true } });
+  });
+  page.on("dialog", (dialog) => dialog.accept());
+
+  await page.locator('[data-role="image-tags"] input[value="v1"]').check();
+  await page.locator('[data-role="image-deny"]').click();
+  const message = page.locator('[data-role="admin-message"]');
+  await expect(message).toContainText("1 件はタグ名の拒否を登録しましたが");
+  await expect(message).toContainText("まだすべて止まっていない可能性があります");
+  await expect(message).not.toContainText("件を拒否しました");
+  await expect(message).not.toContainText("失敗:");
+  await expect(page.locator('[data-role="denylist-rows"]')).toContainText("未完了のマニフェスト 1 件");
+});
+
+test("読めないタグの記録がある拒否は、止め切れていない可能性を一覧に出す", async ({ page }) => {
+  const repo = uniqueRepo("e2e-unreadable-record/app");
+  await warm(repo, "v1");
+  await page.route("**/admin/api/denylist", (route) =>
+    route.fulfill({
+      json: [
+        {
+          kind: "repository",
+          value: repo,
+          reason: "テスト",
+          registered_at: 0,
+          manual: true,
+          include_layers: false,
+          sources: [],
+          unreadable_tag_records: true,
+        },
+      ],
+    }),
+  );
+  await openAdmin(page, repo);
+
+  await expect(page.locator('[data-role="denylist-rows"]')).toContainText(
+    "読めないタグの記録があります（止め切れていない可能性があります）",
+  );
 });

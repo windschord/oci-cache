@@ -102,8 +102,30 @@ pub async fn fetch_bearer_token(
     challenge: &BearerChallenge,
     credentials: Option<&UpstreamCredentials>,
 ) -> Option<String> {
+    request_bearer_token(token_client, upstream, challenge, credentials)
+        .await
+        .ok()
+}
+
+/// トークンを取得できなかった理由。
+pub(crate) enum TokenFailure {
+    /// 発行元が 401 / 403 で断った。
+    Refused,
+    /// それ以外（信頼できない `realm`、通信の失敗、429、5xx、解釈できない応答など）。
+    /// 対象についての答えではなく、後で結果が変わりうる。
+    Unavailable,
+}
+
+/// [`fetch_bearer_token`] と同じだが、失敗の理由を返す。
+pub(crate) async fn request_bearer_token(
+    token_client: &reqwest::Client,
+    upstream: &Upstream,
+    challenge: &BearerChallenge,
+    credentials: Option<&UpstreamCredentials>,
+) -> Result<String, TokenFailure> {
+    use TokenFailure::{Refused, Unavailable};
     if !realm_is_trusted(upstream, &challenge.realm) {
-        return None;
+        return Err(Unavailable);
     }
     // REQ-0016: 運用者の認証情報は、ネットワーク上の第三者に平文で読み取ら
     // れうる HTTP 経路へは送らない。`realm_is_trusted` は `realm` と
@@ -111,7 +133,7 @@ pub async fn fetch_bearer_token(
     // 通る）、認証情報を使う場合はここで別途 `https` を要求する
     // （CodeRabbit レビュー指摘: CWE-319 Cleartext Transmission）。
     if credentials.is_some() && !uses_https(upstream, &challenge.realm) {
-        return None;
+        return Err(Unavailable);
     }
     let mut query = Vec::new();
     if let Some(service) = &challenge.service {
@@ -124,17 +146,22 @@ pub async fn fetch_bearer_token(
     if let Some(credentials) = credentials {
         request = request.basic_auth(&credentials.username, Some(&credentials.password));
     }
-    let mut response = request.send().await.ok()?;
-    if !response.status().is_success() {
-        return None;
+    let mut response = request.send().await.map_err(|_| Unavailable)?;
+    match response.status() {
+        status if status.is_success() => {}
+        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => return Err(Refused),
+        _ => return Err(Unavailable),
     }
     // トークン発行元の応答も上限つきで読む。上限を超えるものは認証の失敗として扱い、
     // 巨大な本文を主記憶に載せない。
     let body = crate::cache::read_capped_body(&mut response, TOKEN_RESPONSE_LIMIT)
         .await
-        .ok()?;
-    let token_response: TokenResponse = serde_json::from_slice(&body).ok()?;
-    token_response.token.or(token_response.access_token)
+        .map_err(|_| Unavailable)?;
+    let token_response: TokenResponse = serde_json::from_slice(&body).map_err(|_| Unavailable)?;
+    token_response
+        .token
+        .or(token_response.access_token)
+        .ok_or(Unavailable)
 }
 
 /// 上流との通信の期限（REQ-0090）。全体の期限は設けない。大きな層の取得を

@@ -97,8 +97,8 @@ tests/cache.rs        REQ-0010 〜 0019
 tests/storage.rs      REQ-0020 〜 0029
 tests/conformance.rs  REQ-0030 〜 0036
 tests/ui.rs           REQ-0040 〜 0047
-tests/platform.rs     REQ-0050 〜 0055
-tests/access.rs       REQ-0061 〜 0073 / 0083 〜 0086 / 0093
+tests/platform.rs     REQ-0050 〜 0055 / 0100
+tests/access.rs       REQ-0061 〜 0073 / 0083 〜 0086 / 0093 / 0098 〜 0104
 ```
 
 #### 検証手段の種別（部品の単体テストとサーバ経由のテストを区別する）

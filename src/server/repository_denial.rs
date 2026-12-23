@@ -19,7 +19,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use super::AppState;
+use super::{repair, AppState};
 use crate::storage::{
     canonical_repository, validate_value, DenyEntry, DenyError, DenyKind, TagContents, TagRoot,
 };
@@ -37,6 +37,8 @@ pub(crate) enum RepositoryDenyError {
     Incomplete(Vec<String>),
     /// リポジトリ参照の拒否は確定したが、登録の間に増えた分を保存できなかった。
     PartlySaved(DenyError),
+    /// 拒否は確定したが、まだ取得できていないマニフェストがある（REQ-0102）。
+    Pending(usize),
     Internal,
 }
 
@@ -77,11 +79,13 @@ pub(super) async fn derive(state: &AppState, roots: Vec<TagRoot>) -> (TagContent
     (contents, unreadable)
 }
 
-async fn extend(
+pub(super) async fn extend_repository(
     state: &Arc<AppState>,
     repository: &str,
+    generation: u64,
     contents: TagContents,
 ) -> Result<(), DenyError> {
+    state.check_denial_extend_failure(&contents.blobs)?;
     let (state, repository) = (state.clone(), repository.to_string());
     // タスクの異常終了は panic にせず誤りとして返す。呼び出し側が、リポジトリの拒否は
     // 登録済みであることの応答や、何が止め切れていないかの記録を失わないようにする。
@@ -89,7 +93,12 @@ async fn extend(
         state.check_denial_extend_panic();
         state
             .deny()
-            .extend_repository(&repository, &contents.manifests, &contents.blobs)
+            .extend_repository(
+                &repository,
+                generation,
+                &contents.manifests,
+                &contents.blobs,
+            )
             .map(|_| ())
     })
     .await?
@@ -100,13 +109,21 @@ pub(super) async fn extend_tag(
     state: &Arc<AppState>,
     repository: &str,
     tag: &str,
+    generation: u64,
     contents: TagContents,
 ) -> Result<(), DenyError> {
+    state.check_denial_extend_failure(&contents.blobs)?;
     let (state, repository, tag) = (state.clone(), repository.to_string(), tag.to_string());
     tokio::task::spawn_blocking(move || {
         state
             .deny()
-            .extend_tag(&repository, &tag, &contents.manifests, &contents.blobs)
+            .extend_tag(
+                &repository,
+                &tag,
+                generation,
+                &contents.manifests,
+                &contents.blobs,
+            )
             .map(|_| ())
     })
     .await?
@@ -143,6 +160,9 @@ async fn register_task(
         hook().await;
     }
     let entry = {
+        // 修復がタグの記録を消すのと直列にする（拒否の確定より後に、拒否した
+        // リポジトリの記録を消さないように）。
+        let _tags = state.layout().lock_tags().await;
         let (state, repository) = (state.clone(), repository.clone());
         tokio::task::spawn_blocking(move || {
             state.deny().add_repository(
@@ -167,7 +187,7 @@ async fn register_task(
     state
         .check_second_write_failure()
         .map_err(RepositoryDenyError::PartlySaved)?;
-    extend(&state, &repository, contents)
+    extend_repository(&state, &repository, entry.generation, contents)
         .await
         .map_err(RepositoryDenyError::PartlySaved)?;
 
@@ -176,15 +196,21 @@ async fn register_task(
         names.dedup();
     }
     records.append(&mut incomplete);
-    if records.is_empty() {
-        Ok(entry)
-    } else {
+    // config と層を止めない登録でも、足りないマニフェストがあれば取りに行かせる。
+    let pending = repair::settle(&state, &entry).await;
+    // 要求した側の接続が切れても記録が残るよう、登録する側のタスクで出す。
+    tracing::warn!(kind = ?entry.kind, value = %entry.value, "拒否リストへ登録しました");
+    if !records.is_empty() {
         Err(RepositoryDenyError::Incomplete(records))
+    } else if pending > 0 {
+        Err(RepositoryDenyError::Pending(pending))
+    } else {
+        Ok(entry)
     }
 }
 
 /// 取得している間に拒否されたリポジトリ・タグが解決した内容を、拒否に加える。
-/// `tag` のタグも拒否されていれば、タグの由来も記録する（REQ-0070）。片方の由来
+/// `tag` のタグも拒否されていれば、タグの由来も記録する（REQ-0104）。片方の由来
 /// だけだと、そちらを解除した時に、もう片方の拒否が効かなくなる。
 ///
 /// 呼び出し側は、タグの再検証状態を記録してから `await` を挟まずに拒否を確かめて
@@ -198,8 +224,16 @@ pub(crate) async fn deny_resolved(
 ) {
     let (state, repository) = (state.clone(), repository.to_string());
     let (tag, digest) = (tag.to_string(), digest.to_string());
+    // 解決した内容は、今の登録にだけ加える。内容を読む間に解除して登録し直されると、
+    // 新しい登録で運用者が選んでいない内容まで止めてしまう。
+    let tag_registration = state.deny().tag_generation(&repository, &tag);
+    let repository_registration = state
+        .deny()
+        .repository_entry(&repository)
+        .map(|entry| entry.generation);
     let task = tokio::spawn(async move {
         let root = TagRoot {
+            upstream: String::new(),
             label: format!("{repository}:{tag}"),
             digest,
             indexed: true,
@@ -210,62 +244,29 @@ pub(crate) async fn deny_resolved(
         }
         // タグの拒否にも、登録した時と同じ範囲（子のマニフェスト、指定があれば
         // config・層）を加える。
-        let tagged = extend_tag(&state, &repository, &tag, contents.clone()).await;
+        let tagged = match tag_registration {
+            Some(generation) => {
+                extend_tag(&state, &repository, &tag, generation, contents.clone()).await
+            }
+            // この後で拒否された分は、登録の側が再検証状態を読み直して加える。
+            None => Ok(()),
+        };
         if let Err(err) = tagged {
             tracing::error!(error = %err, "拒否されたタグが解決した内容を拒否へ加えられませんでした");
         }
-        if !state.deny().is_repository_denied(&repository) {
+        // 子が未保存なら、config と層を止める拒否のために取りに行かせる。
+        state.repairs.wake();
+        let Some(generation) = repository_registration else {
             return;
-        }
+        };
         if let Some(hook) = state.repository_denial_hook() {
             hook().await;
         }
-        if let Err(err) = extend(&state, &repository, contents).await {
+        if let Err(err) = extend_repository(&state, &repository, generation, contents).await {
             tracing::error!(error = %err, repository = %repository, "拒否したリポジトリが解決した内容を拒否へ加えられませんでした");
         }
     });
     if task.await.is_err() {
         tracing::error!("解決した内容を拒否へ加える処理が失敗しました");
     }
-}
-
-/// 登録済みのリポジトリの拒否について、導出を揃える。導出を持たない版で登録した
-/// 拒否と、書き込みの前に停止した分のためで、配信を始める前に呼ぶ。
-///
-/// 内容を読めないタグがあっても起動は続ける（リポジトリ参照と読めた分の拒否は
-/// 有効で、起動を止めると管理操作もできなくなる）。何が残ったかは記録する。
-/// 拒否リストへ書けない場合は、拒否が欠けたまま配信しないよう誤りにする。
-pub(crate) async fn reconcile(state: &Arc<AppState>) -> Result<(), DenyError> {
-    let repositories: Vec<DenyEntry> = state
-        .deny()
-        .list()
-        .into_iter()
-        .filter(|entry| entry.kind == DenyKind::Repository)
-        .collect();
-    if repositories.is_empty() {
-        return Ok(());
-    }
-    // タグの記録は、拒否するリポジトリの数によらず一度だけ読む。
-    let (recorded, unreadable) = state.layout().recorded_roots().await;
-    for record in &unreadable {
-        tracing::error!(record = %record.label(), error = %record.error, "タグの記録を読めません。拒否したリポジトリの内容は、別の名前での取得を止め切れていない可能性があります");
-    }
-    for entry in repositories {
-        let names = stored_names(&entry.value);
-        let roots = recorded
-            .iter()
-            .filter(|(repository, _)| names.contains(repository))
-            .map(|(_, root)| root.clone())
-            .collect();
-        let (contents, unreadable) = derive(state, roots).await;
-        if !unreadable.is_empty() {
-            tracing::error!(
-                repository = %entry.value,
-                tags = %unreadable.join(", "),
-                "拒否したリポジトリの内容を読めないタグがあります。別の名前での取得を止め切れていない可能性があります"
-            );
-        }
-        extend(state, &entry.value, contents).await?;
-    }
-    Ok(())
 }

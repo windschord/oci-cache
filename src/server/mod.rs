@@ -36,12 +36,22 @@ use oci_client::errors::{OciDistributionError, OciErrorCode};
 mod admin;
 pub mod admin_guard;
 pub mod fd_limit;
+mod repair;
 mod repository_denial;
 mod tls;
 
 pub use admin::{build_admin_router, build_admin_router_with_sources};
+pub use repair::{RepairReport, RepairSchedule};
 pub(crate) use repository_denial::deny_resolved;
 pub use repository_denial::RepositoryDenialHook;
+
+/// 修復の節目で呼ぶ関数（テスト用）。
+#[doc(hidden)]
+pub type RepairHook = Arc<
+    dyn Fn(&'static str) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        + Send
+        + Sync,
+>;
 pub use tls::{serve, serve_tls_on, serve_with_limits, ListenerLimits};
 
 /// マニフェスト応答が本文の内容から計算したダイジェストを示すヘッダ
@@ -87,6 +97,10 @@ pub struct AppState {
     panic_in_denial_extend: bool,
     repository_denial_hook: Option<RepositoryDenialHook>,
     tag_denial_hook: Option<RepositoryDenialHook>,
+    repair_hook: std::sync::Mutex<Option<RepairHook>>,
+    /// REQ-0099 / REQ-0102: 上流へ問い合わせる修復の状態。
+    repairs: repair::Repairs,
+    fail_denial_extend: std::sync::atomic::AtomicBool,
 }
 
 /// 起動時の組み立てで保存先を開けなかったときのエラー。別のプロセスが
@@ -161,6 +175,9 @@ impl AppState {
             root,
             repository_denial_hook: None,
             tag_denial_hook: None,
+            repair_hook: Default::default(),
+            repairs: repair::Repairs::default(),
+            fail_denial_extend: Default::default(),
             fail_second_denial_write: false,
             panic_in_denial_extend: false,
         })
@@ -217,13 +234,129 @@ impl AppState {
         self.layout.backfill_manifest_records().await
     }
 
-    /// REQ-0093: 登録済みのリポジトリの拒否について、タグから辿れる内容の拒否を
-    /// 揃える（導出を持たない版で登録した拒否を含む）。配信を始める前に、
+    /// REQ-0098 / REQ-0099: 壊れたタグの記録を作り直し、壊れたマニフェストを捨てる。
+    /// 上流へは問い合わせない。取り直しは [`AppState::spawn_repair`] が行う。
+    /// 配信を始める前に、[`AppState::backfill_manifest_records`] より先に呼ぶ。
+    pub async fn repair_storage(&self) {
+        self.layout.rebuild_broken_tag_indexes().await;
+        let faulty = self.layout.faulty_tag_indexes().await;
+        self.repairs.set_faulty_indexes(faulty.upstream_ids);
+        let denied: Vec<String> = self
+            .deny
+            .list()
+            .into_iter()
+            .filter(|entry| entry.kind == crate::storage::DenyKind::Digest)
+            .map(|entry| entry.value)
+            .collect();
+        for damaged in self.layout.discard_damaged_manifests(&denied).await {
+            self.repairs.add_damaged(damaged.digest, damaged.sources);
+        }
+    }
+
+    /// REQ-0101: 登録済みのタグとリポジトリの拒否の導出を揃える（導出を持たない版で
+    /// 登録した拒否と、登録の途中で停止した分を含む）。配信を始める前に、
     /// [`AppState::backfill_manifest_records`] の後で呼ぶ。
-    pub async fn derive_repository_denials(
+    pub async fn derive_denials(self: &Arc<Self>) -> Result<(), crate::storage::DenyError> {
+        match repair::derive_denials(self).await.failed {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
+    /// 修復の節目（`derive`: タグの記録を読んでから拒否へ書くまで、`forget`: タグの
+    /// 記録を消す前）で呼ぶ関数を差し込む（テスト用）。
+    #[doc(hidden)]
+    pub fn set_repair_hook_for_test(&self, hook: RepairHook) {
+        *self.repair_hook.lock().unwrap() = Some(hook);
+    }
+
+    pub(crate) async fn run_repair_hook(&self, point: &'static str) {
+        let hook = self.repair_hook.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook(point).await;
+        }
+    }
+
+    /// 保存内容の削除を失敗させる（テスト用）。
+    #[doc(hidden)]
+    pub fn with_remove_fault_for_test(mut self, fault: crate::storage::ReadFault) -> Self {
+        Arc::get_mut(&mut self.layout)
+            .expect("組み立ての途中で呼ぶ")
+            .set_remove_fault(fault);
+        self
+    }
+
+    /// 修復と拒否の導出を 1 回巡回する。
+    pub async fn run_repair_once(self: &Arc<Self>) -> RepairReport {
+        repair::run_pass(self.clone(), Default::default()).await
+    }
+
+    /// 修復の巡回を裏で続ける。`reports` は巡回の結果の受け取り先（テスト用）。
+    pub fn spawn_repair(
         self: &Arc<Self>,
+        schedule: RepairSchedule,
+        reports: Option<tokio::sync::mpsc::UnboundedSender<RepairReport>>,
+    ) -> tokio::task::JoinHandle<()> {
+        repair::spawn(self.clone(), schedule, reports)
+    }
+
+    /// 拒否の登録が子のマニフェストの取得を待つ上限を差し替える（テスト用。本番は
+    /// 固定値の 5 秒）。
+    #[doc(hidden)]
+    pub fn with_registration_wait_for_test(self, wait: std::time::Duration) -> Self {
+        self.repairs.set_registration_wait(wait);
+        self
+    }
+
+    /// 起動後に登録の待ちの上限を差し替える（テスト用）。
+    #[doc(hidden)]
+    pub fn set_registration_wait_for_test(&self, wait: std::time::Duration) {
+        self.repairs.set_registration_wait(wait);
+    }
+
+    /// 拒否の登録が上流の応答を待つ上限（REQ-0102）。
+    pub fn registration_wait(&self) -> std::time::Duration {
+        self.repairs.registration_wait()
+    }
+
+    /// 拒否に加える内容があっても書き込めないようにする（テスト用）。
+    #[doc(hidden)]
+    pub fn fail_denial_extend_for_test(&self, fail: bool) {
+        self.fail_denial_extend
+            .store(fail, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// 未登録の内容がある時だけ、テスト用の書き込みの失敗を返す。
+    pub(crate) fn check_denial_extend_failure(
+        &self,
+        blobs: &[String],
     ) -> Result<(), crate::storage::DenyError> {
-        repository_denial::reconcile(self).await
+        if self
+            .fail_denial_extend
+            .load(std::sync::atomic::Ordering::SeqCst)
+            && blobs
+                .iter()
+                .any(|digest| !self.deny.is_digest_denied(digest))
+        {
+            let err = std::io::Error::other("テスト用の書き込み失敗");
+            return Err(redb::Error::Io(err).into());
+        }
+        Ok(())
+    }
+
+    /// 修復の再試行の時計を進める（テスト用）。
+    #[doc(hidden)]
+    pub fn advance_repair_clock_for_test(&self, by: std::time::Duration) {
+        self.repairs.advance_clock(by);
+    }
+
+    /// 保存内容とタグの記録の読み取りを失敗させる（テスト用）。
+    #[doc(hidden)]
+    pub fn with_read_fault_for_test(mut self, fault: crate::storage::ReadFault) -> Self {
+        Arc::get_mut(&mut self.layout)
+            .expect("組み立ての途中で呼ぶ")
+            .set_read_fault(fault);
+        self
     }
 
     /// リポジトリの拒否の登録の節目で呼ぶ関数を差し込む（テスト用）。

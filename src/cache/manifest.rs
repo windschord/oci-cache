@@ -498,6 +498,29 @@ impl ManifestCache {
                     .insert(digest.to_string());
             }
         }
+        self.remove_damage_marker(digest);
+    }
+
+    /// 保存できた内容は、取り直しを待たない（REQ-0099）。回収が読み落とさないように、
+    /// 消すのは保存した後で、記録を書き出してからにする（書き出す前に停止しても、
+    /// 次の起動で記録し直せるように）。
+    fn remove_damage_marker(&self, digest: &str) {
+        let Ok(path) = self.digest_store.blob_path(digest) else {
+            return;
+        };
+        let marker = path.with_extension("damaged");
+        if marker.symlink_metadata().is_err() {
+            return;
+        }
+        if let Some(Err(err)) = self.persist.as_ref().map(|index| index.flush()) {
+            tracing::warn!(%digest, %err, "取り直した記録を書き出せません");
+            return;
+        }
+        if let Err(err) = std::fs::remove_file(marker) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(%digest, %err, "取り直しの印を消せませんでした");
+            }
+        }
     }
 
     /// 再検証状態を `index` へも保持する（REQ-0080）。保持済みの状態を読み込み、
@@ -1073,6 +1096,34 @@ impl ManifestCache {
         Ok(content)
     }
 
+    /// REQ-0099 / REQ-0102: 保存内容が無いか使えないマニフェストを、ダイジェストで
+    /// 上流から取得し、内容を照合してから保存（読めない実体があれば置き換え）して
+    /// 記録する。大きさ（バイト）を返す。配信はしない。`permit` が `None` を返した
+    /// 時は保存せず `None`（取得の間に拒否された場合。[`BlobCache::replace`]）。
+    pub(crate) async fn restore<P>(
+        &self,
+        upstream: &Upstream,
+        repository: &str,
+        digest: &str,
+        permit: impl std::future::Future<Output = Option<P>>,
+    ) -> Result<Option<u64>, BlobFetchError> {
+        let content = self
+            .source
+            .fetch_by_digest(upstream, repository, digest)
+            .await?;
+        if !crate::names::digest_matches(digest, &content) {
+            return Err(BlobFetchError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "取得した内容がダイジェストと一致しません",
+            )));
+        }
+        if !self.digest_store.replace(digest, &content, permit).await? {
+            return Ok(None);
+        }
+        self.record(digest);
+        Ok(Some(content.len() as u64))
+    }
+
     /// ダイジェスト参照のマニフェストを、記録が無いときに上流から取り直して
     /// 確かめ、保存して記録する（REQ-0088）。保存名がダイジェストなので、既に同じ名前の
     /// 実体があれば内容は同一で、書き直さない。
@@ -1162,11 +1213,11 @@ fn is_digest_mismatch(err: &BlobFetchError) -> bool {
 /// 失敗等も同じ型で返る）ため、`Pull` と同様に `source` の内容で判定する
 /// （CodeRabbit レビュー指摘2回目: 一律に認可拒否と断定すると、本来は
 /// stale で救えたはずの一時的な失敗まで即時エラーにしてしまう）。
-fn is_authorization_denial(err: &BlobFetchError) -> bool {
+pub(crate) fn is_authorization_denial(err: &BlobFetchError) -> bool {
     match err {
-        BlobFetchError::AuthenticationRequired { .. } | BlobFetchError::UntrustedRealm { .. } => {
-            true
-        }
+        BlobFetchError::AuthenticationRequired { .. }
+        | BlobFetchError::AnonymousTokenUnavailable { .. }
+        | BlobFetchError::UntrustedRealm { .. } => true,
         BlobFetchError::Auth { source, .. } | BlobFetchError::Pull { source, .. } => {
             is_unauthorized_or_denied(source)
         }

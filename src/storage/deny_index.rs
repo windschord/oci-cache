@@ -14,10 +14,11 @@
 //! が食い違わない。
 //!
 //! タグの拒否（`Tag`）は、タグ名そのものに加えて、その時点でタグが指して
-//! いた内容のダイジェストも拒否する（REQ-0070）。後者は「由来」として元の
-//! タグを記録し、タグの解除でまとめて外せるようにする（REQ-0072）。タグの
-//! 登録と導出したダイジェストの登録は 1 回の書き込みにまとめ、途中の状態が
-//! 永続化されない（再起動後に一部だけが有効になる）ようにする。
+//! いた内容のダイジェストも拒否する（REQ-0104）。後者は「由来」として元の
+//! タグを記録し、タグの解除でまとめて外せるようにする（REQ-0072）。タグ名と
+//! その時点で導出できたダイジェストの登録は 1 回の書き込みにまとめる。登録の間に
+//! 解決した内容と、後で取得できた内容は、同じ登録が続いている場合に限り後から
+//! 加える。
 //!
 //! リポジトリの拒否（`Repository`）も同じ形で、そのリポジトリのタグから辿れる
 //! 内容のダイジェストを拒否する（REQ-0093）。由来にはリポジトリ参照を記録する。
@@ -73,7 +74,7 @@ impl DenyKind {
 }
 
 /// 拒否リストの1件。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct DenyEntry {
     pub kind: DenyKind,
     pub value: String,
@@ -90,6 +91,52 @@ pub struct DenyEntry {
     /// 登録の後で解決した内容にも同じ指定を適用するために保持する（REQ-0071 /
     /// REQ-0093）。
     pub include_layers: bool,
+    /// 登録を区別する番号（主記憶だけ）。解除して登録し直すと変わる。内容を読んで
+    /// から書くまでの間の登録し直しを、書き込みの時に見分ける。
+    #[serde(skip)]
+    pub generation: u64,
+}
+
+impl PartialEq for DenyEntry {
+    /// 内容の比較。`generation` は開き直すと変わるので含めない。
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            kind,
+            value,
+            reason,
+            registered_at,
+            manual,
+            sources,
+            include_layers,
+            generation: _,
+        } = self;
+        (
+            kind,
+            value,
+            reason,
+            registered_at,
+            manual,
+            sources,
+            include_layers,
+        ) == (
+            &other.kind,
+            &other.value,
+            &other.reason,
+            &other.registered_at,
+            &other.manual,
+            &other.sources,
+            &other.include_layers,
+        )
+    }
+}
+
+impl Eq for DenyEntry {}
+
+/// 開いてから払い出した [`DenyEntry::generation`]。
+static GENERATIONS: AtomicU64 = AtomicU64::new(1);
+
+fn next_generation() -> u64 {
+    GENERATIONS.fetch_add(1, Ordering::Relaxed)
 }
 
 /// 登録・解除で起こりうる誤り。
@@ -193,6 +240,7 @@ impl DenyIndex {
                     manual: stored.manual,
                     sources,
                     include_layers: stored.include_layers,
+                    generation: next_generation(),
                 };
                 match entries.entry((kind, canonical)) {
                     std::collections::btree_map::Entry::Vacant(slot) => {
@@ -284,6 +332,12 @@ impl DenyIndex {
                 .is_some_and(|entry| entry.sources.contains(&reference))
     }
 
+    /// `digest` が `reference`（タグかリポジトリ参照）に由来して拒否されているか。
+    pub fn has_source(&self, digest: &str, reference: &str) -> bool {
+        self.get(DenyKind::Digest, digest)
+            .is_some_and(|entry| entry.sources.iter().any(|source| source == reference))
+    }
+
     fn contains(&self, kind: DenyKind, value: &str) -> bool {
         self.entries
             .read()
@@ -325,7 +379,7 @@ impl DenyIndex {
     }
 
     /// タグ（`repository:tag`）を拒否し、その時点でタグが指していた内容の
-    /// ダイジェストも、このタグに由来するものとして拒否する（REQ-0070）。1 回の
+    /// ダイジェストも、このタグに由来するものとして拒否する（REQ-0104）。1 回の
     /// 書き込みで行い、途中の状態は永続化されない。`blobs` と `include_layers` の
     /// 扱いは [`DenyIndex::add_repository`] と同じ（REQ-0071）。
     pub fn add_tag(
@@ -389,6 +443,7 @@ impl DenyIndex {
     pub fn extend_repository(
         &self,
         repository: &str,
+        generation: u64,
         manifests: &[String],
         blobs: &[String],
     ) -> Result<bool, DenyError> {
@@ -397,12 +452,28 @@ impl DenyIndex {
             validate_value(DenyKind::Digest, digest)?;
         }
         let _writer = self.lock_writer();
-        let Some(entry) = self.get(DenyKind::Repository, &repository) else {
+        let Some(entry) = self
+            .get(DenyKind::Repository, &repository)
+            .filter(|entry| entry.generation == generation)
+        else {
             return Ok(false);
         };
         let digests = selected_digests(manifests, blobs, entry.include_layers);
         self.commit(self.derive_changes(&repository, &digests))?;
         Ok(true)
+    }
+
+    /// `repository` の `tag` の拒否の登録の番号。
+    pub fn tag_generation(&self, repository: &str, tag: &str) -> Option<u64> {
+        let reference = tag_ref(&canonical_repository(repository), tag);
+        self.get(DenyKind::Tag, &reference)
+            .map(|entry| entry.generation)
+    }
+
+    /// `entry` を読んだ時の登録が、今も続いているか。
+    pub fn is_current(&self, entry: &DenyEntry) -> bool {
+        self.get(entry.kind, &entry.value)
+            .is_some_and(|current| current.generation == entry.generation)
     }
 
     /// `repository` の拒否の登録（主記憶のみで引く）。
@@ -418,6 +489,7 @@ impl DenyIndex {
         &self,
         repository: &str,
         tag: &str,
+        generation: u64,
         manifests: &[String],
         blobs: &[String],
     ) -> Result<bool, DenyError> {
@@ -426,7 +498,10 @@ impl DenyIndex {
             validate_value(DenyKind::Digest, digest)?;
         }
         let _writer = self.lock_writer();
-        let Some(entry) = self.get(DenyKind::Tag, &reference) else {
+        let Some(entry) = self
+            .get(DenyKind::Tag, &reference)
+            .filter(|entry| entry.generation == generation)
+        else {
             return Ok(false);
         };
         let digests = selected_digests(manifests, blobs, entry.include_layers);
@@ -446,6 +521,7 @@ impl DenyIndex {
                 let mut entry = self
                     .get(DenyKind::Digest, digest)
                     .unwrap_or_else(|| DenyEntry {
+                        generation: next_generation(),
                         kind: DenyKind::Digest,
                         value: digest.clone(),
                         reason: String::new(),
@@ -541,6 +617,10 @@ impl DenyIndex {
     fn manual_entry(&self, kind: DenyKind, value: &str, reason: &str) -> DenyEntry {
         let existing = self.get(kind, value);
         DenyEntry {
+            generation: existing
+                .as_ref()
+                .map(|e| e.generation)
+                .unwrap_or_else(next_generation),
             kind,
             value: value.to_string(),
             reason: reason.to_string(),
@@ -798,6 +878,14 @@ fn validate_repository(value: &str) -> Result<(), DenyError> {
 
 #[cfg(test)]
 mod tests {
+    fn tag_of(index: &super::DenyIndex) -> u64 {
+        index.tag_generation("a/b", "x").unwrap_or(0)
+    }
+
+    fn repository_of(index: &super::DenyIndex) -> u64 {
+        index.repository_entry("a/b").map_or(0, |e| e.generation)
+    }
+
     use super::*;
 
     fn digest(c: char) -> String {
@@ -979,7 +1067,13 @@ mod tests {
         assert!(!index.needs_tag_source("nginx", "1.27", &digest('a')));
         assert!(index.needs_tag_source("nginx", "1.27", &digest('b')));
         index
-            .extend_tag("nginx", "1.27", &[digest('b')], &[])
+            .extend_tag(
+                "nginx",
+                "1.27",
+                index.tag_generation("nginx", "1.27").unwrap(),
+                &[digest('b')],
+                &[],
+            )
             .unwrap();
         assert!(!index.needs_tag_source("nginx", "1.27", &digest('b')));
     }
@@ -1148,12 +1242,48 @@ mod tests {
         let index = DenyIndex::open(dir.path().join("denylist.redb")).unwrap();
         let (manifest, blob) = ([digest('a')], [digest('b')]);
         index.add_tag("a/b", "x", &[], &[], false, "").unwrap();
-        assert!(index.extend_tag("a/b", "x", &manifest, &blob).unwrap());
+        assert!(index
+            .extend_tag("a/b", "x", tag_of(&index), &manifest, &blob)
+            .unwrap());
         assert!(index.is_digest_denied(&manifest[0]));
         assert!(!index.is_digest_denied(&blob[0]));
         index.add_tag("a/b", "x", &[], &[], true, "").unwrap();
-        assert!(index.extend_tag("a/b", "x", &manifest, &blob).unwrap());
+        assert!(index
+            .extend_tag("a/b", "x", tag_of(&index), &manifest, &blob)
+            .unwrap());
         assert!(index.is_digest_denied(&blob[0]));
+    }
+
+    /// REQ-0104: 解除して登録し直した拒否には、前の登録の番号では加えられない。
+    #[test]
+    fn digests_are_not_added_to_a_registration_made_after_they_were_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = super::DenyIndex::open(dir.path().join("denylist.redb")).unwrap();
+        let digest = format!("sha256:{}", "a".repeat(64));
+        for repository in [false, true] {
+            let register = || {
+                if repository {
+                    index.add_repository("a/b", &[], &[], false, "").unwrap()
+                } else {
+                    index.add_tag("a/b", "x", &[], &[], false, "").unwrap()
+                }
+            };
+            let first = register();
+            assert!(index.remove(first.kind, &first.value).unwrap());
+            let second = register();
+            let extend = |generation| {
+                if repository {
+                    index.extend_repository("a/b", generation, std::slice::from_ref(&digest), &[])
+                } else {
+                    index.extend_tag("a/b", "x", generation, std::slice::from_ref(&digest), &[])
+                }
+                .unwrap()
+            };
+            assert!(!extend(first.generation));
+            assert!(!index.is_digest_denied(&digest));
+            assert!(extend(second.generation));
+            assert!(index.remove(second.kind, &second.value).unwrap());
+        }
     }
 
     #[test]
@@ -1161,19 +1291,23 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let index = DenyIndex::open(dir.path().join("denylist.redb")).unwrap();
         // 拒否されていないタグには加えない
-        assert!(!index.extend_tag("a/b", "x", &[digest('a')], &[]).unwrap());
+        assert!(!index
+            .extend_tag("a/b", "x", tag_of(&index), &[digest('a')], &[])
+            .unwrap());
         assert!(!index.is_digest_denied(&digest('a')));
 
         index
             .add_tag("a/b", "x", &[digest('b')], &[], false, "")
             .unwrap();
-        assert!(index.extend_tag("a/b", "x", &[digest('a')], &[]).unwrap());
+        assert!(index
+            .extend_tag("a/b", "x", tag_of(&index), &[digest('a')], &[])
+            .unwrap());
         assert!(index.is_digest_denied(&digest('a')));
         // タグの解除で、後から加えた分も外れる
         index.remove(DenyKind::Tag, "a/b:x").unwrap();
         assert!(index.list().is_empty());
         assert!(matches!(
-            index.extend_tag("a/b", "x", &["sha256:xyz".to_string()], &[]),
+            index.extend_tag("a/b", "x", tag_of(&index), &["sha256:xyz".to_string()], &[]),
             Err(DenyError::InvalidValue(_))
         ));
     }
@@ -1453,11 +1587,15 @@ mod tests {
         let index = DenyIndex::open(dir.path().join("denylist.redb")).unwrap();
         let (manifest, blob) = ([digest('a')], [digest('b')]);
         index.add_repository("a/b", &[], &[], false, "").unwrap();
-        assert!(index.extend_repository("a/b", &manifest, &blob).unwrap());
+        assert!(index
+            .extend_repository("a/b", repository_of(&index), &manifest, &blob)
+            .unwrap());
         assert!(index.is_digest_denied(&manifest[0]));
         assert!(!index.is_digest_denied(&blob[0]));
         index.add_repository("a/b", &[], &[], true, "").unwrap();
-        assert!(index.extend_repository("a/b", &manifest, &blob).unwrap());
+        assert!(index
+            .extend_repository("a/b", repository_of(&index), &manifest, &blob)
+            .unwrap());
         assert!(index.is_digest_denied(&blob[0]));
     }
 }

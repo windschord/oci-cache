@@ -597,7 +597,27 @@ async fn integrity_restore_keeps_the_manifest_record_when_removal_fails() {
     );
 }
 
-/// REQ-0051 / REQ-0070: タグの拒否のためにタグから内容を辿る時は、巨大なファイルを
+/// タグの拒否と同じ手順で `repository:tag` の内容を辿る。辿れないものがあれば誤り。
+async fn tag_contents(
+    layout: &Layout,
+    repository: &str,
+    tag: &str,
+) -> Result<Option<oci_cache::storage::TagContents>, Vec<String>> {
+    let _guard = layout.lock_tags().await;
+    let (roots, records, cached) = layout.tag_roots_locked(&[repository], tag).await;
+    assert!(records.is_empty(), "{records:?}");
+    if !cached {
+        return Ok(None);
+    }
+    let (contents, unreadable) = layout.walk_contents(roots).await;
+    if unreadable.is_empty() {
+        Ok(Some(contents))
+    } else {
+        Err(unreadable)
+    }
+}
+
+/// REQ-0051 / REQ-0104: タグの拒否のためにタグから内容を辿る時は、巨大なファイルを
 /// 主記憶に載せない。上限を超えるマニフェストは辿れないので、部分的な結果
 /// （子や config・layers が漏れた拒否）を返さず、誤りにする。
 #[tokio::test]
@@ -606,7 +626,7 @@ async fn tag_contents_does_not_read_manifests_larger_than_the_limit() {
     let layout = Layout::new(root.path(), Some(u64::MAX)).unwrap();
     store_oversized_index(&layout).await;
 
-    let result = layout.tag_contents("library/big", "1").await;
+    let result = tag_contents(&layout, "library/big", "1").await;
 
     assert!(result.is_err(), "辿れないのに、部分的な結果を返した");
 }
@@ -2342,7 +2362,7 @@ async fn gc_defers_when_a_live_tag_manifest_was_removed_by_the_sampler() {
     assert!(blob_exists(root.path(), &digest_of(shared)));
 }
 
-/// REQ-0070 / REQ-0071: タグから内容を導出する時、タグが指すマニフェストが無い・
+/// REQ-0104 / REQ-0071: タグから内容を導出する時、タグが指すマニフェストが無い・
 /// 読めない、または Image Index の子が読めない場合は、部分的な結果を返さず誤りにする
 /// （拒否から漏れるものが出るため）。保存されていない子は、選ばれなかった
 /// プラットフォームのものなので、誤りにしない。
@@ -2357,7 +2377,7 @@ async fn tag_contents_fails_when_the_derivation_cannot_follow_a_reference() {
         .put_tag("docker.io", "library/lost", "1", &digest_of(&lost))
         .await
         .unwrap();
-    assert!(layout.tag_contents("library/lost", "1").await.is_err());
+    assert!(tag_contents(&layout, "library/lost", "1").await.is_err());
 
     // 2. Image Index の子が、保存されているが壊れている。
     let child = manifest_with(b"c2", &[b"l2"]);
@@ -2376,8 +2396,7 @@ async fn tag_contents_fails_when_the_derivation_cannot_follow_a_reference() {
         .await
         .unwrap();
     // 子が保存されていない（選ばれなかったプラットフォーム）だけなら、導出できる。
-    let contents = layout
-        .tag_contents("library/idx", "1")
+    let contents = tag_contents(&layout, "library/idx", "1")
         .await
         .unwrap()
         .unwrap();
@@ -2385,7 +2404,7 @@ async fn tag_contents_fails_when_the_derivation_cannot_follow_a_reference() {
     // 保存されているのに解釈できない子があれば、誤りにする。
     layout.store_blob(&digest_of(&child), &child).await.unwrap();
     std::fs::write(layout.blob_path(&digest_of(&child)).unwrap(), b"not json").unwrap();
-    assert!(layout.tag_contents("library/idx", "1").await.is_err());
+    assert!(tag_contents(&layout, "library/idx", "1").await.is_err());
 }
 
 /// REQ-0077: 周期（6 時間。独立した検査のタスク）と 1 回の検査量（1 GiB）が

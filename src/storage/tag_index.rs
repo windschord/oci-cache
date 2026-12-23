@@ -8,9 +8,11 @@
 //! OCI Image Layout になる（REQ-0020 / REQ-0022）。
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+use tokio::io::AsyncWriteExt;
 
 const REF_NAME_ANNOTATION: &str = "org.opencontainers.image.ref.name";
 const MANIFEST_MEDIA_TYPE: &str = "application/vnd.oci.image.manifest.v1+json";
@@ -34,24 +36,43 @@ struct ManifestDescriptor {
 struct IndexFile {
     #[serde(rename = "schemaVersion")]
     schema_version: u32,
-    #[serde(rename = "mediaType")]
+    /// OCI Image Index では省略できる。
+    #[serde(rename = "mediaType", default = "index_media_type")]
     media_type: String,
     manifests: Vec<ManifestDescriptor>,
+}
+
+fn index_media_type() -> String {
+    INDEX_MEDIA_TYPE.to_string()
 }
 
 impl Default for IndexFile {
     fn default() -> Self {
         Self {
             schema_version: 2,
-            media_type: INDEX_MEDIA_TYPE.to_string(),
+            media_type: index_media_type(),
             manifests: Vec::new(),
         }
     }
 }
 
+fn descriptor(ref_name: String, digest: &str) -> ManifestDescriptor {
+    ManifestDescriptor {
+        media_type: MANIFEST_MEDIA_TYPE.to_string(),
+        digest: digest.to_string(),
+        size: 0,
+        annotations: HashMap::from([(REF_NAME_ANNOTATION.to_string(), ref_name)]),
+    }
+}
+
+/// 読み取りに失敗させる差し込み口（テスト用。装置の誤りは実物では起こせない）。
+#[doc(hidden)]
+pub type ReadFault = Arc<dyn Fn(&Path) -> Option<std::io::Error> + Send + Sync>;
+
 /// 1つの上流レジストリに対応するタグ情報。
 pub struct TagIndex {
     path: PathBuf,
+    read_fault: Option<ReadFault>,
 }
 
 impl TagIndex {
@@ -59,7 +80,13 @@ impl TagIndex {
     pub fn new(dir: PathBuf) -> Self {
         Self {
             path: dir.join("index.json"),
+            read_fault: None,
         }
+    }
+
+    pub(super) fn with_read_fault(mut self, fault: Option<ReadFault>) -> Self {
+        self.read_fault = fault;
+        self
     }
 
     fn ref_name(repository: &str, tag: &str) -> String {
@@ -99,12 +126,7 @@ impl TagIndex {
             return Ok(None);
         }
 
-        let descriptor = ManifestDescriptor {
-            media_type: MANIFEST_MEDIA_TYPE.to_string(),
-            digest: digest.to_string(),
-            size: 0,
-            annotations: HashMap::from([(REF_NAME_ANNOTATION.to_string(), ref_name)]),
-        };
+        let descriptor = descriptor(ref_name, digest);
         match position {
             Some(i) => index.manifests[i] = descriptor,
             None => index.manifests.push(descriptor),
@@ -165,7 +187,11 @@ impl TagIndex {
     }
 
     async fn read(&self) -> std::io::Result<IndexFile> {
-        match tokio::fs::read(&self.path).await {
+        let content = match self.read_fault.as_ref().and_then(|fault| fault(&self.path)) {
+            Some(err) => Err(err),
+            None => tokio::fs::read(&self.path).await,
+        };
+        match content {
             // 解析に失敗した内容を空の索引として扱うと、以降の put/remove が
             // それを「正しく読めた空の索引」として上書き保存し、既存の
             // タグ記録を黙って失う。GC（`compute_live_set`）もこの索引を
@@ -185,9 +211,94 @@ impl TagIndex {
         }
         let content =
             serde_json::to_vec_pretty(index).expect("IndexFile のシリアライズに失敗することはない");
+        // REQ-0098: 電源断で中身の欠けた索引が残らないように、内容を同期してから
+        // 置き換え、置き換え（ディレクトリの変更）も同期する。
         let tmp_path = self.path.with_extension("json.tmp");
-        tokio::fs::write(&tmp_path, &content).await?;
+        let mut file = tokio::fs::File::create(&tmp_path).await?;
+        file.write_all(&content).await?;
+        file.sync_all().await?;
+        drop(file);
         tokio::fs::rename(&tmp_path, &self.path).await?;
+        if let Some(parent) = self.path.parent() {
+            // 置き換えは済んでいる。ここで失敗にすると、書けた内容を呼び出し側が
+            // 書けなかったものとして扱う。
+            if let Err(err) = sync_dir(parent).await {
+                tracing::warn!(%err, path = %self.path.display(), "タグの記録の置き換えを同期できませんでした");
+            }
+        }
         Ok(())
+    }
+
+    /// 索引を解析できないなら、その原因を返す。読み取りそのものの失敗（装置の誤り、
+    /// 権限の不足など）は、内容は無事かもしれないので `Err`。
+    pub(super) async fn damage(&self) -> std::io::Result<Option<std::io::Error>> {
+        match self.read().await {
+            Ok(_) => Ok(None),
+            Err(err) if err.kind() == std::io::ErrorKind::InvalidData => Ok(Some(err)),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// 壊れた索引を `index.json.broken` に残し、`entries`（リポジトリ参照・タグ・
+    /// ダイジェスト）から作り直す（REQ-0098）。退避先は 1 つだけで、前の分は
+    /// 上書きする（繰り返し壊れても写しが増え続けないように）。壊れた索引は、
+    /// 作り直した内容で置き換えるまで残すので、途中で停止しても次の起動でやり直す。
+    pub(super) async fn rebuild(
+        &self,
+        entries: &[(String, String, String)],
+    ) -> std::io::Result<()> {
+        let broken = self.path.with_extension("json.broken");
+        match tokio::fs::remove_file(&broken).await {
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err),
+            _ => {}
+        }
+        preserve(&self.path, &broken, |from, to| std::fs::hard_link(from, to)).await?;
+        let mut index = IndexFile::default();
+        let mut entries: Vec<_> = entries.to_vec();
+        entries.sort();
+        entries.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+        for (repository, tag, digest) in entries {
+            index
+                .manifests
+                .push(descriptor(Self::ref_name(&repository, &tag), &digest));
+        }
+        self.write(&index).await
+    }
+}
+
+async fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    tokio::fs::File::open(dir).await?.sync_all().await
+}
+
+/// `from` の内容を `to` に残す。ハードリンクを作れないファイルシステムでは、写して
+/// 同期する。
+async fn preserve(
+    from: &Path,
+    to: &Path,
+    link: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    if link(from, to).is_ok() {
+        return Ok(());
+    }
+    tokio::fs::copy(from, to).await?;
+    tokio::fs::File::open(to).await?.sync_all().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::preserve;
+
+    /// REQ-0098: ハードリンクを作れない時は、写して残す。
+    #[tokio::test]
+    async fn preserving_falls_back_to_a_copy_when_links_are_unsupported() {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (dir.path().join("index.json"), dir.path().join("broken"));
+        std::fs::write(&from, b"{broken").unwrap();
+        preserve(&from, &to, |_, _| {
+            Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+        })
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"{broken");
     }
 }
