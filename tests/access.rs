@@ -6452,10 +6452,17 @@ async fn a_waiting_child_of_a_denied_source_is_not_stored_until_it_is_denied() {
             assert_eq!(body["registered"], true, "{case}");
 
             let file = blob_file(dir.path(), &child.manifest_digest);
+            let asked = manifest_gets(&server, REPO, &child.manifest_digest).await;
             for _ in 0..2 {
                 assert!(state.run_repair_once().await.waiting > 0, "{case}");
                 assert!(!file.exists(), "{case}");
             }
+            // 保存しないものは、上流へも問い合わせない。
+            assert_eq!(
+                manifest_gets(&server, REPO, &child.manifest_digest).await,
+                asked,
+                "{case}"
+            );
             assert_ne!(
                 get_status(&client, &alias_manifest(&child.manifest_digest)).await,
                 StatusCode::OK,
