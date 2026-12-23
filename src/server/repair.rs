@@ -1013,6 +1013,17 @@ async fn pass(state: &Arc<AppState>, attempted: &HashSet<String>) -> RepairRepor
     if !failed {
         state.repairs.forget_report("derive");
     }
+    // REQ-0105: 作り直した索引の記録は、揃うまで巡回のたびに作り直す。揃うまでは
+    // 次の巡回を予約する（間隔は他の再試行と同じく延びる）。
+    let index = state.layout().access_index();
+    if index.records_pending() {
+        if let Err(err) = state.backfill_manifest_records().await {
+            if state.repairs.first_time("records".to_string()) {
+                tracing::warn!(%err, "保存済みのマニフェストを記録できませんでした。後で再試行します");
+            }
+        }
+        report.waiting = report.waiting.max(usize::from(index.records_pending()));
+    }
 
     let now = state.repairs.now();
     report.next_retry = state

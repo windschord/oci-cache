@@ -142,6 +142,17 @@ impl AppState {
         let probe = HttpUpstreamProbe::with_timeouts(timeouts);
         // 上流ごとの認証状態は取得元が持つため、3つの取得経路で1つを共有する。
         let source = Arc::new(OciBlobSource::with_timeouts(timeouts));
+        // 拒否リストを先に開く。開いている間は他のプロセスが開けないので、同じ
+        // 保存先の索引を 2 つのプロセスが同時に作り直さない（REQ-0105）。
+        std::fs::create_dir_all(&root).map_err(|source| StartupError::Storage {
+            path: root.clone(),
+            source,
+        })?;
+        let deny_path = root.join("denylist.redb");
+        let deny = DenyIndex::open(&deny_path).map_err(|source| StartupError::DenyList {
+            path: deny_path,
+            source,
+        })?;
         let mut layout =
             crate::ui::new_layout(root.clone(), Arc::clone(&source)).map_err(|source| {
                 StartupError::Storage {
@@ -158,11 +169,6 @@ impl AppState {
         let manifest_cache = ManifestCache::new(root.clone(), source).with_persistence(index);
         // REQ-0082: 定期メンテナンスが、保存内容の残っていない記録を整理できるようにする。
         layout.set_record_stores(manifest_cache.tag_state_records(), memo);
-        let deny_path = root.join("denylist.redb");
-        let deny = DenyIndex::open(&deny_path).map_err(|source| StartupError::DenyList {
-            path: deny_path,
-            source,
-        })?;
         Ok(Self {
             router,
             upstreams: config,

@@ -774,16 +774,16 @@ requirements:
 
   - id: REQ-0105
     title: 壊れた索引ファイルの作り直し
-    statement: 起動時に索引ファイル（index.redb）が壊れていると判定できる場合、システムは壊れたファイルを 1 つだけ退避して作り直し、使用量・マニフェストの記録・拒否の導出を保存内容とタグの記録から作り直して、起動を続けなければならない。マニフェストの記録が揃うまで、回収してはならない。壊れていると判定できない場合（別のプロセスが使っている、権限や空き容量の不足、装置の誤り、ファイル形式の版の違いを含む）は、作り直さずに起動を中止しなければならない
+    statement: 起動時に索引ファイル（index.redb）が壊れていると判定できる場合、システムは壊れたファイルを 1 つだけ退避して作り直し、使用量・マニフェストの記録・拒否の導出を保存内容とタグの記録から作り直し、記録済みのタグの再検証状態を期限切れとして戻して、起動を続けなければならない。索引ファイルが無いか空で保存内容がある場合も、退避を除いて同じように扱わなければならない。取り直せないと確かめた内容を除いてマニフェストの記録が揃うまで、回収してはならない。壊れていると判定できない場合（別のプロセスが使っている、権限や空き容量の不足、装置の誤り、ファイル形式の版の違いを含む）は、作り直さずに起動を中止しなければならない
     type: functional
     status: active
     priority: must
     stories: [US-010]
-    depends_on: [REQ-0025, REQ-0088, REQ-0093, REQ-0100]
+    depends_on: [REQ-0014, REQ-0025, REQ-0088, REQ-0093, REQ-0099, REQ-0100]
     terms: [マニフェスト]
     tags: [storage]
     rationale:
-      why: 壊れた索引が残ると起動できず、運用者が消すまで直らない。一方、健全な索引を作り直すと記録を失うので、壊れた証拠がある場合に限る。開く時に全体の検査値を確かめ、壊れた内容を後から読んで異常終了しないようにする。記録の無い子が参照する層を、参照が無いと取り違えないように、記録が揃うまで回収しない。拒否リスト（denylist.redb）は作り直すと拒否が消えるので対象にしない
+      why: 壊れた索引が残ると起動できず、運用者が消すまで直らない。一方、健全な索引を作り直すと記録を失うので、壊れた証拠がある場合に限る。開く時に全体の検査値を確かめ、壊れた内容を後から読んで異常終了しないようにする。記録の無い子が参照する層を、参照が無いと取り違えないように、記録が揃うまで回収しない。作り直した後も上流の障害中に保存内容を返せるように、タグの再検証状態を戻す。拒否リスト（denylist.redb）は作り直すと拒否が消えるので対象にしない
       source: 2026-12-23 運用者の指示（Issue 69）
       decided_at: 2026-12-23
       alternatives_rejected:
@@ -799,6 +799,14 @@ requirements:
         ref: tests/access.rs::collection_waits_until_the_records_of_a_rebuilt_index_are_complete
       - kind: server-test
         ref: tests/access.rs::denials_and_content_survive_when_both_indexes_are_broken
+      - kind: server-test
+        ref: tests/access.rs::a_lost_parent_holds_collection_until_its_children_are_recorded
+      - kind: server-test
+        ref: tests/access.rs::recorded_tags_are_served_stale_after_the_access_index_is_rebuilt
+      - kind: test
+        ref: tests/access.rs::the_access_index_is_not_touched_while_the_denylist_is_in_use
+      - kind: test
+        ref: src/storage/access_index.rs::a_new_index_beside_stored_content_is_marked
       - kind: test
         ref: src/storage/access_index.rs::only_proven_corruption_is_rebuilt
       - kind: test

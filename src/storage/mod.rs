@@ -1197,23 +1197,43 @@ impl Layout {
     /// 大きさを確かめてから読むので、巨大な実体を主記憶に載せない。
     /// 記録した件数を返す。起動時（配信を始める前）に呼ぶ。
     ///
-    /// 索引を作り直した後（REQ-0105）は、記録のあるマニフェストの子も辿り、全ての
-    /// タグ索引と保存内容を読めた時に、記録が揃ったことにして回収を再開する。
+    /// 索引を作り直した後（REQ-0105）は、記録のあるマニフェストの子も辿り、記録済みの
+    /// タグの再検証状態を期限切れとして戻す。全てのタグ索引と、辿る先の内容を読めた
+    /// 時に、記録が揃ったことにして回収を再開する。揃うまでは修復の巡回のたびに呼ぶ。
     pub async fn backfill_manifest_records(&self) -> Result<usize, BlobFetchError> {
         let pending = self.access.records_pending();
         let mut complete = true;
         let mut roots = Vec::new();
+        let mut tagged = HashSet::new();
         // 1 つの上流の索引が読めなくても、他の上流の分は記録する。
         for upstream_id in self.list_upstream_ids().await? {
             match self.upstream_catalog(&upstream_id).await {
-                Ok(entries) => roots.extend(entries.into_iter().map(|entry| entry.digest)),
+                Ok(entries) => {
+                    self.clear_index_report(&upstream_id, "backfill");
+                    for entry in entries {
+                        if pending {
+                            tagged.insert(entry.digest.clone());
+                            if let Some(records) = &self.tag_state_records {
+                                records.restore_expired_tag_state(&TagStateKey {
+                                    upstream: entry.upstream_id,
+                                    repository: entry.repository,
+                                    tag: entry.tag,
+                                    digest: entry.digest.clone(),
+                                });
+                            }
+                        }
+                        roots.push(entry.digest);
+                    }
+                }
                 Err(err) => {
                     complete = false;
-                    tracing::warn!(
-                        upstream = %upstream_id,
-                        %err,
-                        "タグの記録を読めないため、この上流の分はマニフェストとして記録できません"
-                    );
+                    if self.first_index_report(&upstream_id, "backfill") {
+                        tracing::warn!(
+                            upstream = %upstream_id,
+                            %err,
+                            "タグの記録を読めないため、この上流の分はマニフェストとして記録できません"
+                        );
+                    }
                 }
             }
         }
@@ -1231,12 +1251,7 @@ impl Layout {
             if recorded_before && !pending {
                 continue;
             }
-            if pending
-                && matches!(
-                    self.inspect_manifest(&digest).await,
-                    repair::LocalManifest::DeviceError(_) | repair::LocalManifest::Unreadable(_)
-                )
-            {
+            if pending && !self.is_accounted(&digest, tagged.contains(&digest)).await {
                 complete = false;
                 continue;
             }
@@ -1258,7 +1273,11 @@ impl Layout {
         }
         if pending {
             if !complete {
-                tracing::warn!("マニフェストの記録を揃えられないため、揃うまで回収を見送ります");
+                if self.first_index_report("", "records") {
+                    tracing::warn!(
+                        "マニフェストの記録を揃えられないため、揃うまで回収を見送ります"
+                    );
+                }
             } else if let Err(err) = self.access.finish_record_rebuild() {
                 tracing::warn!(%err, "マニフェストの記録を書き出せないため、回収を見送ります");
             } else {
@@ -1266,6 +1285,21 @@ impl Layout {
             }
         }
         Ok(recorded)
+    }
+
+    /// 作り直した索引の記録を揃える上で、`digest` を数え終えたか。捨てたもの、
+    /// 読めないもの、タグ索引が指すのに無いもの（`tagged`）は、取り直せないと
+    /// 確かめられる（REQ-0099）まで数え終えない。
+    async fn is_accounted(&self, digest: &str, tagged: bool) -> bool {
+        if self.lock_missing().contains(digest) {
+            return true;
+        }
+        match self.inspect_manifest(digest).await {
+            repair::LocalManifest::Intact(_) => true,
+            repair::LocalManifest::Absent => !tagged && !self.is_discarded(digest),
+            repair::LocalManifest::Oversize => !tagged,
+            _ => false,
+        }
     }
 
     /// 保存済みのダイジェストの内容を、大きさが上限以下の時だけ読んで解釈する。

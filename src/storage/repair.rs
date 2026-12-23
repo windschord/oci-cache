@@ -495,10 +495,15 @@ impl Layout {
         };
         match std::fs::remove_file(marker) {
             Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
-                tracing::warn!(%digest, %err, "取り直しの印を消せませんでした");
+                if self.first_index_report(digest, "marker") {
+                    tracing::warn!(%digest, %err, "取り直しの印を消せませんでした");
+                }
                 false
             }
-            _ => true,
+            _ => {
+                self.clear_index_report(digest, "marker");
+                true
+            }
         }
     }
 

@@ -37,6 +37,8 @@ pub trait TagStateRecords: Send + Sync {
     /// 記録が `key.digest` のままで、かつ `still_prunable()` が真の時だけ、主記憶と
     /// 永続側から削除する。確認と削除は同じロックの中で行う。削除したかを返す。
     fn remove_tag_state_if(&self, key: &TagStateKey, still_prunable: &dyn Fn() -> bool) -> bool;
+    /// 記録が無ければ、期限切れの状態として記録する（REQ-0105）。
+    fn restore_expired_tag_state(&self, key: &TagStateKey);
 }
 
 /// ルーティングメモの記録（メモが実装する）。

@@ -395,6 +395,35 @@ impl crate::storage::TagStateRecords for TagStateRecordsHandle {
         }
         true
     }
+
+    fn restore_expired_tag_state(&self, key: &crate::storage::TagStateKey) {
+        let mut tag_state = self.tag_state.lock().unwrap();
+        let map_key = (
+            key.upstream.clone(),
+            key.repository.clone(),
+            key.tag.clone(),
+        );
+        if tag_state.contains_key(&map_key) {
+            return;
+        }
+        tag_state.insert(
+            map_key,
+            TagState {
+                digest: key.digest.clone(),
+                fetched_at: None,
+            },
+        );
+        if let Some(index) = &self.persist {
+            index.record_tag_state(&StoredTagState {
+                upstream: key.upstream.clone(),
+                repository: key.repository.clone(),
+                tag: key.tag.clone(),
+                digest: key.digest.clone(),
+                // 未来の時刻は、読み込む時に期限切れになる。
+                fetched_at_unix_ms: u64::MAX,
+            });
+        }
+    }
 }
 
 /// マニフェストのキャッシュ。
@@ -518,7 +547,8 @@ impl ManifestCache {
         }
         if let Err(err) = std::fs::remove_file(marker) {
             if err.kind() != std::io::ErrorKind::NotFound {
-                tracing::warn!(%digest, %err, "取り直しの印を消せませんでした");
+                // 知らせるのは、修復の巡回が同じ印を消そうとした時に 1 回だけ。
+                tracing::debug!(%digest, %err, "取り直しの印を消せませんでした");
             }
         }
     }

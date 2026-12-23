@@ -210,6 +210,23 @@ fn proves_corruption(err: &redb::Error) -> bool {
     }
 }
 
+/// 保存先（`root/blobs/`）に、取得途中の一時ファイル以外のものがあるか。
+fn has_stored_content(root: &Path) -> std::io::Result<bool> {
+    for algorithm in ["sha256", "sha512"] {
+        let entries = match std::fs::read_dir(root.join("blobs").join(algorithm)) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        for entry in entries {
+            if !entry?.file_name().to_string_lossy().contains(".tmp.") {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 fn remove_if_exists(path: &Path) -> std::io::Result<()> {
     match std::fs::remove_file(path) {
         Err(err) if err.kind() != ErrorKind::NotFound => Err(err),
@@ -299,12 +316,29 @@ impl AccessIndex {
     }
 
     /// [`AccessIndex::open`] と同じだが、壊れていると判定できるファイルは、1 つだけ
-    /// 退避して（`index.redb.broken`）空の索引に置き換える（REQ-0105）。
+    /// 退避して（`index.redb.broken`）空の索引に置き換える（REQ-0105）。ファイルが
+    /// 無いか空なのに保存内容がある場合も、作り直しと同じ扱いにする（運用者が手で
+    /// 消した場合など）。
     ///
     /// 置き換えは別名で作った索引の改名 1 回なので、どこで停止しても、次の起動で
     /// 開くのは壊れたままのファイル（やり直す）か、作り直し終えた索引になる。
     pub fn open_or_rebuild(path: impl AsRef<Path>) -> Result<Self, redb::Error> {
         let path = path.as_ref();
+        let new = path.with_extension("redb.new");
+        let empty = match std::fs::metadata(path) {
+            Ok(meta) => meta.is_file() && meta.len() == 0,
+            Err(err) => err.kind() == ErrorKind::NotFound,
+        };
+        if empty && has_stored_content(path.parent().unwrap_or(Path::new(".")))? {
+            tracing::warn!(
+                path = %path.display(),
+                "索引（index.redb）がありません。保存内容があるため作り直します。最後に参照した順序、ルーティングメモ、タグの再検証の時刻は引き継げません"
+            );
+            Self::create_pending(&new)?;
+            std::fs::rename(&new, path)?;
+            sync_parent(path);
+            return Self::open(path);
+        }
         let damage = match Self::open(path) {
             Err(err) if proves_corruption(&err) => err,
             opened => return opened,
@@ -315,18 +349,22 @@ impl AccessIndex {
             error = %damage,
             "索引（index.redb）が壊れています。退避して作り直します"
         );
-        let new = path.with_extension("redb.new");
-        remove_if_exists(&new)?;
-        Self::open(&new)?.set_records_pending(true)?;
+        Self::create_pending(&new)?;
         preserve(path, &broken, |from, to| std::fs::hard_link(from, to))?;
         sync_parent(path);
         std::fs::rename(&new, path)?;
         sync_parent(path);
         tracing::warn!(
             kept = %broken.display(),
-            "索引を作り直しました。使用量とマニフェストの記録は保存内容とタグの記録から作り直します。最後に参照した順序、ルーティングメモ、タグの再検証状態は失われました"
+            "索引を作り直しました。使用量とマニフェストの記録は保存内容とタグの記録から作り直します。最後に参照した順序、ルーティングメモ、タグの再検証の時刻は失われました"
         );
         Self::open(path)
+    }
+
+    /// マニフェストの記録が揃っていない印を持つ空の索引を、`path` に作る。
+    fn create_pending(path: &Path) -> Result<(), redb::Error> {
+        remove_if_exists(path)?;
+        Self::open(path)?.set_records_pending(true)
     }
 
     /// 作り直した索引で、マニフェストの記録がまだ揃っていないか。揃うまで回収
@@ -802,6 +840,25 @@ mod tests {
         index.flush().unwrap();
         drop(index);
         std::fs::read(path).unwrap()
+    }
+
+    /// REQ-0105: ファイルが無いか空でも、保存内容があれば、揃っていない印を付ける。
+    #[test]
+    fn a_new_index_beside_stored_content_is_marked() {
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = dir.path().join("blobs/sha256");
+        std::fs::create_dir_all(&blobs).unwrap();
+        std::fs::write(blobs.join("a.tmp.1.1"), b"x").unwrap();
+        assert!(!reopen(dir.path()).unwrap().records_pending());
+        std::fs::write(blobs.join("a"), b"x").unwrap();
+        for empty in [None, Some(b"")] {
+            let path = dir.path().join("index.redb");
+            std::fs::remove_file(&path).unwrap();
+            if let Some(content) = empty {
+                std::fs::write(&path, content).unwrap();
+            }
+            assert!(reopen(dir.path()).unwrap().records_pending());
+        }
     }
 
     fn reopen(dir: &std::path::Path) -> Result<AccessIndex, redb::Error> {

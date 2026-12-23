@@ -1563,8 +1563,11 @@ fn assembling_state_on_a_locked_storage_root_returns_an_error() {
 
     let second = AppState::try_new(RoutingConfig::default(), dir.path());
     match second {
-        Err(StartupError::Storage { path, .. }) => assert_eq!(path, dir.path()),
-        Err(other) => panic!("保存領域のエラーを期待した: {other}"),
+        // 拒否リストを最初に開くので、他が使っていることはここで分かる（REQ-0105）。
+        Err(StartupError::DenyList { path, .. }) => {
+            assert_eq!(path, dir.path().join("denylist.redb"));
+        }
+        Err(other) => panic!("拒否リストのエラーを期待した: {other}"),
         Ok(_) => panic!("同じ保存先を二重に開けてはならない"),
     }
 }
