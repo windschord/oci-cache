@@ -59,6 +59,15 @@ pub struct DamagedManifest {
     pub sources: Vec<ManifestSource>,
 }
 
+/// 使えないタグ索引（[`Layout::faulty_tag_indexes`]）。
+pub(crate) struct FaultyIndexes {
+    /// 読み取れないか解析できない索引がある上流。上流の一覧そのものを読めない時は
+    /// 空文字列を 1 つ持つ。
+    pub upstream_ids: BTreeSet<String>,
+    /// そのうち、解析できないものの数。
+    pub broken: usize,
+}
+
 /// 保存されているマニフェストを読んだ結果。
 pub(crate) enum LocalManifest {
     /// 保存されていない。
@@ -188,24 +197,30 @@ impl Layout {
             .insert((upstream_id.to_string(), state))
     }
 
-    /// 使えないタグ索引がある上流の数を、（読み取れない, 解析できない）で返す。
-    pub(crate) async fn faulty_tag_indexes(&self) -> (usize, usize) {
-        let Ok(upstream_ids) = self.list_upstream_ids().await else {
-            return (1, 0);
+    /// 使えないタグ索引がある上流を返す。
+    pub(crate) async fn faulty_tag_indexes(&self) -> FaultyIndexes {
+        let mut faulty = FaultyIndexes {
+            upstream_ids: BTreeSet::new(),
+            broken: 0,
         };
-        let (mut unreadable, mut broken) = (0, 0);
+        let Ok(upstream_ids) = self.list_upstream_ids().await else {
+            faulty.upstream_ids.insert(String::new());
+            return faulty;
+        };
         for upstream_id in upstream_ids {
             let _guard = self.tag_write_lock.lock().await;
-            match self.tag_index(&upstream_id) {
-                Ok(index) => match index.damage().await {
-                    Ok(None) => {}
-                    Ok(Some(_)) => broken += 1,
-                    Err(_) => unreadable += 1,
-                },
-                Err(_) => unreadable += 1,
+            let damage = match self.tag_index(&upstream_id) {
+                Ok(index) => index.damage().await.map(|damage| damage.is_some()),
+                Err(_) => Err(std::io::ErrorKind::Other.into()),
+            };
+            match damage {
+                Ok(false) => continue,
+                Ok(true) => faulty.broken += 1,
+                Err(_) => {}
             }
+            faulty.upstream_ids.insert(upstream_id);
         }
-        (unreadable, broken)
+        faulty
     }
 
     /// タグの記録と `denied`（拒否リストのダイジェスト）から辿れるマニフェストを
@@ -398,6 +413,8 @@ impl Layout {
             return false;
         };
         let reason = "保存名と内容が一致しません";
+        // 取り直すまで回収を見送るために覚える（印を書けない場合にも効く）。
+        self.lock_damaged().insert(digest.to_string());
         // 取り直す前に停止しても次の起動で分かるように、先に印を残す。印が無いと、
         // 捨てた子のマニフェストは、取得していないものと区別できない。
         if let Some(marker) = self.damage_marker(digest) {
@@ -433,7 +450,19 @@ impl Layout {
         self.damage_marker(digest).is_some_and(|path| path.exists())
     }
 
+    /// 壊れていて捨てた内容で、まだ取り直せていないか。
+    pub(crate) fn is_damaged(&self, digest: &str) -> bool {
+        self.lock_damaged().contains(digest) || self.has_damage_marker(digest)
+    }
+
+    fn lock_damaged(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
+        self.damaged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     pub(crate) fn clear_damage_marker(&self, digest: &str) {
+        self.lock_damaged().remove(digest);
         let Some(marker) = self.damage_marker(digest) else {
             return;
         };
@@ -496,8 +525,9 @@ impl Layout {
     /// 上流にも無いと繰り返し答えられたマニフェストを指すタグの記録を消す。指す先が
     /// `digest` のままで、実体が無く、`denied` が偽の時だけ消して `true`。これらは
     /// タグ索引の排他の中で確かめる（確かめてから消すまでの間に、内容が保存されたり
-    /// 拒否が登録されたりした記録を消さない）。読み書きの失敗は `Err`（呼び出し側は
-    /// 後でやり直す）。
+    /// 拒否が登録されたりした記録を消さない）。消している間に内容が保存された時は、
+    /// 記録を戻して `false`（戻せなかった場合も `false` で、ログに残す。次の要求で
+    /// 記録し直す）。読み書きの失敗は `Err`（呼び出し側は後でやり直す）。
     pub async fn forget_tag_if(
         &self,
         source: &ManifestSource,

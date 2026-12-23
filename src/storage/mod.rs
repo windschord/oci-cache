@@ -97,6 +97,9 @@ pub struct Layout {
     max_manifest_bytes: u64,
     /// 上流に繰り返し無いと答えられたマニフェスト（主記憶のみ。[`Layout::mark_missing`]）。
     known_missing: std::sync::Mutex<HashSet<String>>,
+    /// 壊れていて捨て、まだ取り直せていないマニフェスト（主記憶。印のファイルと併せて
+    /// [`Layout::is_damaged`] が見る）。
+    damaged: std::sync::Mutex<HashSet<String>>,
     /// 読み取りを失敗させる差し込み口（テスト用）。
     read_fault: Option<ReadFault>,
     remove_fault: Option<ReadFault>,
@@ -151,6 +154,7 @@ impl Layout {
             prune_hook: None,
             max_manifest_bytes: crate::cache::DEFAULT_MAX_MANIFEST_BYTES,
             known_missing: Default::default(),
+            damaged: Default::default(),
             read_fault: None,
             remove_fault: None,
             index_reports: Default::default(),
@@ -1318,17 +1322,25 @@ impl Layout {
                 .referenced_digests(&digest, direct.contains(&digest))
                 .await;
             // タグが直接指すマニフェストが無い場合も、辿れない（子が無いのは普通）。
+            // 壊れていて捨てた子は、取り直すまで何を参照しているか分からないので、
+            // 同じく辿れないものとする（取得していない子とは区別する）。
             // 上流に繰り返し無いと答えられたマニフェストは、参照を持たないものとする。
             // そのマニフェストだけが指す層は回収されうるが、戻れば取得し直せる。
             // 保存し直されたものは、その印を外す。
-            let known_missing = if referenced.missing {
+            let discarded = self.is_damaged(&digest)
+                && match self.blobs.blob_path(&digest) {
+                    Ok(path) => !tokio::fs::try_exists(&path).await.unwrap_or(true),
+                    Err(_) => false,
+                };
+            let missing = referenced.missing || discarded;
+            let known_missing = if missing {
                 self.lock_missing().contains(&digest)
             } else {
                 self.lock_missing().remove(&digest);
                 false
             };
             if referenced.unreadable
-                || (referenced.missing && !known_missing && direct.contains(&digest))
+                || (missing && !known_missing && (discarded || direct.contains(&digest)))
             {
                 live.unreadable.push(digest.clone());
             }

@@ -170,6 +170,9 @@ struct ListedEntry {
     /// REQ-0102: この拒否のために必要で、まだ取得できていないマニフェスト。
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pending_manifests: Vec<String>,
+    /// REQ-0101: 読めないタグの記録があり、導出し切れていない。
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    unreadable_tag_records: bool,
 }
 
 async fn list_denylist(State(admin): State<Arc<AdminState>>) -> Response {
@@ -180,6 +183,8 @@ async fn list_denylist(State(admin): State<Arc<AdminState>>) -> Response {
         .into_iter()
         .map(|entry| ListedEntry {
             pending_manifests: admin.app.repairs.pending_of(&entry),
+            unreadable_tag_records: entry.kind != DenyKind::Digest
+                && admin.app.repairs.has_unreadable_records(),
             entry,
         })
         .collect();
@@ -260,7 +265,7 @@ impl AddError {
                 let shown = records.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
                 tracing::error!(records = %records.join(", "), "タグの拒否で導出し切れないものがあります");
                 registered_error_json(&format!(
-                    "タグの拒否は登録しました。ただし内容を読めないものがあり（{shown}、計 {} 件）、別の名前とダイジェストでの取得を止め切れていない可能性があります。正しく保存されていても解析できない内容や大きさの上限を超える内容は、未完了のままになります。止めたいダイジェストを直接登録してください",
+                    "タグの拒否は登録しました。ただし内容を読めないものがあり（{shown}、計 {} 件）、別の名前とダイジェストでの取得を止め切れていない可能性があります。正しく保存されていても解析できない内容は、未完了のままになります（大きさの上限を超える内容は、上限を上げて起動し直せば解消します）。止めたいダイジェストを直接登録してください",
                     records.len()
                 ))
             }
@@ -273,7 +278,7 @@ impl AddError {
                 tracing::error!(tags = %tags.join(", "), "リポジトリの拒否で導出し切れないタグがあります");
                 registered_error_json(
                     &format!(
-                        "リポジトリの拒否は登録しました。ただし内容を読めないものがあり（{shown}、計 {} 件）、別の名前とダイジェストでの取得を止め切れていない可能性があります。正しく保存されていても解析できない内容や大きさの上限を超える内容は、未完了のままになります。止めたいダイジェストを直接登録してください",
+                        "リポジトリの拒否は登録しました。ただし内容を読めないものがあり（{shown}、計 {} 件）、別の名前とダイジェストでの取得を止め切れていない可能性があります。正しく保存されていても解析できない内容は、未完了のままになります（大きさの上限を超える内容は、上限を上げて起動し直せば解消します）。止めたいダイジェストを直接登録してください",
                         tags.len()
                     ),
                 )

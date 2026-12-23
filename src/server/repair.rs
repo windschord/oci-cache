@@ -23,7 +23,7 @@
 //! 期限（REQ-0090）、大きさの上限（REQ-0087）、ダイジェストの照合がそのまま効く。
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -140,6 +140,9 @@ struct Absence {
     logged: Option<Answer>,
 }
 
+/// 登録の番号と、その登録の未完了のマニフェスト。
+type PendingOf = (u64, Vec<String>);
+
 #[derive(Default)]
 pub(crate) struct Repairs {
     /// 起動時に捨てた（または無かった、読めなかった）マニフェストと、その取得元。
@@ -150,8 +153,11 @@ pub(crate) struct Repairs {
     /// 取得元ごとの一時的な失敗の回数（次に試す取得元を選ぶ）。
     source_failures: Mutex<BTreeMap<SourceKey, u32>>,
     absent: Mutex<BTreeMap<String, Absence>>,
-    /// 拒否ごとの、まだ取得できていないマニフェスト（一覧の表示に使う）。
-    pending: Mutex<BTreeMap<(&'static str, String), Vec<String>>>,
+    /// 拒否ごとの、登録の番号と、まだ取得できていないマニフェスト（一覧の表示に使う）。
+    pending: Mutex<BTreeMap<(&'static str, String), PendingOf>>,
+    /// 最後の巡回か登録で、読めないタグの記録があった。どの拒否の対象を指すかは
+    /// 分からないので、全てのタグとリポジトリの拒否が未完了になる。
+    unreadable_records: AtomicBool,
     /// 同じ知らせを巡回のたびに繰り返さないための記録。
     reported: Mutex<HashSet<String>>,
     /// 取得できないと答えられたものを次に試すまでの時間（`None` は既定）。
@@ -162,8 +168,8 @@ pub(crate) struct Repairs {
     registration_wait: Mutex<Option<Duration>>,
     /// 直前の登録の待ちが時間切れになり、その後の巡回がまだ終わっていない。
     upstream_slow: AtomicBool,
-    /// 使えないタグの記録がある上流の数。0 でなければ裏でやり直す。
-    faulty_indexes: AtomicUsize,
+    /// 使えないタグの記録がある上流。空でなければ裏でやり直す。
+    faulty_indexes: Mutex<BTreeSet<String>>,
     /// 巡回は同時に 1 つだけ。
     pass: tokio::sync::Mutex<()>,
     wake: Notify,
@@ -205,8 +211,17 @@ impl Repairs {
         );
     }
 
-    pub(crate) fn set_faulty_indexes(&self, count: usize) {
-        self.faulty_indexes.store(count, Ordering::Relaxed);
+    pub(crate) fn set_faulty_indexes(&self, upstream_ids: BTreeSet<String>) {
+        *self.faulty_indexes.lock().unwrap() = upstream_ids;
+    }
+
+    fn set_unreadable_records(&self, unreadable: bool) {
+        self.unreadable_records.store(unreadable, Ordering::Relaxed);
+    }
+
+    /// 最後の巡回か登録で、読めないタグの記録があったか。
+    pub(crate) fn has_unreadable_records(&self) -> bool {
+        self.unreadable_records.load(Ordering::Relaxed)
     }
 
     pub(crate) fn wake(&self) {
@@ -239,10 +254,12 @@ impl Repairs {
     ) -> usize {
         uncommitted.extend(missing.keys().cloned());
         let count = uncommitted.len();
-        self.pending
-            .lock()
-            .unwrap()
-            .insert(pending_key(entry), uncommitted.into_iter().collect());
+        let mut pending = self.pending.lock().unwrap();
+        let slot = pending.entry(pending_key(entry)).or_default();
+        // 前の登録のための集計で、登録し直した分を上書きしない。
+        if slot.0 <= entry.generation {
+            *slot = (entry.generation, uncommitted.into_iter().collect());
+        }
         count
     }
 
@@ -254,7 +271,8 @@ impl Repairs {
             .lock()
             .unwrap()
             .get(&pending_key(entry))
-            .cloned()
+            .filter(|(generation, _)| *generation == entry.generation)
+            .map(|(_, manifests)| manifests.clone())
             .unwrap_or_default()
     }
 
@@ -357,7 +375,8 @@ fn uncommitted(state: &AppState, entry: &DenyEntry, walk: &Walk) -> BTreeSet<Str
 /// この拒否の未完了（未取得と、拒否に加え終えていないもの）を数え直して覚える。
 /// 件数と、未取得のダイジェストを返す。
 async fn refresh_pending(state: &AppState, entry: &DenyEntry) -> (usize, BTreeSet<String>) {
-    let (recorded, _) = state.layout().recorded_roots().await;
+    let (recorded, unreadable) = state.layout().recorded_roots().await;
+    state.repairs.set_unreadable_records(!unreadable.is_empty());
     let roots = roots_for(entry, &recorded);
     let walk = if roots.is_empty() {
         Walk::default()
@@ -388,6 +407,9 @@ pub(crate) async fn derive_denials(state: &Arc<AppState>) -> Derivation {
     }
     // タグの記録は、拒否の数によらず一度だけ読む。
     let (recorded, unreadable_records) = state.layout().recorded_roots().await;
+    state
+        .repairs
+        .set_unreadable_records(!unreadable_records.is_empty());
     for record in &unreadable_records {
         if state.repairs.first_time(record.label()) {
             tracing::error!(record = %record.label(), error = %record.error, "タグの記録を読めません。拒否した内容は、別の名前での取得を止め切れていない可能性があります");
@@ -433,6 +455,7 @@ pub(crate) async fn derive_denials(state: &Arc<AppState>) -> Derivation {
         }
         let missing = unobtained(&entry, &walk);
         merge_targets(&mut derived.targets, missing.clone());
+        let manifests = walk.contents.manifests.clone();
         let contents = TagContents {
             manifests: walk.contents.manifests.clone(),
             blobs: walk.contents.blobs.clone(),
@@ -458,6 +481,11 @@ pub(crate) async fn derive_denials(state: &Arc<AppState>) -> Derivation {
         if let Err(err) = extended {
             derived.failed.get_or_insert(err);
         }
+        derived.held.extend(
+            manifests
+                .into_iter()
+                .filter(|digest| !state.deny().has_source(digest, &entry.value)),
+        );
     }
     derived.unreadable_records = !unreadable_records.is_empty();
     derived
@@ -468,6 +496,9 @@ pub(crate) async fn derive_denials(state: &Arc<AppState>) -> Derivation {
 pub(crate) struct Derivation {
     /// 取り直すか読み直すマニフェストと、その取得元。
     targets: BTreeMap<String, Vec<ManifestSource>>,
+    /// 拒否の対象から辿れるのに、拒否への追加を終えていないマニフェスト。共有の
+    /// 保存先へ入れると別の名前で返るので、追加できるまで取り直さない（REQ-0101）。
+    held: BTreeSet<String>,
     /// 読めないタグの記録があった。
     unreadable_records: bool,
     /// 拒否リストへ書けなかった最初の誤り。
@@ -688,21 +719,20 @@ fn deferred(state: &AppState) -> HashSet<String> {
 /// 読めなかったタグの記録が読めるようになっていれば、起動時の検査をやり直す。
 /// 使えない記録がまだあれば `false`。
 async fn retry_tag_indexes(state: &Arc<AppState>) -> bool {
-    let before = state.repairs.faulty_indexes.load(Ordering::Relaxed);
-    if before == 0 {
+    let before = state.repairs.faulty_indexes.lock().unwrap().clone();
+    if before.is_empty() {
         return true;
     }
     // 解析できないもの（作り直しに失敗した分を含む）は、作り直しをやり直す。
-    let (_, broken) = state.layout().faulty_tag_indexes().await;
-    let rebuilt = if broken > 0 {
+    let rebuilt = if state.layout().faulty_tag_indexes().await.broken > 0 {
         state.layout().rebuild_broken_tag_indexes().await
     } else {
         0
     };
-    let (unreadable, broken) = state.layout().faulty_tag_indexes().await;
-    let now = unreadable + broken;
-    // 使える記録が増えていなければ、検査はやり直さない（同じ内容を何度も知らせる）。
-    if rebuilt == 0 && now >= before {
+    let now = state.layout().faulty_tag_indexes().await.upstream_ids;
+    // 使えるようになった記録が無ければ、検査はやり直さない（同じ内容を何度も
+    // 知らせる）。数ではなく上流で比べる（1 つ直って別の 1 つが壊れることがある）。
+    if rebuilt == 0 && before.is_subset(&now) {
         state.repairs.set_faulty_indexes(now);
         return false;
     }
@@ -711,7 +741,7 @@ async fn retry_tag_indexes(state: &Arc<AppState>) -> bool {
     if let Err(err) = state.backfill_manifest_records().await {
         tracing::warn!(%err, "保存済みのマニフェストを記録できませんでした");
     }
-    state.repairs.faulty_indexes.load(Ordering::Relaxed) == 0
+    state.repairs.faulty_indexes.lock().unwrap().is_empty()
 }
 
 /// 修復と導出を 1 回巡回する。`restored` は、間を置かない巡回の中ですでに修復
@@ -753,6 +783,10 @@ async fn pass(state: &Arc<AppState>, restored: &HashSet<String>) -> RepairReport
         .lock()
         .unwrap()
         .retain(|key, _| targets.contains_key(&key.0));
+    // 拒否への追加が済むまで保留する（状態は残し、後の巡回でやり直す）。
+    let before = targets.len();
+    targets.retain(|digest, _| !derived.held.contains(digest));
+    report.waiting += before - targets.len();
     let (batch, held) = select_batch(
         targets,
         &skip,
@@ -888,6 +922,9 @@ async fn note_answers(
                 return false;
             }
         }
+        // 捨てた内容を取り直せる上流が 1 つも無い場合も、同じ回数と時間で確かめる
+        // （回収を止め続けないように）。
+        let no_source = settled && attempt.answers.is_empty() && state.layout().is_damaged(digest);
         let absence = absent.entry(digest.to_string()).or_insert_with(|| Absence {
             next_at: None,
             definite: Streak::starting(now),
@@ -910,12 +947,14 @@ async fn note_answers(
         }
         if settled {
             absence.next_at = Some(now + interval);
-            if let Some((_, answer)) = attempt.answers.last() {
+            if no_source || !attempt.answers.is_empty() {
                 if absence.definite.count == 0 {
                     absence.definite.since = now;
                 }
                 absence.definite.count += 1;
                 confirmed = absence.definite.confirmed(now);
+            }
+            if let Some((_, answer)) = attempt.answers.last() {
                 if absence.logged != Some(*answer) {
                     absence.logged = Some(*answer);
                     tracing::error!(
@@ -990,6 +1029,10 @@ async fn forget_tags(
 pub(crate) async fn settle(state: &Arc<AppState>, entry: &DenyEntry) -> usize {
     let (count, missing) = refresh_pending(state, entry).await;
     if count == 0 {
+        // 読めないタグの記録があれば、裏でやり直させる。
+        if state.repairs.has_unreadable_records() {
+            state.repairs.wake();
+        }
         return 0;
     }
     // 登録し直しは、取得できなかったものをすぐにもう一度試す操作でもある。
@@ -1135,6 +1178,28 @@ mod tests {
         let report = run_pass(state.clone(), HashSet::new()).await;
         assert_eq!(report.fetched, [digest]);
         assert!(state.repairs.first_time("derive".to_string()));
+    }
+
+    /// REQ-0102: 前の登録のための集計は、新しい登録の未完了を上書きしない。
+    #[test]
+    fn a_former_registration_does_not_overwrite_pending_state() {
+        let entry = |generation| DenyEntry {
+            kind: DenyKind::Repository,
+            value: "library/a".to_string(),
+            reason: String::new(),
+            registered_at: 0,
+            manual: true,
+            sources: Vec::new(),
+            include_layers: true,
+            generation,
+        };
+        let (old, new) = (entry(1), entry(2));
+        let repairs = Repairs::default();
+        let pending = BTreeSet::from(["sha256:a".to_string()]);
+        repairs.set_pending(&new, &BTreeMap::new(), pending);
+        repairs.set_pending(&old, &BTreeMap::new(), BTreeSet::new());
+        assert_eq!(repairs.pending_of(&new), ["sha256:a"]);
+        assert!(repairs.pending_of(&old).is_empty());
     }
 
     /// REQ-0099: 1 回の巡回の上限は、上流ごとに分け合う。

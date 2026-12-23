@@ -84,6 +84,12 @@ function renderRow(entry, derivedCount) {
       pending.textContent = `未完了のマニフェスト ${entry.pending_manifests.length} 件（止め切れていない可能性があります）`;
       target.append(document.createElement("br"), pending);
     }
+    // REQ-0101: 読めないタグの記録がある間は、導出し切れていない。
+    if (entry.unreadable_tag_records) {
+      const unreadable = document.createElement("small");
+      unreadable.textContent = "読めないタグの記録があります（止め切れていない可能性があります）";
+      target.append(document.createElement("br"), unreadable);
+    }
   }
   tr.append(
     cell(KIND_LABELS[entry.kind] || entry.kind),

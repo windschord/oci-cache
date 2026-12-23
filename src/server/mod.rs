@@ -239,8 +239,8 @@ impl AppState {
     /// 配信を始める前に、[`AppState::backfill_manifest_records`] より先に呼ぶ。
     pub async fn repair_storage(&self) {
         self.layout.rebuild_broken_tag_indexes().await;
-        let (unreadable, broken) = self.layout.faulty_tag_indexes().await;
-        self.repairs.set_faulty_indexes(unreadable + broken);
+        let faulty = self.layout.faulty_tag_indexes().await;
+        self.repairs.set_faulty_indexes(faulty.upstream_ids);
         let denied: Vec<String> = self
             .deny
             .list()
