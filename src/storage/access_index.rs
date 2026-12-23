@@ -15,13 +15,17 @@
 //! も保持する。これらも同じ方式で、記録は呼び出し側の主記憶に持ち、変更だけを
 //! ここへ積んで [`AccessIndex::flush`] が同じ書き込みで永続化する（応答の経路で
 //! redb の書き込みを待たない）。負のキャッシュ（REQ-0004）と統計は保持しない。
+//!
+//! 壊れたファイルは、起動時に [`AccessIndex::open_or_rebuild`] が作り直す
+//! （REQ-0105）。
 
 use std::collections::{HashMap, HashSet};
+use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 
-use redb::{CompactionMode, Database, ReadableDatabase, ReadableTable, TableDefinition};
+use redb::{Builder, CompactionMode, Database, ReadableDatabase, ReadableTable, TableDefinition};
 
 const SIZE_TABLE: TableDefinition<&str, u64> = TableDefinition::new("blob_size");
 const ACCESS_TABLE: TableDefinition<&str, u64> = TableDefinition::new("blob_last_access");
@@ -30,6 +34,8 @@ const ROUTING_TABLE: TableDefinition<&str, &str> = TableDefinition::new("routing
 /// ルーティングメモを記録した時の設定順序の指紋など、単独の値。
 const META_TABLE: TableDefinition<&str, &str> = TableDefinition::new("meta");
 const ROUTING_FINGERPRINT_KEY: &str = "routing_order_fingerprint";
+/// 作り直した索引で、マニフェストの記録がまだ揃っていない印（REQ-0105）。値は使わない。
+const RECORDS_PENDING_KEY: &str = "manifest_records_pending";
 /// タグの再検証状態（REQ-0080）。`上流 NUL リポジトリ NUL タグ` → (ダイジェスト, 最終再検証の UNIX 時刻（ミリ秒）)。
 ///
 /// 秒で保存していた旧形式の表（`tag_state`）とは名前を分けてある。同じ名前で
@@ -180,13 +186,67 @@ pub struct AccessIndex {
     /// `flush` 同士を直列にする。スナップショットの取得と書き込みの間に別の
     /// `flush` が割り込むと、古い内容が新しい内容を上書きして永続化される。
     flush_lock: Mutex<()>,
+    /// [`RECORDS_PENDING_KEY`] があるか。
+    records_pending: AtomicBool,
     /// 書き出しを失敗させる（テスト用）。
     fail_flush: AtomicBool,
 }
 
+/// 索引ファイルが壊れていると言える誤りか（REQ-0105）。それ以外（別のプロセスが
+/// 使っている、権限や空き容量、装置の誤り、形式の版の違い、表の型の違い）は、
+/// 作り直すと健全な記録を失うので、起動を中止する。
+fn proves_corruption(err: &redb::Error) -> bool {
+    match err {
+        // 版の番号は、新しい形式なのか破損なのかを区別できない。
+        redb::Error::Corrupted(message) => !message.starts_with("Expected file format version"),
+        // 先頭の識別子の不一致と、内容の指す位置より短いファイル。どちらも redb と
+        // 標準ライブラリが作る種類で、OS の誤り（装置・権限・空き容量など）は
+        // この種類にならない。
+        redb::Error::Io(err) => matches!(
+            err.kind(),
+            ErrorKind::InvalidData | ErrorKind::UnexpectedEof
+        ),
+        _ => false,
+    }
+}
+
+fn remove_if_exists(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(err) if err.kind() != ErrorKind::NotFound => Err(err),
+        _ => Ok(()),
+    }
+}
+
+/// `from` を残したまま、同じ内容を `to`（前のものは置き換える）にも置く。
+/// ハードリンクを作れないファイルシステムでは、写して同期する。
+fn preserve(
+    from: &Path,
+    to: &Path,
+    link: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    remove_if_exists(to)?;
+    if link(from, to).is_ok() {
+        return Ok(());
+    }
+    std::fs::copy(from, to)?;
+    std::fs::File::open(to)?.sync_all()
+}
+
+/// 失敗しても置き換えは済んでいるので、警告にとどめる。
+fn sync_parent(path: &Path) {
+    let Some(dir) = path.parent() else { return };
+    if let Err(err) = std::fs::File::open(dir).and_then(|dir| dir.sync_all()) {
+        tracing::warn!(%err, "保存先の同期に失敗しました");
+    }
+}
+
 impl AccessIndex {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, redb::Error> {
-        let db = Database::create(path)?;
+        // 開く時に全体の検査値を確かめる。確かめないと、壊れた内容を読んだ時に
+        // redb が異常終了し、壊れたと判定できない（REQ-0105）。
+        let db = Builder::new()
+            .set_check_integrity_on_open(true)
+            .create(path)?;
         let mut state = State::default();
         let mut max_seq = 0u64;
         let write_txn = db.begin_write()?;
@@ -222,6 +282,10 @@ impl AccessIndex {
             state.manifests.insert(key.value().to_string());
         }
         drop(manifests);
+        let records_pending = read_txn
+            .open_table(META_TABLE)?
+            .get(RECORDS_PENDING_KEY)?
+            .is_some();
         drop(read_txn);
 
         Ok(Self {
@@ -229,8 +293,71 @@ impl AccessIndex {
             state: Mutex::new(state),
             next_seq: AtomicU64::new(max_seq + 1),
             flush_lock: Mutex::new(()),
+            records_pending: AtomicBool::new(records_pending),
             fail_flush: AtomicBool::new(false),
         })
+    }
+
+    /// [`AccessIndex::open`] と同じだが、壊れていると判定できるファイルは、1 つだけ
+    /// 退避して（`index.redb.broken`）空の索引に置き換える（REQ-0105）。
+    ///
+    /// 置き換えは別名で作った索引の改名 1 回なので、どこで停止しても、次の起動で
+    /// 開くのは壊れたままのファイル（やり直す）か、作り直し終えた索引になる。
+    pub fn open_or_rebuild(path: impl AsRef<Path>) -> Result<Self, redb::Error> {
+        let path = path.as_ref();
+        let damage = match Self::open(path) {
+            Err(err) if proves_corruption(&err) => err,
+            opened => return opened,
+        };
+        let broken = path.with_extension("redb.broken");
+        tracing::error!(
+            path = %path.display(),
+            error = %damage,
+            "索引（index.redb）が壊れています。退避して作り直します"
+        );
+        let new = path.with_extension("redb.new");
+        remove_if_exists(&new)?;
+        Self::open(&new)?.set_records_pending(true)?;
+        preserve(path, &broken, |from, to| std::fs::hard_link(from, to))?;
+        sync_parent(path);
+        std::fs::rename(&new, path)?;
+        sync_parent(path);
+        tracing::warn!(
+            kept = %broken.display(),
+            "索引を作り直しました。使用量とマニフェストの記録は保存内容とタグの記録から作り直します。最後に参照した順序、ルーティングメモ、タグの再検証状態は失われました"
+        );
+        Self::open(path)
+    }
+
+    /// 作り直した索引で、マニフェストの記録がまだ揃っていないか。揃うまで回収
+    /// しない（記録の無い子が参照する層を、参照が無いと取り違える）。
+    pub fn records_pending(&self) -> bool {
+        self.records_pending.load(Ordering::SeqCst)
+    }
+
+    /// マニフェストの記録を書き出してから、揃っていない印を消す。
+    pub fn finish_record_rebuild(&self) -> Result<(), redb::Error> {
+        self.flush()?;
+        self.set_records_pending(false)
+    }
+
+    fn set_records_pending(&self, pending: bool) -> Result<(), redb::Error> {
+        let db = self
+            .db
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let write_txn = db.begin_write()?;
+        {
+            let mut meta = write_txn.open_table(META_TABLE)?;
+            if pending {
+                meta.insert(RECORDS_PENDING_KEY, "")?;
+            } else {
+                meta.remove(RECORDS_PENDING_KEY)?;
+            }
+        }
+        write_txn.commit()?;
+        self.records_pending.store(pending, Ordering::SeqCst);
+        Ok(())
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -614,5 +741,138 @@ impl AccessIndex {
         // ファイルに呼ぶので、ページの中の空きは以降の挿入で埋まればよい。
         db.compact(CompactionMode::Balanced)
             .map_err(redb::Error::from)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Error as IoError, ErrorKind};
+
+    use super::{preserve, proves_corruption, AccessIndex};
+
+    /// REQ-0105: 作り直すのは、壊れていると言える誤りだけ。
+    #[test]
+    fn only_proven_corruption_is_rebuilt() {
+        let io = |kind| redb::Error::Io(IoError::from(kind));
+        for corrupt in [
+            redb::Error::Corrupted("Primary is corrupted despite 2-phase commit".to_string()),
+            io(ErrorKind::InvalidData),
+            io(ErrorKind::UnexpectedEof),
+        ] {
+            assert!(proves_corruption(&corrupt), "{corrupt}");
+        }
+        // EACCES / EIO / ENOSPC / EROFS
+        let os = [13, 5, 28, 30].map(|code| redb::Error::Io(IoError::from_raw_os_error(code)));
+        for kept in os.into_iter().chain([
+            redb::Error::Corrupted("Expected file format version <= 3, found 4".to_string()),
+            redb::Error::DatabaseAlreadyOpen,
+            redb::Error::UpgradeRequired(2),
+            redb::Error::LockProtocolMismatch,
+            redb::Error::RepairAborted,
+            redb::Error::PreviousIo,
+            redb::Error::TableIsMultimap("blob_size".to_string()),
+            io(ErrorKind::PermissionDenied),
+            io(ErrorKind::StorageFull),
+            io(ErrorKind::Other),
+        ]) {
+            assert!(!proves_corruption(&kept), "{kept}");
+        }
+    }
+
+    /// REQ-0105: ハードリンクを作れない時は、写して残す。前の退避先は置き換える。
+    #[test]
+    fn preserving_falls_back_to_a_copy_when_links_are_unsupported() {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (dir.path().join("index.redb"), dir.path().join("broken"));
+        std::fs::write(&from, b"new").unwrap();
+        std::fs::write(&to, b"former").unwrap();
+        preserve(&from, &to, |_, _| {
+            Err(IoError::from(ErrorKind::Unsupported))
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"new");
+    }
+
+    /// 記録を持つ索引を作って、閉じたファイルの内容を返す。
+    fn closed_index(path: &std::path::Path) -> Vec<u8> {
+        let index = AccessIndex::open(path).unwrap();
+        for i in 0..200 {
+            index.touch(&format!("sha256:{i:064}"), 1);
+        }
+        index.flush().unwrap();
+        drop(index);
+        std::fs::read(path).unwrap()
+    }
+
+    fn reopen(dir: &std::path::Path) -> Result<AccessIndex, redb::Error> {
+        AccessIndex::open_or_rebuild(dir.join("index.redb"))
+    }
+
+    /// REQ-0105: 切り詰め、先頭の上書き、途中のページの上書きは、退避して作り直す。
+    /// 前の起動の作りかけがあっても作り直せる。
+    #[test]
+    fn damaged_files_are_set_aside_and_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.redb");
+        let good = closed_index(&path);
+        let mut zeroed = good.clone();
+        for page in zeroed.chunks_mut(4096).skip(1) {
+            page.fill(0);
+        }
+        for damaged in [
+            good[..100].to_vec(),
+            good[..good.len() / 2].to_vec(),
+            vec![b'x'; 5000],
+            zeroed,
+        ] {
+            std::fs::write(&path, &damaged).unwrap();
+            std::fs::write(dir.path().join("index.redb.new"), b"half").unwrap();
+            let index = reopen(dir.path()).unwrap();
+            assert!(index.records_pending() && index.total_size() == 0);
+            let kept = std::fs::read(dir.path().join("index.redb.broken")).unwrap();
+            assert_eq!(kept, damaged);
+            assert!(!dir.path().join("index.redb.new").exists());
+            drop(index);
+            // 揃っていない印は、起動し直しても残る。
+            let index = reopen(dir.path()).unwrap();
+            assert!(index.records_pending());
+            index.finish_record_rebuild().unwrap();
+            drop(index);
+            assert!(!reopen(dir.path()).unwrap().records_pending());
+        }
+    }
+
+    /// REQ-0105: 使用中、新しい版の形式、開けないパス、異常終了の後は、作り直さない。
+    #[test]
+    fn healthy_or_unknown_files_are_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.redb");
+        let good = closed_index(&path);
+        let broken = dir.path().join("index.redb.broken");
+
+        let held = AccessIndex::open(&path).unwrap();
+        assert!(matches!(
+            reopen(dir.path()),
+            Err(redb::Error::DatabaseAlreadyOpen)
+        ));
+        // 開いたままの写しは、異常終了の後と同じ状態になる。redb が自分で直す。
+        held.touch("sha256:unflushed", 1);
+        let crashed = std::fs::read(&path).unwrap();
+        drop(held);
+        std::fs::write(&path, &crashed).unwrap();
+        assert_eq!(reopen(dir.path()).unwrap().total_size(), 200);
+
+        // 2 つの commit slot の版の番号を、新しい版にする。
+        let mut newer = good;
+        newer[64] = 4;
+        newer[192] = 4;
+        std::fs::write(&path, &newer).unwrap();
+        assert!(reopen(dir.path()).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), newer);
+
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(reopen(dir.path()).is_err());
+        assert!(path.is_dir() && !broken.exists());
     }
 }

@@ -120,6 +120,7 @@ async fn run(config: Config) -> std::io::Result<()> {
                 .map_or(0, |admin| admin.max_connections),
     );
     let state = AppState::from_config(&config).map_err(std::io::Error::other)?;
+    // 壊れた索引（`index.redb`）は、上の組み立てで作り直し済み（REQ-0105）。
     // REQ-0098 / REQ-0099: 壊れた保存内容を、配信を始める前に退け、捨てる。
     state.repair_storage().await;
     // REQ-0088: この版より前に保存された内容を、マニフェストとして記録する。

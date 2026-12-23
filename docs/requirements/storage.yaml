@@ -771,3 +771,39 @@ requirements:
         ref: tests/access.rs::a_rebuild_that_keeps_failing_is_logged_once
       - kind: server-test
         ref: tests/access.rs::a_discard_that_keeps_failing_is_logged_once
+
+  - id: REQ-0105
+    title: 壊れた索引ファイルの作り直し
+    statement: 起動時に索引ファイル（index.redb）が壊れていると判定できる場合、システムは壊れたファイルを 1 つだけ退避して作り直し、使用量・マニフェストの記録・拒否の導出を保存内容とタグの記録から作り直して、起動を続けなければならない。マニフェストの記録が揃うまで、回収してはならない。壊れていると判定できない場合（別のプロセスが使っている、権限や空き容量の不足、装置の誤り、ファイル形式の版の違いを含む）は、作り直さずに起動を中止しなければならない
+    type: functional
+    status: active
+    priority: must
+    stories: [US-010]
+    depends_on: [REQ-0025, REQ-0088, REQ-0093, REQ-0100]
+    terms: [マニフェスト]
+    tags: [storage]
+    rationale:
+      why: 壊れた索引が残ると起動できず、運用者が消すまで直らない。一方、健全な索引を作り直すと記録を失うので、壊れた証拠がある場合に限る。開く時に全体の検査値を確かめ、壊れた内容を後から読んで異常終了しないようにする。記録の無い子が参照する層を、参照が無いと取り違えないように、記録が揃うまで回収しない。拒否リスト（denylist.redb）は作り直すと拒否が消えるので対象にしない
+      source: 2026-12-23 運用者の指示（Issue 69）
+      decided_at: 2026-12-23
+      alternatives_rejected:
+        - 開けない理由を問わず作り直す方式（使用中や一時的な誤りで健全な記録を失う）
+        - 検査値を確かめずに開き、開けない場合だけ作り直す方式（途中のページの破損を見つけられず、読んだ時に異常終了する）
+        - 壊れたファイルを日時つきの名前ですべて残す方式（繰り返し壊れると増え続ける）
+    design_refs:
+      - https://github.com/windschord/oci-cache/issues/69
+    verification:
+      - kind: server-test
+        ref: tests/access.rs::a_corrupted_access_index_is_rebuilt_on_startup
+      - kind: server-test
+        ref: tests/access.rs::collection_waits_until_the_records_of_a_rebuilt_index_are_complete
+      - kind: server-test
+        ref: tests/access.rs::denials_and_content_survive_when_both_indexes_are_broken
+      - kind: test
+        ref: src/storage/access_index.rs::only_proven_corruption_is_rebuilt
+      - kind: test
+        ref: src/storage/access_index.rs::damaged_files_are_set_aside_and_replaced
+      - kind: test
+        ref: src/storage/access_index.rs::healthy_or_unknown_files_are_left_alone
+      - kind: test
+        ref: src/storage/access_index.rs::preserving_falls_back_to_a_copy_when_links_are_unsupported

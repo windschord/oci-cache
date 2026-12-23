@@ -4350,6 +4350,204 @@ async fn broken_tag_index_is_rebuilt_on_startup() {
     assert_eq!(manifest_gets(&server, REPO, "1.27").await, before);
 }
 
+/// `index.redb` を壊す（先頭の識別子を残さない）。
+fn break_access_index(root: &std::path::Path, content: &str) {
+    std::fs::write(root.join("index.redb"), content).unwrap();
+}
+
+/// REQ-0105: 壊れた索引は起動し直すと 1 つだけ退避して作り直され、保存済みのマニフェストは
+/// （索引の子を含めて）上流なしで返り、拒否は残り、使用量が戻り、回収も動く。
+#[tokio::test]
+async fn a_corrupted_access_index_is_rebuilt_on_startup() {
+    let capture = captured_log();
+    let server = MockServer::start().await;
+    register_anonymous_v2(&server).await;
+    let (child, denied) = (image("c1", "l1"), image("c2", "l2"));
+    let index = image_index(&[&child]);
+    let index_digest = digest_of(&index);
+    register_manifest(&server, REPO, "multi", &index).await;
+    publish(&server, REPO, &child.manifest_digest, &child).await;
+    publish(&server, REPO, "denied", &denied).await;
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let state = new_state(dir.path(), &server.uri());
+        let client = build_router_shared(state.clone());
+        let admin = build_admin_router(state.clone(), TOKEN);
+        assert_eq!(
+            get_status(&client, &tag_uri(REPO, "multi")).await,
+            StatusCode::OK
+        );
+        cache_image(&client, REPO, &child.manifest_digest, &child).await;
+        cache_image(&client, REPO, "denied", &denied).await;
+        assert_eq!(
+            deny_tag(&admin, &format!("{REPO}:denied"), true).await.0,
+            StatusCode::OK
+        );
+        state.flush_pending().await.unwrap();
+    }
+    server.reset().await;
+    register_anonymous_v2(&server).await;
+
+    for round in ["broken-1", "broken-2"] {
+        break_access_index(dir.path(), round);
+        // 索引の記録が先にできていても（印の残る親）、子を記録し直す。
+        std::fs::write(
+            blob_file(dir.path(), &index_digest).with_extension("damaged"),
+            b"",
+        )
+        .unwrap();
+        let state = restart(dir.path(), &server.uri()).await;
+        let kept = std::fs::read_to_string(dir.path().join("index.redb.broken")).unwrap();
+        assert_eq!(kept, round);
+        let client = build_router_shared(state.clone());
+        for uri in [
+            tag_uri(REPO, &index_digest),
+            tag_uri(REPO, &child.manifest_digest),
+            format!("/v2/{REPO}/blobs/{}?ns=docker.io", child.layer_digest),
+        ] {
+            assert_eq!(get_status(&client, &uri).await, StatusCode::OK, "{uri}");
+        }
+        for uri in [
+            tag_uri(REPO, "denied"),
+            alias_manifest(&denied.manifest_digest),
+            alias_blob(&denied.layer_digest),
+        ] {
+            assert_eq!(
+                get_status(&client, &uri).await,
+                StatusCode::FORBIDDEN,
+                "{uri}"
+            );
+        }
+        state.layout().run_maintenance_once().await.unwrap();
+        let stored: usize = [&child, &denied]
+            .iter()
+            .map(|img| img.manifest.len() + img.config.len() + img.layer.len())
+            .sum::<usize>()
+            + index.len();
+        assert_eq!(state.layout().stored_bytes(), stored as u64);
+        let orphan = store_orphan(&state).await;
+        state.layout().collect_garbage().await.unwrap();
+        assert!(!blob_file(dir.path(), &orphan).exists());
+        assert!(blob_file(dir.path(), &child.layer_digest).exists());
+        state.flush_pending().await.unwrap();
+    }
+    let kept = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("index.redb"))
+        .count();
+    assert_eq!(kept, 2);
+    let log = String::from_utf8_lossy(&capture.0.lock().unwrap()).into_owned();
+    let mine = dir.path().to_string_lossy();
+    for message in [
+        "索引（index.redb）が壊れています",
+        "タグの再検証状態は失われました",
+    ] {
+        assert!(
+            log.lines()
+                .any(|line| line.contains(message) && line.contains(&*mine)),
+            "{message}"
+        );
+    }
+    assert!(log.contains("マニフェストの記録を揃えました"));
+}
+
+/// REQ-0105: 作り直した索引のマニフェストの記録が揃うまで回収せず、起動し直さなくても
+/// 読めるようになれば揃える。子を読めない場合は、次の起動まで回収しない。
+#[tokio::test]
+async fn collection_waits_until_the_records_of_a_rebuilt_index_are_complete() {
+    let server = MockServer::start().await;
+    register_anonymous_v2(&server).await;
+    let child = image("c1", "l1");
+    let index = image_index(&[&child]);
+    register_manifest(&server, REPO, "multi", &index).await;
+    publish(&server, REPO, &child.manifest_digest, &child).await;
+    let child_file = child
+        .manifest_digest
+        .trim_start_matches("sha256:")
+        .to_string();
+    for (unreadable, retried) in [("index.json", true), (child_file.as_str(), false)] {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let state = new_state(dir.path(), &server.uri());
+            let client = build_router_shared(state.clone());
+            assert_eq!(
+                get_status(&client, &tag_uri(REPO, "multi")).await,
+                StatusCode::OK
+            );
+            cache_image(&client, REPO, &child.manifest_digest, &child).await;
+            state.flush_pending().await.unwrap();
+        }
+        break_access_index(dir.path(), "broken");
+        let on = switch(true);
+        let state = restart_with_fault(dir.path(), &server.uri(), unreadable, on.clone()).await;
+        let orphan = store_orphan(&state).await;
+        state.layout().collect_garbage().await.unwrap();
+        assert!(blob_file(dir.path(), &orphan).exists(), "{unreadable}");
+
+        on.store(false, std::sync::atomic::Ordering::SeqCst);
+        state.run_repair_once().await;
+        state.layout().collect_garbage().await.unwrap();
+        assert_eq!(
+            !blob_file(dir.path(), &orphan).exists(),
+            retried,
+            "{unreadable}"
+        );
+        drop(state);
+
+        // 次の起動は作り直しではないが、揃っていないことは索引に残っている。
+        let state = restart(dir.path(), &server.uri()).await;
+        state.layout().collect_garbage().await.unwrap();
+        assert!(!blob_file(dir.path(), &orphan).exists());
+        assert!(blob_file(dir.path(), &child.layer_digest).exists());
+    }
+}
+
+/// REQ-0105: 索引とタグの記録の両方が壊れていても、拒否と保存内容は残り、タグは次の
+/// 要求で記録し直される。
+#[tokio::test]
+async fn denials_and_content_survive_when_both_indexes_are_broken() {
+    let server = MockServer::start().await;
+    register_anonymous_v2(&server).await;
+    let (kept, denied) = (image("c1", "l1"), image("c2", "l2"));
+    publish(&server, REPO, "1.27", &kept).await;
+    publish(&server, REPO, "denied", &denied).await;
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let state = new_state(dir.path(), &server.uri());
+        let client = build_router_shared(state.clone());
+        let admin = build_admin_router(state.clone(), TOKEN);
+        cache_image(&client, REPO, "1.27", &kept).await;
+        cache_image(&client, REPO, "denied", &denied).await;
+        assert_eq!(
+            deny_tag(&admin, &format!("{REPO}:denied"), true).await.0,
+            StatusCode::OK
+        );
+        state.flush_pending().await.unwrap();
+    }
+    break_access_index(dir.path(), "broken");
+    break_tag_index(dir.path(), "docker.io");
+
+    let state = restart(dir.path(), &server.uri()).await;
+    state.run_repair_once().await;
+    let client = build_router_shared(state.clone());
+    for uri in [tag_uri(REPO, "denied"), alias_blob(&denied.layer_digest)] {
+        assert_eq!(
+            get_status(&client, &uri).await,
+            StatusCode::FORBIDDEN,
+            "{uri}"
+        );
+    }
+    for img in [&kept, &denied] {
+        assert!(blob_file(dir.path(), &img.layer_digest).exists());
+    }
+    assert_eq!(
+        get_status(&client, &tag_uri(REPO, "1.27")).await,
+        StatusCode::OK
+    );
+    assert!(index_json(dir.path()).contains(&kept.manifest_digest));
+}
+
 /// REQ-0098: タグの記録を読めない間も、退避は保存領域の上限を守り、タグの再検証状態が
 /// 指すマニフェストは残す。回収は見送り、他のタグと共有する層を消さない。
 #[tokio::test]

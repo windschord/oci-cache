@@ -505,6 +505,7 @@ impl Layout {
     /// 回収してよいなら、回収の間だけ持つ巡回の排他を返す。次の間は回収しない
     /// （REQ-0099）。
     /// - 取り直しの巡回中（保存してから記録するまでの内容を読み落とさない）。
+    /// - 作り直した索引で、マニフェストの記録が揃っていない（REQ-0105）。
     /// - 捨てて取り直しを待つマニフェストがあり、取り直せないとまだ確かめられて
     ///   いない（何を参照していたか分からない）。
     ///
@@ -515,6 +516,9 @@ impl Layout {
         let Ok(permit) = self.repair_pass.try_lock() else {
             return Ok(None);
         };
+        if self.access.records_pending() {
+            return Ok(None);
+        }
         let discarded = self
             .discarded_manifests()
             .await

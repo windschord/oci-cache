@@ -128,7 +128,7 @@ impl Layout {
             Some(bytes) => bytes,
             None => default_capacity_bytes(&root)?,
         };
-        let access = AccessIndex::open(root.join("index.redb")).map_err(redb_to_io)?;
+        let access = AccessIndex::open_or_rebuild(root.join("index.redb")).map_err(redb_to_io)?;
         // 前回の終了時に取得の途中だった一時ファイルの残骸。`Layout` は起動時に
         // 1度だけ作られ、その時点では取得が始まっていないため、全て消してよい。
         for algorithm in BLOB_ALGORITHMS {
@@ -1196,17 +1196,25 @@ impl Layout {
     /// マニフェストの形をしているものを記録する。記録済みのものは読まない。
     /// 大きさを確かめてから読むので、巨大な実体を主記憶に載せない。
     /// 記録した件数を返す。起動時（配信を始める前）に呼ぶ。
+    ///
+    /// 索引を作り直した後（REQ-0105）は、記録のあるマニフェストの子も辿り、全ての
+    /// タグ索引と保存内容を読めた時に、記録が揃ったことにして回収を再開する。
     pub async fn backfill_manifest_records(&self) -> Result<usize, BlobFetchError> {
+        let pending = self.access.records_pending();
+        let mut complete = true;
         let mut roots = Vec::new();
         // 1 つの上流の索引が読めなくても、他の上流の分は記録する。
         for upstream_id in self.list_upstream_ids().await? {
             match self.upstream_catalog(&upstream_id).await {
                 Ok(entries) => roots.extend(entries.into_iter().map(|entry| entry.digest)),
-                Err(err) => tracing::warn!(
-                    upstream = %upstream_id,
-                    %err,
-                    "タグの記録を読めないため、この上流の分はマニフェストとして記録できません"
-                ),
+                Err(err) => {
+                    complete = false;
+                    tracing::warn!(
+                        upstream = %upstream_id,
+                        %err,
+                        "タグの記録を読めないため、この上流の分はマニフェストとして記録できません"
+                    );
+                }
             }
         }
         if let Some(records) = &self.tag_state_records {
@@ -1219,7 +1227,17 @@ impl Layout {
             .collect();
         let mut recorded = 0;
         while let Some(digest) = queue.pop() {
-            if self.access.is_manifest(&digest) {
+            let recorded_before = self.access.is_manifest(&digest);
+            if recorded_before && !pending {
+                continue;
+            }
+            if pending
+                && matches!(
+                    self.inspect_manifest(&digest).await,
+                    repair::LocalManifest::DeviceError(_) | repair::LocalManifest::Unreadable(_)
+                )
+            {
+                complete = false;
                 continue;
             }
             let Some(doc) = self.read_manifest_doc(&digest).await else {
@@ -1228,12 +1246,23 @@ impl Layout {
             if !doc.looks_like_manifest() {
                 continue;
             }
-            self.access.record_manifest(&digest);
-            recorded += 1;
+            if !recorded_before {
+                self.access.record_manifest(&digest);
+                recorded += 1;
+            }
             for child in doc.child_digests() {
                 if seen.insert(child.clone()) {
                     queue.push(child);
                 }
+            }
+        }
+        if pending {
+            if !complete {
+                tracing::warn!("マニフェストの記録を揃えられないため、揃うまで回収を見送ります");
+            } else if let Err(err) = self.access.finish_record_rebuild() {
+                tracing::warn!(%err, "マニフェストの記録を書き出せないため、回収を見送ります");
+            } else {
+                tracing::info!(recorded, "作り直した索引のマニフェストの記録を揃えました");
             }
         }
         Ok(recorded)
