@@ -6946,3 +6946,112 @@ async fn targets_over_the_limit_leave_no_expired_deadline() {
         "{report:?}"
     );
 }
+
+/// REQ-0102: 拒否した親を取り直して初めて分かった子は、次の合図を待たずに取りに行く。
+#[tokio::test]
+async fn a_child_revealed_by_a_restored_parent_is_fetched_without_a_signal() {
+    let server = MockServer::start().await;
+    register_anonymous_v2(&server).await;
+    let child = image("c1", "l1");
+    let index = image_index(&[&child]);
+    let parent = digest_of(&index);
+    register_manifest(&server, REPO, "multi", &index).await;
+    register_manifest(&server, REPO, &parent, &index).await;
+    register_manifest(&server, REPO, &child.manifest_digest, &child.manifest).await;
+    register_blob(&server, ALIAS, &child.layer_digest, &child.layer).await;
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let state = new_state(dir.path(), &server.uri());
+        let client = build_router_shared(state.clone());
+        assert_eq!(
+            get_status(&client, &tag_uri(REPO, "multi")).await,
+            StatusCode::OK
+        );
+        state.flush_pending().await.unwrap();
+    }
+    std::fs::remove_file(blob_file(dir.path(), &parent)).unwrap();
+    // 親を取れないうちに拒否を登録し、子が分からないまま閉じる。
+    fail_manifest(&server, REPO, &parent, 1).await;
+    {
+        let state = restart(dir.path(), &server.uri()).await;
+        let admin = build_admin_router(state.clone(), TOKEN);
+        let (_, body) = deny_repository(&admin, REPO, true).await;
+        assert_eq!(body["registered"], true, "{body}");
+    }
+
+    let state = restart(dir.path(), &server.uri()).await;
+    let (sender, mut reports) = tokio::sync::mpsc::unbounded_channel();
+    let worker = state.spawn_repair(oci_cache::server::RepairSchedule::default(), Some(sender));
+    let mut fetched = Vec::new();
+    while !fetched.contains(&child.manifest_digest) {
+        let report = tokio::time::timeout(Duration::from_secs(20), reports.recv())
+            .await
+            .expect("子を取りに行かない")
+            .unwrap();
+        fetched.extend(report.fetched);
+    }
+    assert_eq!(fetched, [parent, child.manifest_digest.clone()]);
+    let client = build_router_shared(state.clone());
+    assert_denied(&client, &alias_blob(&child.layer_digest), true).await;
+    worker.abort();
+}
+
+/// REQ-0099: 空きが下限を割って取り直せない間も時間を数え、回収を止め続けない。
+#[tokio::test]
+async fn low_free_space_does_not_postpone_collection_forever() {
+    let server = MockServer::start().await;
+    let (dir, child) = damaged_child_cache(&server).await;
+    let state = restart_with(dir.path(), &server.uri(), |state| {
+        state.with_free_space_provider_for_test(Arc::new(|_| Ok(0)))
+    })
+    .await;
+    let layer = blob_file(dir.path(), &child.layer_digest);
+    state.run_repair_once().await;
+    hourly_passes(&state, 1).await;
+    state.layout().collect_garbage().await.unwrap();
+    assert!(layer.exists());
+    hourly_passes(&state, 1).await;
+    state.layout().collect_garbage().await.unwrap();
+    assert!(!layer.exists());
+}
+
+/// REQ-0100: 捨てる改名に失敗し続けても、同じ知らせを繰り返さない。
+#[tokio::test]
+async fn a_discard_that_keeps_failing_is_logged_once() {
+    let server = MockServer::start().await;
+    register_anonymous_v2(&server).await;
+    let img = image("c-discard-log", "l-discard-log");
+    let dir = damaged_cache(&server, &img).await;
+    fail_manifest(&server, REPO, &img.manifest_digest, u64::MAX).await;
+    let hex = img.manifest_digest.replace("sha256:", "");
+    let log = captured_log();
+    let state = restart_with(dir.path(), &server.uri(), |state| {
+        state.with_remove_fault_for_test(Arc::new(move |path: &std::path::Path| {
+            path.ends_with(&hex)
+                .then(|| std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        }))
+    })
+    .await;
+    hourly_passes(&state, 3).await;
+    let text = String::from_utf8_lossy(&log.0.lock().unwrap()).into_owned();
+    let lines = text
+        .lines()
+        .filter(|line| line.contains(&img.manifest_digest) && line.contains("捨てられません"))
+        .count();
+    assert_eq!(lines, 1);
+}
+
+/// REQ-0099: 通常の取得で保存し直した内容は、巡回を待たずに取り直し待ちから外れる。
+#[tokio::test]
+async fn storing_discarded_content_by_a_request_removes_its_marker() {
+    let server = MockServer::start().await;
+    let (dir, child) = damaged_child_cache(&server).await;
+    let state = restart(dir.path(), &server.uri()).await;
+    assert_eq!(damage_markers(dir.path()), 1);
+    let client = build_router_shared(state.clone());
+    assert_eq!(
+        get_status(&client, &tag_uri(REPO, &child.manifest_digest)).await,
+        StatusCode::OK
+    );
+    assert_eq!(damage_markers(dir.path()), 0);
+}

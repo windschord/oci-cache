@@ -16,7 +16,8 @@
 //! 捨てる時は `blobs/<algorithm>/<hex>` を `<hex>.damaged` へ改名する。1 回の操作で
 //! 配信されなくなり、取り直し待ちの印も残る（空き容量は要らず、順序も無い）。印の
 //! あるものは、取り直せたか、取り直せないと確かめられるまで回収を見送らせる。
-//! 保存名ではないので、配信、回収、使用量のいずれの対象にもならない。壊れた内容を
+//! 保存名ではないので、配信と回収の対象にも、退避の容量の合計にもならない（管理画面の
+//! 使用量はディスク上の実体を数えるので含む）。壊れた内容を
 //! 残したまま取り直しを待つ方式は、配信の経路がマニフェストの内容を照合しないので
 //! 採らない。
 //!
@@ -196,7 +197,8 @@ impl Layout {
             .remove(&(upstream_id.to_string(), state));
     }
 
-    /// 同じ上流の同じ状態を、使えるようになるまで繰り返し知らせない（REQ-0100）。
+    /// 同じ対象（上流かダイジェスト）の同じ状態を、戻るまで繰り返し知らせない
+    /// （REQ-0100）。
     pub(super) fn first_index_report(&self, upstream_id: &str, state: &'static str) -> bool {
         self.lock_index_reports()
             .insert((upstream_id.to_string(), state))
@@ -414,7 +416,10 @@ impl Layout {
             None => tokio::fs::rename(&path, &marker).await,
         };
         if let Err(err) = renamed {
-            tracing::error!(%digest, %err, "保存名と内容が一致しない内容を捨てられませんでした");
+            // 巡回のたびに繰り返さない（REQ-0100）。
+            if self.first_index_report(digest, "discard") {
+                tracing::error!(%digest, %err, "保存名と内容が一致しない内容を捨てられませんでした");
+            }
             return false;
         }
         self.access.remove(digest);
@@ -444,7 +449,10 @@ impl Layout {
 
     /// 壊れていて捨てた内容で、まだ取り直せていないか。
     pub(crate) fn is_discarded(&self, digest: &str) -> bool {
-        self.damage_marker(digest).is_some_and(|path| path.exists())
+        // 一覧（[`Layout::discarded_manifests`]）と同じく、名前があれば数える
+        // （リンクは辿らない）。
+        self.damage_marker(digest)
+            .is_some_and(|path| path.symlink_metadata().is_ok())
     }
 
     /// 捨てて、まだ取り直せていないマニフェストの一覧。
@@ -471,6 +479,7 @@ impl Layout {
     }
 
     pub(crate) fn clear_damage_marker(&self, digest: &str) {
+        self.clear_index_report(digest, "discard");
         let Some(marker) = self.damage_marker(digest) else {
             return;
         };

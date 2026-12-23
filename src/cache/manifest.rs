@@ -498,6 +498,20 @@ impl ManifestCache {
                     .insert(digest.to_string());
             }
         }
+        self.remove_damage_marker(digest);
+    }
+
+    /// 保存できた内容は、取り直しを待たない（REQ-0099）。回収が読み落とさないように、
+    /// 消すのは保存した後、記録と同時にする。
+    fn remove_damage_marker(&self, digest: &str) {
+        let Ok(path) = self.digest_store.blob_path(digest) else {
+            return;
+        };
+        if let Err(err) = std::fs::remove_file(path.with_extension("damaged")) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(%digest, %err, "取り直しの印を消せませんでした");
+            }
+        }
     }
 
     /// 再検証状態を `index` へも保持する（REQ-0080）。保持済みの状態を読み込み、

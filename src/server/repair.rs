@@ -602,6 +602,8 @@ struct Attempt {
     done: bool,
     /// 後で結果が変わりうる失敗があった。
     later: bool,
+    /// 空き容量が下限を割っているので、保存を控えた。
+    held: bool,
     /// 取得元（上流とリポジトリ参照）ごとの明確な答え。
     answers: Vec<((String, String), Answer)>,
     /// 一時的に失敗した取得元。
@@ -661,7 +663,7 @@ async fn fetch_one(
         if state.repairs.first_time("free-space".to_string()) {
             tracing::warn!("保存領域の空きが下限を割っているため、取り直しを後に回します");
         }
-        attempt.later = true;
+        attempt.held = true;
         return attempt;
     }
     // 一時的な失敗の少ない取得元から試す。同じ上流の 1 つのリポジトリが失敗し
@@ -972,9 +974,11 @@ async fn pass(state: &Arc<AppState>, attempted: &HashSet<String>) -> RepairRepor
     let before = report.fetched.len();
     fetch_batch(state, batch, &blocked, &mut report).await;
     // 取り直した内容から、拒否を導出し直す（REQ-0101）。子の下の子が分かった時は
-    // 次の巡回で取りに行く。
+    // 次の巡回で取りに行く。1 段目の取り直しで分かった子も同じ。
     if report.fetched.len() > before {
         derived = derive_again(state, &mut failed).await;
+    }
+    if !report.fetched.is_empty() {
         derived.targets.retain(|digest, _| !skip.contains(digest));
         report.more |= !derived.targets.is_empty();
     }
@@ -1055,6 +1059,9 @@ async fn fetch_batch(
             }
             state.repairs.forget(state, &digest);
             report.fetched.push(digest);
+        } else if attempt.held {
+            note_held(state, &digest);
+            report.waiting += 1;
         } else if note_answers(state, &digest, &sources, &attempt).await {
             report.unavailable.push(digest);
         } else {
