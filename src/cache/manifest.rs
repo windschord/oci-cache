@@ -1073,8 +1073,9 @@ impl ManifestCache {
         Ok(content)
     }
 
-    /// REQ-0099 / REQ-0102: 保存されていないマニフェストを、ダイジェストで上流から
-    /// 取得して保存し記録する。大きさ（バイト）を返す。配信はしない。
+    /// REQ-0099 / REQ-0102: 保存内容が無いか使えないマニフェストを、ダイジェストで
+    /// 上流から取得し、内容を照合してから保存（読めない実体があれば置き換え）して
+    /// 記録する。大きさ（バイト）を返す。配信はしない。
     pub(crate) async fn restore(
         &self,
         upstream: &Upstream,
@@ -1082,8 +1083,17 @@ impl ManifestCache {
         digest: &str,
     ) -> Result<u64, BlobFetchError> {
         let content = self
-            .confirm_manifest_by_digest(upstream, repository, digest)
+            .source
+            .fetch_by_digest(upstream, repository, digest)
             .await?;
+        if !crate::names::digest_matches(digest, &content) {
+            return Err(BlobFetchError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "取得した内容がダイジェストと一致しません",
+            )));
+        }
+        self.digest_store.replace(digest, &content).await?;
+        self.record(digest);
         Ok(content.len() as u64)
     }
 
@@ -1178,9 +1188,9 @@ fn is_digest_mismatch(err: &BlobFetchError) -> bool {
 /// stale で救えたはずの一時的な失敗まで即時エラーにしてしまう）。
 pub(crate) fn is_authorization_denial(err: &BlobFetchError) -> bool {
     match err {
-        BlobFetchError::AuthenticationRequired { .. } | BlobFetchError::UntrustedRealm { .. } => {
-            true
-        }
+        BlobFetchError::AuthenticationRequired { .. }
+        | BlobFetchError::AnonymousTokenUnavailable { .. }
+        | BlobFetchError::UntrustedRealm { .. } => true,
         BlobFetchError::Auth { source, .. } | BlobFetchError::Pull { source, .. } => {
             is_unauthorized_or_denied(source)
         }

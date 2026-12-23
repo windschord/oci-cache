@@ -41,6 +41,16 @@ pub enum BlobFetchError {
         upstream: String,
         repository: String,
     },
+    /// 匿名のトークンを、拒否以外の理由（通信の失敗、429、5xx など）で取得できな
+    /// かった。配信では [`BlobFetchError::AuthenticationRequired`] と同じに扱い
+    /// （安全側）、保存内容の取り直しでは後で再試行する。
+    #[error(
+        "上流レジストリ '{upstream}' のリポジトリ '{repository}' の匿名のトークンを取得できないため、保存も配信もしません"
+    )]
+    AnonymousTokenUnavailable {
+        upstream: String,
+        repository: String,
+    },
     #[error(
         "上流レジストリ '{upstream}' のリポジトリ '{repository}' には要求した対象が存在しません"
     )]
@@ -357,16 +367,29 @@ impl OciBlobSource {
                     });
                 }
 
-                let anonymous_token = registry_auth::fetch_bearer_token(
+                let anonymous_token = registry_auth::request_bearer_token(
                     &self.token_client,
                     upstream,
                     &challenge,
                     None,
                 )
                 .await
-                .ok_or_else(|| BlobFetchError::AuthenticationRequired {
-                    upstream: upstream.id.clone(),
-                    repository: repository.to_string(),
+                .map_err(|failure| {
+                    let (upstream, repository) = (upstream.id.clone(), repository.to_string());
+                    match failure {
+                        registry_auth::TokenFailure::Refused => {
+                            BlobFetchError::AuthenticationRequired {
+                                upstream,
+                                repository,
+                            }
+                        }
+                        registry_auth::TokenFailure::Unavailable => {
+                            BlobFetchError::AnonymousTokenUnavailable {
+                                upstream,
+                                repository,
+                            }
+                        }
+                    }
                 })?;
 
                 // トークンが発行できたことは「要求したスコープが実際に
@@ -1852,6 +1875,20 @@ impl<S> BlobCache<S> {
 
         drop(guard);
         result
+    }
+
+    /// 保存済みの内容があっても、`content` に置き換える（読めなくなった内容の
+    /// 取り直しに使う。REQ-0099）。一時ファイルを改名して重ねるので、途中で失敗
+    /// しても元の内容は残る。
+    pub(crate) async fn replace(
+        &self,
+        digest: &str,
+        content: &[u8],
+    ) -> Result<PathBuf, BlobFetchError> {
+        let path = self.blob_path(digest)?;
+        let reservation = self.acquire_in_flight(digest);
+        let _guard = reservation.entry.lock.lock().await;
+        self.write_and_store(content, &path).await
     }
 
     async fn write_and_store(

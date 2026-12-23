@@ -173,14 +173,14 @@ struct ListedEntry {
 }
 
 async fn list_denylist(State(admin): State<Arc<AdminState>>) -> Response {
-    let entries = admin.app.deny().list();
-    let pending = repair::pending_manifests(&admin.app, &entries).await;
-    let listed: Vec<ListedEntry> = entries
+    let listed: Vec<ListedEntry> = admin
+        .app
+        .deny()
+        .list()
         .into_iter()
-        .zip(pending)
-        .map(|(entry, pending)| ListedEntry {
+        .map(|entry| ListedEntry {
+            pending_manifests: admin.app.repairs.pending_of(&entry),
             entry,
-            pending_manifests: pending.into_keys().collect(),
         })
         .collect();
     Json(listed).into_response()
@@ -406,11 +406,8 @@ async fn add_tag(app: Arc<AppState>, request: AddRequest) -> Result<DenyEntry, A
         }
         problems.extend(unreadable);
     }
-    let pending = if entry.include_layers {
-        repair::settle(&app, &entry).await
-    } else {
-        0
-    };
+    // config と層を止めない登録でも、足りないマニフェストがあれば取りに行かせる。
+    let pending = repair::settle(&app, &entry).await;
     // 要求した側の接続が切れても記録が残るよう、登録する側のタスクで出す。
     tracing::warn!(kind = ?entry.kind, value = %entry.value, "拒否リストへ登録しました");
     problems.sort();

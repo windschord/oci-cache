@@ -91,6 +91,7 @@ pub struct AppState {
     tag_denial_hook: Option<RepositoryDenialHook>,
     /// REQ-0099 / REQ-0102: 上流へ問い合わせる修復の状態。
     repairs: repair::Repairs,
+    fail_denial_extend: std::sync::atomic::AtomicBool,
 }
 
 /// 起動時の組み立てで保存先を開けなかったときのエラー。別のプロセスが
@@ -166,6 +167,7 @@ impl AppState {
             repository_denial_hook: None,
             tag_denial_hook: None,
             repairs: repair::Repairs::default(),
+            fail_denial_extend: Default::default(),
             fail_second_denial_write: false,
             panic_in_denial_extend: false,
         })
@@ -227,6 +229,8 @@ impl AppState {
     /// 配信を始める前に、[`AppState::backfill_manifest_records`] より先に呼ぶ。
     pub async fn repair_storage(&self) {
         self.layout.rebuild_broken_tag_indexes().await;
+        self.repairs
+            .set_index_unreadable(self.layout.faulty_tag_indexes().await != (0, 0));
         let denied: Vec<String> = self
             .deny
             .list()
@@ -248,7 +252,7 @@ impl AppState {
 
     /// 修復と拒否の導出を 1 回巡回する。
     pub async fn run_repair_once(self: &Arc<Self>) -> RepairReport {
-        repair::run_pass(self.clone()).await
+        repair::run_pass(self.clone(), Default::default()).await
     }
 
     /// 修復の巡回を裏で続ける。`reports` は巡回の結果の受け取り先（テスト用）。
@@ -263,8 +267,59 @@ impl AppState {
     /// 拒否の登録が子のマニフェストの取得を待つ上限を差し替える（テスト用。本番は
     /// 固定値の 5 秒）。
     #[doc(hidden)]
-    pub fn with_registration_wait_for_test(mut self, wait: std::time::Duration) -> Self {
+    pub fn with_registration_wait_for_test(self, wait: std::time::Duration) -> Self {
         self.repairs.set_registration_wait(wait);
+        self
+    }
+
+    /// 起動後に登録の待ちの上限を差し替える（テスト用）。
+    #[doc(hidden)]
+    pub fn set_registration_wait_for_test(&self, wait: std::time::Duration) {
+        self.repairs.set_registration_wait(wait);
+    }
+
+    /// 拒否の登録が上流の応答を待つ上限（REQ-0102）。
+    pub fn registration_wait(&self) -> std::time::Duration {
+        self.repairs.registration_wait()
+    }
+
+    /// 拒否に加える内容があっても書き込めないようにする（テスト用）。
+    #[doc(hidden)]
+    pub fn fail_denial_extend_for_test(&self, fail: bool) {
+        self.fail_denial_extend
+            .store(fail, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// 未登録の内容がある時だけ、テスト用の書き込みの失敗を返す。
+    pub(crate) fn check_denial_extend_failure(
+        &self,
+        blobs: &[String],
+    ) -> Result<(), crate::storage::DenyError> {
+        if self
+            .fail_denial_extend
+            .load(std::sync::atomic::Ordering::SeqCst)
+            && blobs
+                .iter()
+                .any(|digest| !self.deny.is_digest_denied(digest))
+        {
+            let err = std::io::Error::other("テスト用の書き込み失敗");
+            return Err(redb::Error::Io(err).into());
+        }
+        Ok(())
+    }
+
+    /// 修復の再試行の時計を進める（テスト用）。
+    #[doc(hidden)]
+    pub fn advance_repair_clock_for_test(&self, by: std::time::Duration) {
+        self.repairs.advance_clock(by);
+    }
+
+    /// 保存内容とタグの記録の読み取りを失敗させる（テスト用）。
+    #[doc(hidden)]
+    pub fn with_read_fault_for_test(mut self, fault: crate::storage::ReadFault) -> Self {
+        Arc::get_mut(&mut self.layout)
+            .expect("組み立ての途中で呼ぶ")
+            .set_read_fault(fault);
         self
     }
 

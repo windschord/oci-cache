@@ -303,5 +303,5 @@ test("タグを選んだ拒否で登録済みだが問題がある分は、拒�
   await expect(message).toContainText("1 件を拒否しました");
   await expect(message).toContainText("登録済みだが次の問題があります");
   await expect(message).not.toContainText("失敗:");
-  await expect(page.locator('[data-role="denylist-rows"]')).toContainText("未取得のマニフェスト 1 件");
+  await expect(page.locator('[data-role="denylist-rows"]')).toContainText("未完了のマニフェスト 1 件");
 });

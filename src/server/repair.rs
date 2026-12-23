@@ -1,12 +1,18 @@
 //! 上流へ問い合わせる修復と、拒否の導出のやり直し（REQ-0099 / REQ-0101 / REQ-0102）。
 //!
-//! 修復の状態機械:
+//! 修復の状態機械（断念はしない）:
 //!
 //! ```text
-//! 未修復 ──取得に成功──────────────→ 修復済み（拒否を導出し直す）
-//!   │ └─上流に無い・匿名で取得できない→ 断念（起動し直すか、拒否を登録し直すまで）
-//!   └───一時的な失敗──────────────→ 未修復のまま、間隔を倍々に延ばして再試行
+//! 未修復 ──取得に成功・読めた──────→ 修復済み（拒否を導出し直す）
+//!   │ └─上流に無い・匿名で取得できない→ 最長の間隔で再試行を続ける
+//!   └───一時的な失敗──────────────→ 間隔を倍々に延ばして再試行
 //! ```
+//!
+//! 同じ答えが 3 回以上、2 時間以上にわたって続いた時だけ、次を行う。
+//! - 404: そのダイジェストを指すタグの記録を消す（拒否中のタグは残す）。
+//! - 404 か匿名の拒否: 回収で、そのマニフェストを参照を持たないものとして扱う。
+//!
+//! 回数と時刻は主記憶だけに持つので、起動し直すと数え直す。
 //!
 //! 「未修復」は専用には保存しない。起動時に捨てた内容は主記憶の表に持ち、タグ
 //! 索引が指すのに無いマニフェストと、「config と層も止める」拒否の未保存の子は、
@@ -17,6 +23,7 @@
 //! 期限（REQ-0090）、大きさの上限（REQ-0087）、ダイジェストの照合がそのまま効く。
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -24,13 +31,16 @@ use futures_util::StreamExt;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 use super::repository_denial::{extend_repository, extend_tag, stored_names};
 use super::{upstream_error_status, AppState};
 use crate::cache::BlobFetchError;
 use crate::storage::{
-    validate_value, DenyEntry, DenyError, DenyKind, ManifestSource, TagRoot, Walk,
+    validate_value, DenyEntry, DenyError, DenyKind, LocalManifest, ManifestSource, TagContents,
+    TagRoot, Walk,
 };
+use oci_client::errors::OciDistributionError;
 
 /// 同時に取り直す数。利用者の要求より控えめにする（上流の回数制限と回線を使い
 /// 切らない）。
@@ -39,9 +49,15 @@ const REPAIR_CONCURRENCY: usize = 2;
 /// 1 度に問い合わせ続けない。残りは次の巡回へ回す。
 const MAX_FETCHES_PER_PASS: usize = 64;
 /// 拒否の登録の応答が、子の取得を待つ上限。超えた分は裏で続ける。
-const REGISTRATION_WAIT: Duration = Duration::from_secs(5);
+pub(crate) const REGISTRATION_WAIT: Duration = Duration::from_secs(5);
+/// 同じ答えがこの回数以上、かつ [`CONFIRM_SPAN`] 以上にわたって続いたら、確かな
+/// ものとする。1 回の誤った応答や、数分から 1 時間ほどの上流や中継の不調では
+/// 達しない値（1 時間ごとの再試行で 3 回目が 2 時間後になる）。
+const CONFIRM_COUNT: u32 = 3;
+const CONFIRM_SPAN: Duration = Duration::from_secs(2 * 60 * 60);
 
-/// 一時的な失敗の後の再試行の間隔。
+/// 失敗の後の再試行の間隔。`max_backoff` は、上流に無い・匿名で取得できないと
+/// 答えられたものの再試行の間隔にもなる。
 #[derive(Debug, Clone, Copy)]
 pub struct RepairSchedule {
     pub initial_backoff: Duration,
@@ -61,41 +77,134 @@ impl Default for RepairSchedule {
 /// 1 回の巡回の結果。
 #[derive(Debug, Clone, Default)]
 pub struct RepairReport {
-    /// 取り直したマニフェスト。
+    /// 修復できたマニフェスト（取り直したか、読めるようになった）。
     pub fetched: Vec<String>,
-    /// 取り直せないと分かって断念したマニフェスト。
-    pub gone: Vec<String>,
-    /// 後で再試行するものの数。
+    /// この巡回で、上流に無いか匿名で取得できないと答えられたマニフェスト。
+    pub unavailable: Vec<String>,
+    /// 間隔を延ばしながら再試行するものの数。
     pub waiting: usize,
+    /// 上流に無い・取得できないと答えられたものを、次に試すまでの時間。
+    pub next_retry: Option<Duration>,
     /// 上限を超えて次の巡回へ回した分がある。
     more: bool,
 }
 
+/// 上流が対象について明確に答えた「取得できない」。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Answer {
+    NotFound,
+    Denied,
+    TooLarge,
+}
+
+impl Answer {
+    fn describe(self) -> &'static str {
+        match self {
+            Answer::NotFound => "上流にありません（404）",
+            Answer::Denied => "匿名では取得できません",
+            Answer::TooLarge => "大きさの上限を超えます",
+        }
+    }
+}
+
+/// 同じ答えが続いた回数と、最初の時刻。
+#[derive(Debug, Clone, Copy)]
+struct Streak {
+    count: u32,
+    since: Instant,
+}
+
+impl Streak {
+    fn starting(now: Instant) -> Self {
+        Self {
+            count: 0,
+            since: now,
+        }
+    }
+
+    fn confirmed(&self, now: Instant) -> bool {
+        self.count >= CONFIRM_COUNT && now.duration_since(self.since) >= CONFIRM_SPAN
+    }
+}
+
+/// 取得できないと答えられたマニフェストの状態。
+struct Absence {
+    /// 次に試す時刻。`None` は時刻を待たない（一時的な失敗があり、間隔を延ばす
+    /// 再試行に任せる）。
+    next_at: Option<Instant>,
+    /// どの取得元も明確に答えた回数。
+    definite: Streak,
+    /// 取得元（上流とリポジトリ参照）ごとの、続いている 404。
+    not_found: BTreeMap<(String, String), Streak>,
+    /// 最後にログへ出した答え（変わった時だけ出す）。
+    logged: Option<Answer>,
+}
+
 #[derive(Default)]
 pub(crate) struct Repairs {
-    /// 起動時に捨てた（または無かった）マニフェストと、その取得元。
+    /// 起動時に捨てた（または無かった、読めなかった）マニフェストと、その取得元。
     damaged: Mutex<BTreeMap<String, Vec<ManifestSource>>>,
     /// 一時的な失敗の回数。少ないものから取りに行き、失敗し続ける 1 件が同じ上流の
     /// 他の取り直しを塞ぎ続けないようにする。
     failures: Mutex<BTreeMap<String, u32>>,
-    /// 断念したもの。
-    gone: Mutex<BTreeSet<String>>,
+    absent: Mutex<BTreeMap<String, Absence>>,
+    /// 拒否ごとの、まだ取得できていないマニフェスト（一覧の表示に使う）。
+    pending: Mutex<BTreeMap<(&'static str, String), Vec<String>>>,
     /// 同じ知らせを巡回のたびに繰り返さないための記録。
     reported: Mutex<HashSet<String>>,
+    /// 取得できないと答えられたものを次に試すまでの時間（`None` は既定）。
+    retry_interval: Mutex<Option<Duration>>,
+    /// 時計を進める量（テスト用）。
+    clock_offset: Mutex<Duration>,
     /// 登録が待つ上限の差し替え（テスト用）。
-    registration_wait: Option<Duration>,
+    registration_wait: Mutex<Option<Duration>>,
+    /// 直前の登録の待ちが時間切れになり、その後の巡回がまだ終わっていない。
+    upstream_slow: AtomicBool,
+    /// 使えないタグの記録があり、裏でやり直す。
+    index_unreadable: AtomicBool,
     /// 巡回は同時に 1 つだけ。
     pass: tokio::sync::Mutex<()>,
     wake: Notify,
 }
 
+fn pending_key(entry: &DenyEntry) -> (&'static str, String) {
+    let kind = match entry.kind {
+        DenyKind::Digest => "digest",
+        DenyKind::Tag => "tag",
+        DenyKind::Repository => "repository",
+    };
+    (kind, entry.value.clone())
+}
+
 impl Repairs {
-    pub(crate) fn set_registration_wait(&mut self, wait: Duration) {
-        self.registration_wait = Some(wait);
+    pub(crate) fn set_registration_wait(&self, wait: Duration) {
+        *self.registration_wait.lock().unwrap() = Some(wait);
+    }
+
+    pub(crate) fn registration_wait(&self) -> Duration {
+        self.registration_wait
+            .lock()
+            .unwrap()
+            .unwrap_or(REGISTRATION_WAIT)
+    }
+
+    pub(crate) fn advance_clock(&self, by: Duration) {
+        *self.clock_offset.lock().unwrap() += by;
+    }
+
+    fn now(&self) -> Instant {
+        Instant::now() + *self.clock_offset.lock().unwrap()
     }
 
     pub(crate) fn add_damaged(&self, digest: String, sources: Vec<ManifestSource>) {
-        self.damaged.lock().unwrap().insert(digest, sources);
+        merge_targets(
+            &mut self.damaged.lock().unwrap(),
+            BTreeMap::from([(digest, sources)]),
+        );
+    }
+
+    pub(crate) fn set_index_unreadable(&self, unreadable: bool) {
+        self.index_unreadable.store(unreadable, Ordering::Relaxed);
     }
 
     pub(crate) fn wake(&self) {
@@ -105,6 +214,57 @@ impl Repairs {
     /// `key` を初めて知らせる時だけ `true`。
     fn first_time(&self, key: String) -> bool {
         self.reported.lock().unwrap().insert(key)
+    }
+
+    /// まだ取得できていないものと、拒否に加え終えていないものを覚える。件数を返す。
+    fn set_pending(
+        &self,
+        entry: &DenyEntry,
+        missing: &BTreeMap<String, Vec<ManifestSource>>,
+        mut uncommitted: BTreeSet<String>,
+    ) -> usize {
+        uncommitted.extend(missing.keys().cloned());
+        let count = uncommitted.len();
+        self.pending
+            .lock()
+            .unwrap()
+            .insert(pending_key(entry), uncommitted.into_iter().collect());
+        count
+    }
+
+    /// 最後の巡回か登録で分かった、まだ取得できていないか拒否に加え終えていない
+    /// マニフェスト。保存内容は
+    /// 読まない。
+    pub(crate) fn pending_of(&self, entry: &DenyEntry) -> Vec<String> {
+        self.pending
+            .lock()
+            .unwrap()
+            .get(&pending_key(entry))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// 解除された拒否の分を消す。
+    pub(crate) fn retain_pending(&self, entries: &[DenyEntry]) {
+        let keys: HashSet<_> = entries.iter().map(pending_key).collect();
+        self.pending
+            .lock()
+            .unwrap()
+            .retain(|key, _| keys.contains(key));
+    }
+}
+
+/// 同じダイジェストの取得元は足し合わせる（上書きすると、取得できる取得元を
+/// 試さなくなる）。
+fn merge_targets(
+    targets: &mut BTreeMap<String, Vec<ManifestSource>>,
+    more: BTreeMap<String, Vec<ManifestSource>>,
+) {
+    for (digest, sources) in more {
+        let known = targets.entry(digest).or_default();
+        known.extend(sources);
+        known.sort();
+        known.dedup();
     }
 }
 
@@ -134,8 +294,8 @@ fn roots_for(entry: &DenyEntry, recorded: &[(String, TagRoot)]) -> Vec<TagRoot> 
 fn unobtained(entry: &DenyEntry, walk: &Walk) -> BTreeMap<String, Vec<ManifestSource>> {
     let mut missing = walk.missing_roots.clone();
     if entry.include_layers {
-        missing.extend(walk.missing_children.clone());
-        missing.extend(walk.missing_revalidated.clone());
+        merge_targets(&mut missing, walk.missing_children.clone());
+        merge_targets(&mut missing, walk.missing_revalidated.clone());
     }
     missing.retain(|digest, _| validate_value(DenyKind::Digest, digest).is_ok());
     missing
@@ -150,26 +310,53 @@ fn denials(state: &AppState) -> Vec<DenyEntry> {
         .collect()
 }
 
-/// 各拒否の、まだ取得できていないマニフェスト（一覧の表示と、登録の応答に使う）。
-/// 保存済みの記録だけから求める。
-pub(crate) async fn pending_manifests(
+/// `contents` のうち、この拒否の由来でまだ拒否していないものを含むマニフェスト。
+async fn uncommitted(
     state: &AppState,
-    entries: &[DenyEntry],
-) -> Vec<BTreeMap<String, Vec<ManifestSource>>> {
-    if entries.iter().all(|entry| entry.kind == DenyKind::Digest) {
-        return vec![BTreeMap::new(); entries.len()];
+    entry: &DenyEntry,
+    contents: &TagContents,
+) -> BTreeSet<String> {
+    let committed = |digest: &String| {
+        validate_value(DenyKind::Digest, digest).is_err()
+            || state.deny().has_source(digest, &entry.value)
+    };
+    let mut found: BTreeSet<String> = contents
+        .manifests
+        .iter()
+        .filter(|digest| !committed(digest))
+        .cloned()
+        .collect();
+    if entry.include_layers && !contents.blobs.iter().all(committed) {
+        // どのマニフェストの分かは、失敗した時にだけ調べる。
+        for manifest in &contents.manifests {
+            if !state
+                .layout()
+                .leaves_of(manifest)
+                .await
+                .iter()
+                .all(committed)
+            {
+                found.insert(manifest.clone());
+            }
+        }
     }
+    found
+}
+
+/// この拒否の未完了（未取得と、拒否に加え終えていないもの）を数え直して覚える。
+/// 件数と、未取得のダイジェストを返す。
+async fn refresh_pending(state: &AppState, entry: &DenyEntry) -> (usize, BTreeSet<String>) {
     let (recorded, _) = state.layout().recorded_roots().await;
-    let mut pending = Vec::with_capacity(entries.len());
-    for entry in entries {
-        let roots = roots_for(entry, &recorded);
-        pending.push(if roots.is_empty() {
-            BTreeMap::new()
-        } else {
-            unobtained(entry, &state.layout().walk_detail(roots).await)
-        });
-    }
-    pending
+    let roots = roots_for(entry, &recorded);
+    let walk = if roots.is_empty() {
+        Walk::default()
+    } else {
+        state.layout().walk_detail(roots).await
+    };
+    let missing = unobtained(entry, &walk);
+    let uncommitted = uncommitted(state, entry, &walk.contents).await;
+    let count = state.repairs.set_pending(entry, &missing, uncommitted);
+    (count, missing.into_keys().collect())
 }
 
 /// 登録済みのタグとリポジトリの拒否の導出を揃え、まだ取得できていないマニフェスト
@@ -184,6 +371,7 @@ pub(crate) async fn derive_denials(
 ) -> Result<(BTreeMap<String, Vec<ManifestSource>>, bool), DenyError> {
     let entries = denials(state);
     let mut targets = BTreeMap::new();
+    state.repairs.retain_pending(&entries);
     if entries.is_empty() {
         return Ok((targets, false));
     }
@@ -228,24 +416,36 @@ pub(crate) async fn derive_denials(
                 "config と層の一部が拒否されていますが、登録に「config と層も止める」の指定がありません。そのままにします。全て止めるには指定して登録し直してください"
             );
         }
-        targets.extend(unobtained(&entry, &walk));
-        match entry.kind {
-            DenyKind::Repository => extend_repository(state, &entry.value, walk.contents).await?,
-            DenyKind::Tag => {
-                if let Some((repository, tag)) = entry.value.rsplit_once(':') {
-                    extend_tag(state, repository, tag, walk.contents).await?;
-                }
-            }
-            DenyKind::Digest => {}
-        }
+        let missing = unobtained(&entry, &walk);
+        merge_targets(&mut targets, missing.clone());
+        let contents = TagContents {
+            manifests: walk.contents.manifests.clone(),
+            blobs: walk.contents.blobs.clone(),
+        };
+        let extended = match entry.kind {
+            DenyKind::Repository => extend_repository(state, &entry.value, contents).await,
+            DenyKind::Tag => match entry.value.rsplit_once(':') {
+                Some((repository, tag)) => extend_tag(state, repository, tag, contents).await,
+                None => Ok(()),
+            },
+            DenyKind::Digest => Ok(()),
+        };
+        // 書き込みに失敗した分も、未完了として一覧に出す。
+        let uncommitted = uncommitted(state, &entry, &walk.contents).await;
+        state.repairs.set_pending(&entry, &missing, uncommitted);
+        extended?;
     }
     Ok((targets, !unreadable_records.is_empty()))
 }
 
-enum Fetched {
-    Done,
-    Gone,
-    Later,
+/// 1 件の修復を試みた結果。
+#[derive(Default)]
+struct Attempt {
+    done: bool,
+    /// 後で結果が変わりうる失敗があった。
+    later: bool,
+    /// 取得元（上流とリポジトリ参照）ごとの明確な答え。
+    answers: Vec<((String, String), Answer)>,
 }
 
 async fn fetch_one(
@@ -253,16 +453,49 @@ async fn fetch_one(
     digest: &str,
     sources: &[ManifestSource],
     blocked: &Mutex<HashSet<String>>,
-) -> Fetched {
+) -> Attempt {
+    let mut attempt = Attempt::default();
+    // 先に手元を読む。読めるようになっていれば、上流へ問い合わせない。
+    match state.layout().inspect_manifest(digest).await {
+        LocalManifest::Intact(_) => {
+            if let Ok(path) = state.layout().blob_path(digest) {
+                if let Ok(meta) = tokio::fs::metadata(path).await {
+                    state.layout().record_restored(digest, meta.len()).await;
+                }
+            }
+            tracing::warn!(%digest, "保存内容を読めることを確かめました");
+            attempt.done = true;
+            return attempt;
+        }
+        // 上限を下げただけかもしれないので、残して対象から外す。
+        LocalManifest::Oversize => {
+            attempt.done = true;
+            return attempt;
+        }
+        LocalManifest::Mismatch => {
+            state.layout().discard_manifest(digest).await;
+        }
+        LocalManifest::Absent | LocalManifest::DeviceError(_) => {}
+        LocalManifest::Unreadable(err) => {
+            if state
+                .repairs
+                .first_time(format!("unreadable-file:{digest}"))
+            {
+                tracing::error!(%digest, %err, "保存内容を読めません。後で再試行します");
+            }
+            attempt.later = true;
+            return attempt;
+        }
+    }
     // REQ-0092: 空きが下限を割っている間は保存しない。
     if !state.layout().has_free_space() {
         if state.repairs.first_time("free-space".to_string()) {
             tracing::warn!("保存領域の空きが下限を割っているため、取り直しを後に回します");
         }
-        return Fetched::Later;
+        attempt.later = true;
+        return attempt;
     }
     let mut tried = BTreeSet::new();
-    let mut later = false;
     for source in sources {
         if !tried.insert((&source.upstream, &source.repository)) {
             continue;
@@ -272,7 +505,7 @@ async fn fetch_one(
         };
         // この巡回で一時的に失敗した上流へは、重ねて問い合わせない。
         if blocked.lock().unwrap().contains(&source.upstream) {
-            later = true;
+            attempt.later = true;
             continue;
         }
         match state
@@ -283,45 +516,117 @@ async fn fetch_one(
             Ok(size) => {
                 state.layout().record_hit(digest, size).await;
                 tracing::warn!(%digest, upstream = %source.upstream, "保存内容を上流から取り直して修復しました");
-                return Fetched::Done;
+                attempt.done = true;
+                return attempt;
             }
-            Err(err) if is_permanent(&err) => {}
-            Err(err) => {
-                later = true;
-                *state
-                    .repairs
-                    .failures
-                    .lock()
-                    .unwrap()
-                    .entry(digest.to_string())
-                    .or_default() += 1;
-                blocked.lock().unwrap().insert(source.upstream.clone());
-                if state.repairs.first_time(format!("later:{digest}")) {
-                    tracing::warn!(%digest, upstream = %source.upstream, %err, "保存内容を取り直せませんでした。後で再試行します");
+            Err(err) => match definite_answer(&err) {
+                Some(answer) => attempt
+                    .answers
+                    .push(((source.upstream.clone(), source.repository.clone()), answer)),
+                None => {
+                    attempt.later = true;
+                    *state
+                        .repairs
+                        .failures
+                        .lock()
+                        .unwrap()
+                        .entry(digest.to_string())
+                        .or_default() += 1;
+                    blocked.lock().unwrap().insert(source.upstream.clone());
+                    if state.repairs.first_time(format!("later:{digest}")) {
+                        tracing::warn!(%digest, upstream = %source.upstream, %err, "保存内容を取り直せませんでした。後で再試行します");
+                    }
                 }
-            }
+            },
         }
     }
-    if later {
-        Fetched::Later
-    } else {
-        Fetched::Gone
+    attempt
+}
+
+/// 上流が対象について明確に答えた失敗か。上流に無い、匿名では取得できない
+/// （REQ-0013 により保存できない）、上限を超える（REQ-0087）。匿名のトークンを
+/// 取得できないなど、対象についての答えでないものは `None`。
+fn definite_answer(err: &BlobFetchError) -> Option<Answer> {
+    if upstream_error_status(err) == axum::http::StatusCode::NOT_FOUND {
+        return Some(Answer::NotFound);
+    }
+    match err {
+        BlobFetchError::ManifestTooLarge { .. } => Some(Answer::TooLarge),
+        BlobFetchError::AuthenticationRequired { .. } => Some(Answer::Denied),
+        BlobFetchError::Pull { source, .. }
+            if !matches!(source, OciDistributionError::AuthenticationFailure(_))
+                && crate::cache::is_authorization_denial(err) =>
+        {
+            Some(Answer::Denied)
+        }
+        _ => None,
     }
 }
 
-/// 繰り返しても結果が変わらない失敗か。上流に無い、匿名では取得できない
-/// （REQ-0013 により保存できない）、上限を超える（REQ-0087）。
-fn is_permanent(err: &BlobFetchError) -> bool {
-    upstream_error_status(err) == axum::http::StatusCode::NOT_FOUND
-        || crate::cache::is_authorization_denial(err)
-        || matches!(err, BlobFetchError::ManifestTooLarge { .. })
+/// 対象を、今回取りに行くものと、次の巡回へ回す数に分ける。`skip`（直前に修復
+/// できたものと、次の時刻を待つもの）は除く。除かないと、対象に残り続けるものが
+/// ある時に、間を置かない巡回が終わらなくなる。
+fn select_batch<T>(
+    targets: impl IntoIterator<Item = (String, T)>,
+    skip: &HashSet<String>,
+    failures: &BTreeMap<String, u32>,
+) -> (Vec<(String, T)>, usize) {
+    let mut eligible: Vec<(String, T)> = targets
+        .into_iter()
+        .filter(|(digest, _)| !skip.contains(digest))
+        .collect();
+    eligible.sort_by_key(|(digest, _)| failures.get(digest).copied().unwrap_or(0));
+    let held = eligible.len().saturating_sub(MAX_FETCHES_PER_PASS);
+    eligible.truncate(MAX_FETCHES_PER_PASS);
+    (eligible, held)
 }
 
-/// 修復と導出を 1 回巡回する。
-pub(crate) async fn run_pass(state: Arc<AppState>) -> RepairReport {
+/// 次の時刻を待っているダイジェスト。
+fn deferred(state: &AppState) -> HashSet<String> {
+    let now = state.repairs.now();
+    state
+        .repairs
+        .absent
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, absence)| absence.next_at.is_some_and(|at| at > now))
+        .map(|(digest, _)| digest.clone())
+        .collect()
+}
+
+/// 読めなかったタグの記録が読めるようになっていれば、起動時の検査をやり直す。
+async fn retry_tag_indexes(state: &Arc<AppState>) -> bool {
+    if !state.repairs.index_unreadable.load(Ordering::Relaxed) {
+        return true;
+    }
+    // 読み取れないままなら、待つ。解析できないもの（作り直しに失敗した分を含む）は、
+    // 起動時の検査をやり直して作り直す。
+    let (unreadable, broken) = state.layout().faulty_tag_indexes().await;
+    if unreadable > 0 && broken == 0 {
+        return false;
+    }
+    tracing::warn!("使えなかったタグの記録があるため、起動時の検査をやり直します");
+    state.repair_storage().await;
+    if let Err(err) = state.backfill_manifest_records().await {
+        tracing::warn!(%err, "保存済みのマニフェストを記録できませんでした");
+    }
+    !state.repairs.index_unreadable.load(Ordering::Relaxed)
+}
+
+/// 修復と導出を 1 回巡回する。`restored` は、間を置かない巡回の中ですでに修復
+/// できたもの（対象に残り続けても、続けて取り直さない）。
+pub(crate) async fn run_pass(state: Arc<AppState>, restored: HashSet<String>) -> RepairReport {
     let _pass = state.repairs.pass.lock().await;
+    let report = pass(&state, &restored).await;
+    state.repairs.upstream_slow.store(false, Ordering::Relaxed);
+    report
+}
+
+async fn pass(state: &Arc<AppState>, restored: &HashSet<String>) -> RepairReport {
     let mut report = RepairReport::default();
-    let (mut targets, unreadable_records) = match derive_denials(&state).await {
+    let indexes_readable = retry_tag_indexes(state).await;
+    let (mut targets, unreadable_records) = match derive_denials(state).await {
         Ok(derived) => derived,
         Err(err) => {
             tracing::error!(error = %err, "拒否の導出を保存できませんでした。後で再試行します");
@@ -329,61 +634,78 @@ pub(crate) async fn run_pass(state: Arc<AppState>) -> RepairReport {
             return report;
         }
     };
-    targets.extend(state.repairs.damaged.lock().unwrap().clone());
-    {
-        let gone = state.repairs.gone.lock().unwrap();
-        targets.retain(|digest, _| !gone.contains(digest));
-    }
-    let mut targets: Vec<(String, Vec<ManifestSource>)> = targets.into_iter().collect();
-    {
-        let failures = state.repairs.failures.lock().unwrap();
-        targets.sort_by_key(|(digest, _)| failures.get(digest).copied().unwrap_or(0));
-    }
-    report.more = targets.len() > MAX_FETCHES_PER_PASS;
-    let held = targets.len().saturating_sub(MAX_FETCHES_PER_PASS);
+    let damaged = state.repairs.damaged.lock().unwrap().clone();
+    merge_targets(&mut targets, damaged);
+    state
+        .repairs
+        .absent
+        .lock()
+        .unwrap()
+        .retain(|digest, _| targets.contains_key(digest));
+    let mut skip = deferred(state);
+    report.waiting = restored
+        .iter()
+        .filter(|digest| targets.contains_key(*digest))
+        .count();
+    skip.extend(restored.iter().cloned());
+    let (batch, held) = select_batch(targets, &skip, &state.repairs.failures.lock().unwrap());
+    report.more = held > 0;
+    report.waiting += held + usize::from(unreadable_records || !indexes_readable);
     let blocked = Mutex::new(HashSet::new());
-    let outcomes: Vec<(String, Vec<ManifestSource>, Fetched)> =
-        futures_util::stream::iter(targets.into_iter().take(MAX_FETCHES_PER_PASS))
-            .map(|(digest, sources)| {
-                let (state, blocked) = (&state, &blocked);
-                async move {
-                    let outcome = fetch_one(state, &digest, &sources, blocked).await;
-                    (digest, sources, outcome)
+    let outcomes: Vec<(String, Vec<ManifestSource>, Attempt)> = futures_util::stream::iter(batch)
+        .map(|(digest, sources)| {
+            let (state, blocked) = (&state, &blocked);
+            async move {
+                let attempt = fetch_one(state, &digest, &sources, blocked).await;
+                (digest, sources, attempt)
+            }
+        })
+        .buffer_unordered(REPAIR_CONCURRENCY)
+        .collect()
+        .await;
+    for (digest, sources, attempt) in outcomes {
+        if attempt.done {
+            // 親が壊れていた間は辿れなかった、保存済みの子を確かめる。
+            let damaged = state
+                .layout()
+                .discard_damaged_below(&digest, &sources)
+                .await;
+            for child in damaged.into_iter().filter(|child| child.digest != digest) {
+                report.more |= !restored.contains(&child.digest);
+                merge_targets(
+                    &mut state.repairs.damaged.lock().unwrap(),
+                    BTreeMap::from([(child.digest, child.sources)]),
+                );
+            }
+            state.repairs.damaged.lock().unwrap().remove(&digest);
+            state.repairs.failures.lock().unwrap().remove(&digest);
+            state.repairs.absent.lock().unwrap().remove(&digest);
+            state.layout().clear_missing(&digest);
+            // 次に壊れた時は、改めて知らせる。
+            {
+                let mut reported = state.repairs.reported.lock().unwrap();
+                for kind in ["later", "missing", "unreadable-file"] {
+                    reported.remove(&format!("{kind}:{digest}"));
                 }
-            })
-            .buffer_unordered(REPAIR_CONCURRENCY)
-            .collect()
-            .await;
-    report.waiting = held + usize::from(unreadable_records);
-    for (digest, sources, outcome) in outcomes {
-        match outcome {
-            Fetched::Done => {
-                state.repairs.damaged.lock().unwrap().remove(&digest);
-                state.repairs.failures.lock().unwrap().remove(&digest);
-                report.fetched.push(digest);
             }
-            Fetched::Gone => {
-                give_up(&state, &digest, &sources).await;
-                report.gone.push(digest);
-            }
-            Fetched::Later => report.waiting += 1,
+            report.fetched.push(digest);
+            continue;
+        }
+        if note_answers(state, &digest, &sources, &attempt).await {
+            report.unavailable.push(digest);
+        } else {
+            report.waiting += 1;
         }
     }
     // 取り直した内容から、拒否を導出し直す（REQ-0101）。子の下の子が分かった時は
     // 次の巡回で取りに行く。
     if !report.fetched.is_empty() {
-        match derive_denials(&state).await {
+        match derive_denials(state).await {
             Ok((next, _)) => {
-                let gone = state.repairs.gone.lock().unwrap();
-                // 取り直したばかりのものだけが残る場合は続けない（退避との繰り返しで、
-                // 間を置かずに取り直し続けないように）。
-                if next
-                    .keys()
-                    .any(|digest| !gone.contains(digest) && !report.fetched.contains(digest))
-                    && report.waiting == 0
-                {
-                    report.more = true;
-                }
+                let mut skip = deferred(state);
+                skip.extend(restored.iter().cloned());
+                skip.extend(report.fetched.iter().cloned());
+                report.more |= next.keys().any(|digest| !skip.contains(digest));
             }
             Err(err) => {
                 tracing::error!(error = %err, "拒否の導出を保存できませんでした。後で再試行します");
@@ -391,67 +713,187 @@ pub(crate) async fn run_pass(state: Arc<AppState>) -> RepairReport {
             }
         }
     }
+    let now = state.repairs.now();
+    report.next_retry = state
+        .repairs
+        .absent
+        .lock()
+        .unwrap()
+        .values()
+        // 時刻を過ぎて次の巡回へ回したものは、すぐに試す。
+        .filter_map(|absence| absence.next_at)
+        .map(|at| at.saturating_duration_since(now))
+        .min();
     report
 }
 
-async fn give_up(state: &Arc<AppState>, digest: &str, sources: &[ManifestSource]) {
-    state
+/// 取得できなかった結果を覚える。どの取得元も明確に答えた（か、取得元が無い）なら、
+/// 次に試す時刻を先へ延ばして `true`。
+async fn note_answers(
+    state: &Arc<AppState>,
+    digest: &str,
+    sources: &[ManifestSource],
+    attempt: &Attempt,
+) -> bool {
+    let now = state.repairs.now();
+    let interval = state
         .repairs
-        .gone
+        .retry_interval
         .lock()
         .unwrap()
-        .insert(digest.to_string());
-    state.repairs.damaged.lock().unwrap().remove(digest);
-    tracing::error!(
-        %digest,
-        "上流から取得できないため修復できません。内容は捨てたままにします（拒否した対象の場合、その config と層は止め切れていない可能性があります）"
-    );
+        .unwrap_or_else(|| RepairSchedule::default().max_backoff);
+    let mut forget = Vec::new();
+    let mut confirmed = false;
+    let settled = !attempt.later;
+    {
+        let mut absent = state.repairs.absent.lock().unwrap();
+        if !settled {
+            if let Some(absence) = absent.get_mut(digest) {
+                absence.next_at = None;
+            }
+            if attempt.answers.is_empty() {
+                return false;
+            }
+        }
+        let absence = absent.entry(digest.to_string()).or_insert_with(|| Absence {
+            next_at: None,
+            definite: Streak::starting(now),
+            not_found: BTreeMap::new(),
+            logged: None,
+        });
+        for (source, answer) in &attempt.answers {
+            if *answer != Answer::NotFound {
+                absence.not_found.remove(source);
+                continue;
+            }
+            let streak = absence
+                .not_found
+                .entry(source.clone())
+                .or_insert_with(|| Streak::starting(now));
+            streak.count += 1;
+            if streak.confirmed(now) {
+                forget.push(source.clone());
+            }
+        }
+        if settled {
+            absence.next_at = Some(now + interval);
+            if let Some((_, answer)) = attempt.answers.last() {
+                if absence.definite.count == 0 {
+                    absence.definite.since = now;
+                }
+                absence.definite.count += 1;
+                confirmed = absence.definite.confirmed(now);
+                if absence.logged != Some(*answer) {
+                    absence.logged = Some(*answer);
+                    tracing::error!(
+                        %digest,
+                        reason = answer.describe(),
+                        "上流から取得できないため、まだ修復できません。間隔を空けて試し続けます（拒否した対象の場合、その config と層は止め切れていない可能性があります）"
+                    );
+                }
+            } else if state.repairs.first_time(format!("no-source:{digest}")) {
+                tracing::error!(%digest, "取り直せる上流が分からないため、まだ修復できません");
+            }
+        }
+    }
+    if !forget.is_empty() {
+        forget_tags(state, digest, sources, &forget).await;
+    }
+    if confirmed {
+        state.layout().mark_missing(digest);
+        if state.repairs.first_time(format!("missing:{digest}")) {
+            tracing::warn!(%digest, "取得できない状態が続くため、回収ではこのマニフェストを参照の無いものとして扱います");
+        }
+    }
+    settled
+}
+
+/// 繰り返し 404 と答えた取得元の、`digest` を指すタグの記録を消す。
+async fn forget_tags(
+    state: &Arc<AppState>,
+    digest: &str,
+    sources: &[ManifestSource],
+    confirmed: &[(String, String)],
+) {
+    // 実体が残っている（読めないだけの）内容を指す記録は、消さない。
+    let exists = match state.layout().blob_path(digest) {
+        Ok(path) => tokio::fs::try_exists(path).await.unwrap_or(true),
+        Err(_) => false,
+    };
+    if exists {
+        return;
+    }
     for source in sources {
+        let key = (source.upstream.clone(), source.repository.clone());
         // 拒否しているタグの記録は残す。消すと、何が取得できていないかが一覧から
         // 分からなくなる。
-        if state.upstreams().find(&source.upstream).is_none()
+        if !confirmed.contains(&key)
             || state.deny().is_repository_denied(&source.repository)
             || state.deny().is_tag_denied(&source.repository, &source.tag)
         {
             continue;
         }
-        if state.layout().forget_tag_if(source, digest).await {
-            tracing::warn!(
+        match state.layout().forget_tag_if(source, digest).await {
+            Ok(true) => tracing::warn!(
+                %digest,
                 upstream = %source.upstream,
                 repository = %source.repository,
                 tag = %source.tag,
-                "修復できない内容を指すタグの記録を消しました。次の要求で記録し直します"
-            );
+                "上流に無い状態が続くため、タグの記録を消しました。次の要求で記録し直します"
+            ),
+            // タグが別の内容を指している。消すものは無い。
+            Ok(false) => {}
+            // 次の再試行でもう一度消す。
+            Err(err) => tracing::warn!(
+                %digest,
+                upstream = %source.upstream,
+                %err,
+                "タグの記録を消せませんでした。後でもう一度消します"
+            ),
         }
     }
 }
 
-/// 拒否の登録の直後に、足りないマニフェストの取得を始め、少しだけ待つ。
-/// まだ取得できていない件数を返す。
+/// 拒否の登録の直後に、足りないマニフェストの取得を始める。config と層も止める
+/// 登録は、少しだけ待つ。まだ取得できていない件数（待った場合）を返す。
 pub(crate) async fn settle(state: &Arc<AppState>, entry: &DenyEntry) -> usize {
-    let entries = std::slice::from_ref(entry);
-    let missing = pending_manifests(state, entries).await.remove(0);
-    if missing.is_empty() {
+    let (count, missing) = refresh_pending(state, entry).await;
+    if count == 0 {
         return 0;
     }
-    // 登録し直しは、断念したものをもう一度試す操作でもある。
-    state
-        .repairs
-        .gone
-        .lock()
-        .unwrap()
-        .retain(|digest| !missing.contains_key(digest));
-    let pass = tokio::spawn(run_pass(state.clone()));
-    // 上限を超えても取得は止めない（タスクは切り離されて続く）。
-    let wait = state.repairs.registration_wait.unwrap_or(REGISTRATION_WAIT);
-    let _ = tokio::time::timeout(wait, pass).await;
+    // 登録し直しは、取得できなかったものをすぐにもう一度試す操作でもある。
+    {
+        let now = state.repairs.now();
+        let mut absent = state.repairs.absent.lock().unwrap();
+        for (digest, absence) in absent.iter_mut() {
+            if missing.contains(digest) {
+                absence.next_at = Some(now);
+            }
+        }
+    }
+    if !entry.include_layers {
+        state.repairs.wake();
+        return 0;
+    }
+    // 直前の登録で上流が待ちの上限までに答えなかった間は、待たない（多くのタグを
+    // 続けて登録しても、1 件ごとに待たせない）。
+    if !state.repairs.upstream_slow.load(Ordering::Relaxed) {
+        let pass = tokio::spawn(run_pass(state.clone(), HashSet::new()));
+        // 上限を超えても取得は止めない（タスクは切り離されて続く）。
+        if tokio::time::timeout(state.repairs.registration_wait(), pass)
+            .await
+            .is_err()
+        {
+            state.repairs.upstream_slow.store(true, Ordering::Relaxed);
+        }
+    }
     state.repairs.wake();
-    let left = pending_manifests(state, entries).await.remove(0).len();
+    let (left, _) = refresh_pending(state, entry).await;
     if left > 0 {
         tracing::warn!(
             target = %entry.value,
             pending = left,
-            "拒否の対象のマニフェストの一部をまだ取得できていません。裏で再試行します"
+            "拒否の対象のマニフェストの一部を、まだ取得できていないか拒否に加え終えていません。裏で再試行します"
         );
     }
     left
@@ -466,18 +908,21 @@ impl<T> Drop for AbortOnDrop<T> {
     }
 }
 
-/// 修復の巡回を裏で続ける。一時的な失敗が残る間は間隔を延ばしながら再試行し、
-/// 何も残っていなければ、拒否の登録などの合図まで待つ。
+/// 修復の巡回を裏で続ける。失敗が残る間は間隔を空けて再試行し、何も残って
+/// いなければ、拒否の登録などの合図まで待つ。
 pub(crate) fn spawn(
     state: Arc<AppState>,
     schedule: RepairSchedule,
     reports: Option<UnboundedSender<RepairReport>>,
 ) -> JoinHandle<()> {
+    *state.repairs.retry_interval.lock().unwrap() = Some(schedule.max_backoff);
     tokio::spawn(async move {
         let mut delay = schedule.initial_backoff;
+        // 直前の待ちの後に修復できたもの。
+        let mut restored = HashSet::new();
         loop {
             // 巡回の異常終了で、以後の再試行まで止めない。
-            let mut pass = AbortOnDrop(tokio::spawn(run_pass(state.clone())));
+            let mut pass = AbortOnDrop(tokio::spawn(run_pass(state.clone(), restored.clone())));
             let report = (&mut pass.0).await.unwrap_or_else(|err| {
                 tracing::error!(%err, "保存内容の修復の処理が異常終了しました");
                 RepairReport {
@@ -485,27 +930,79 @@ pub(crate) fn spawn(
                     ..RepairReport::default()
                 }
             });
-            let progressed = !report.fetched.is_empty() || !report.gone.is_empty();
             if let Some(reports) = &reports {
                 let _ = reports.send(report.clone());
             }
-            if progressed {
+            if !report.fetched.is_empty() {
                 delay = schedule.initial_backoff;
-                if report.more {
-                    continue;
-                }
             }
-            if report.waiting > 0 {
-                tokio::select! {
-                    () = tokio::time::sleep(delay) => {
+            restored.extend(report.fetched.iter().cloned());
+            // 修復できたものと取得できないと分かったものは対象から外れるので、
+            // 間を置かない巡回は必ず終わる。
+            if report.more && !(report.fetched.is_empty() && report.unavailable.is_empty()) {
+                continue;
+            }
+            restored.clear();
+            let backoff = (report.waiting > 0).then_some(delay);
+            if backoff.is_none() {
+                delay = schedule.initial_backoff;
+            }
+            let Some(wait) = backoff.into_iter().chain(report.next_retry).min() else {
+                state.repairs.wake.notified().await;
+                continue;
+            };
+            tokio::select! {
+                () = tokio::time::sleep(wait) => {
+                    if backoff == Some(wait) {
                         delay = (delay * 2).min(schedule.max_backoff);
                     }
-                    () = state.repairs.wake.notified() => {}
                 }
-            } else {
-                delay = schedule.initial_backoff;
-                state.repairs.wake.notified().await;
+                () = state.repairs.wake.notified() => {}
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// REQ-0099: 同じダイジェストの取得元は、重ならないように足し合わせる。
+    #[test]
+    fn merging_targets_keeps_every_source_once() {
+        let source = |repository: &str| ManifestSource {
+            upstream: "docker.io".to_string(),
+            repository: repository.to_string(),
+            tag: "t".to_string(),
+        };
+        let digest = "d".to_string();
+        let mut targets = BTreeMap::from([(digest.clone(), vec![source("a"), source("b")])]);
+        merge_targets(
+            &mut targets,
+            BTreeMap::from([(digest.clone(), vec![source("b"), source("c")])]),
+        );
+        assert_eq!(targets[&digest], ["a", "b", "c"].map(source));
+    }
+
+    /// REQ-0099: 修復できたのに対象に残り続けるものがあっても、間を置かない巡回は
+    /// 続かない。
+    #[test]
+    fn restored_targets_do_not_keep_the_immediate_pass_running() {
+        let targets: Vec<(String, ())> = (0..MAX_FETCHES_PER_PASS * 2)
+            .map(|i| (format!("{i:04}"), ()))
+            .collect();
+        let mut restored = HashSet::new();
+        let mut passes = 0;
+        loop {
+            let (batch, held) = select_batch(targets.clone(), &restored, &BTreeMap::new());
+            passes += 1;
+            restored.extend(batch.into_iter().map(|(digest, ())| digest));
+            if held == 0 {
+                break;
+            }
+            assert!(passes <= 2, "巡回が終わらない");
+        }
+        let (batch, held) = select_batch(targets, &restored, &BTreeMap::new());
+        assert!(batch.is_empty() && held == 0);
+    }
 }

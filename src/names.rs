@@ -83,6 +83,17 @@ pub fn is_valid_tag(tag: &str) -> bool {
         && tag.len() <= MAX_TAG_LEN
 }
 
+/// 内容から計算したダイジェストが `digest` と一致するか。扱えないアルゴリズムは
+/// 不一致とする。
+pub(crate) fn digest_matches(digest: &str, content: &[u8]) -> bool {
+    use sha2::Digest;
+    match digest.split_once(':') {
+        Some(("sha256", hex_part)) => hex::encode(sha2::Sha256::digest(content)) == hex_part,
+        Some(("sha512", hex_part)) => hex::encode(sha2::Sha512::digest(content)) == hex_part,
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

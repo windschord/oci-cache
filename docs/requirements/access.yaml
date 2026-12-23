@@ -608,15 +608,18 @@ requirements:
       alternatives_rejected:
         - 起動時にはリポジトリの拒否だけを導出する方式（タグの拒否の登録の途中で停止した分が欠けたままになる）
         - 指定の無い登録に指定を推測して付ける方式（運用者が求めていない層まで止まり、他のイメージを巻き込む）
+    design_refs:
+      - https://github.com/windschord/oci-cache/pull/68
     verification:
       - kind: server-test
         ref: tests/access.rs::startup_completes_tag_denials_interrupted_during_registration
       - kind: server-test
         ref: tests/access.rs::denied_content_stays_denied_through_every_repair_step
 
+
   - id: REQ-0102
     title: 保存していないマニフェストの取得による config と層の拒否
-    statement: 運用者が config と層（layer）も止める指定でタグかリポジトリ参照を拒否した時、システムは導出に必要で保存していないマニフェスト（マニフェストリストの子を含む）を上流レジストリから取得し、その config と層も拒否しなければならない。取得した内容は、拒否している間は返してはならない。取得できていないものがある間は、登録の操作に成功と応答せず、拒否の一覧とログで分かるようにし、後で再試行しなければならない。登録の応答は上流レジストリの応答を 5 秒より長く待ってはならない
+    statement: 運用者が config と層（layer）も止める指定でタグかリポジトリ参照を拒否した時、システムは導出に必要で保存していないマニフェスト（マニフェストリストの子を含む）を上流レジストリから取得し、その config と層も拒否しなければならない。取得した内容は、拒否している間は返してはならない。取得できていないもの、または拒否に加え終えていないものがある間は、登録の操作に成功と応答せず、拒否の一覧とログで分かるようにし、後で再試行しなければならない。登録の応答は上流レジストリの応答を 5 秒より長く待ってはならない
     type: functional
     status: active
     priority: must
@@ -625,7 +628,7 @@ requirements:
     terms: [マニフェスト, 上流レジストリ]
     tags: [access, security]
     rationale:
-      why: マニフェストリストの子のうち取得していないアーキテクチャの分は内容を読めず、config と層が拒否から漏れ、漏れたことが運用者に分からなかった（Issue 64）。子のマニフェストのダイジェストは先に拒否しているので、取得して保存しても配信されない。保存するのは、再起動や再試行のたびに取り直さないため。取得の間もリポジトリ参照と分かった分の拒否は有効にする。上流に無い子は一覧に残して繰り返し問い合わせず、登録し直すともう一度試す
+      why: マニフェストリストの子のうち取得していないアーキテクチャの分は内容を読めず、config と層が拒否から漏れ、漏れたことが運用者に分からなかった（Issue 64）。子のマニフェストのダイジェストは先に拒否しているので、取得して保存しても配信されない。保存するのは、再起動や再試行のたびに取り直さないため。取得の間もリポジトリ参照と分かった分の拒否は有効にする。取得できても拒否への追加が終わるまでは止め切れていないので、成功とはしない。上流に無い子は一覧に残して最長の間隔で試し続け、登録し直すとすぐにもう一度試す。直前の登録で上流が 5 秒以内に答えず、その取得がまだ終わっていない間は、続く登録は待たずに応答する（多くのタグを続けて拒否しても 1 件ごとに待たせない）。一覧の未取得の分は、最後の巡回か登録で分かった内容を返し、表示のたびにマニフェストを読み直さない
       source: 2026-12-22 運用者の指示（Issue 66）
       decided_at: 2026-12-22
       alternatives_rejected:
@@ -637,6 +640,8 @@ requirements:
         op: "<="
         value: 5
         unit: s
+    design_refs:
+      - https://github.com/windschord/oci-cache/pull/68
     verification:
       - kind: server-test
         ref: tests/access.rs::denial_with_layers_covers_children_that_are_not_cached
@@ -648,6 +653,12 @@ requirements:
         ref: tests/access.rs::registration_does_not_wait_for_a_slow_upstream
       - kind: e2e
         ref: e2e/tests/admin.spec.js::タグを選んだ拒否で登録済みだが問題がある分は、拒否した件数に数える
+      - kind: server-test
+        ref: tests/access.rs::the_denylist_reports_pending_counts_without_reading_the_manifests
+      - kind: server-test
+        ref: tests/access.rs::a_fetched_child_that_is_not_yet_denied_is_still_pending
+
+
 
   - id: REQ-0103
     title: 読めない記録や内容がある時のタグの拒否の登録
@@ -666,6 +677,8 @@ requirements:
       alternatives_rejected:
         - 何も登録せず失敗にする方式（1 つの上流の記録が壊れるだけで、どのタグも拒否できなくなる）
         - 成功と応答する方式（止め切れていないことに気付けない）
+    design_refs:
+      - https://github.com/windschord/oci-cache/pull/68
     verification:
       - kind: server-test
         ref: tests/access.rs::tag_denial_is_registered_when_a_tag_index_is_broken

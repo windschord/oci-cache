@@ -78,10 +78,10 @@ function renderRow(entry, derivedCount) {
       entry.include_layers ? "（config と層を含む）" : ""
     }`;
     target.append(note);
-    // REQ-0102: まだ取得できていないマニフェストがあると、止め切れていない。
+    // REQ-0102: 取得か拒否への追加が終わっていないマニフェストがあると、止め切れていない。
     if (entry.pending_manifests?.length) {
       const pending = document.createElement("small");
-      pending.textContent = `未取得のマニフェスト ${entry.pending_manifests.length} 件（止め切れていない可能性があります）`;
+      pending.textContent = `未完了のマニフェスト ${entry.pending_manifests.length} 件（止め切れていない可能性があります）`;
       target.append(document.createElement("br"), pending);
     }
   }

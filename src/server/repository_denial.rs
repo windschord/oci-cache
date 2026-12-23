@@ -84,6 +84,7 @@ pub(super) async fn extend_repository(
     repository: &str,
     contents: TagContents,
 ) -> Result<(), DenyError> {
+    state.check_denial_extend_failure(&contents.blobs)?;
     let (state, repository) = (state.clone(), repository.to_string());
     // タスクの異常終了は panic にせず誤りとして返す。呼び出し側が、リポジトリの拒否は
     // 登録済みであることの応答や、何が止め切れていないかの記録を失わないようにする。
@@ -104,6 +105,7 @@ pub(super) async fn extend_tag(
     tag: &str,
     contents: TagContents,
 ) -> Result<(), DenyError> {
+    state.check_denial_extend_failure(&contents.blobs)?;
     let (state, repository, tag) = (state.clone(), repository.to_string(), tag.to_string());
     tokio::task::spawn_blocking(move || {
         state
@@ -178,11 +180,8 @@ async fn register_task(
         names.dedup();
     }
     records.append(&mut incomplete);
-    let pending = if entry.include_layers {
-        repair::settle(&state, &entry).await
-    } else {
-        0
-    };
+    // config と層を止めない登録でも、足りないマニフェストがあれば取りに行かせる。
+    let pending = repair::settle(&state, &entry).await;
     // 要求した側の接続が切れても記録が残るよう、登録する側のタスクで出す。
     tracing::warn!(kind = ?entry.kind, value = %entry.value, "拒否リストへ登録しました");
     if !records.is_empty() {

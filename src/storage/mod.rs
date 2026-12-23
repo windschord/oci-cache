@@ -32,8 +32,9 @@ pub use deny_index::{
 pub use integrity::{IntegrityHook, IntegrityReport, IntegrityStage, INTEGRITY_SAMPLE_BYTES};
 pub use maintenance::{spawn_maintenance, MaintenanceSchedule};
 pub use prune::{PruneHook, PruneReport, PruneStage, RouteRecords, TagStateKey, TagStateRecords};
+pub(crate) use repair::LocalManifest;
 pub use repair::{DamagedManifest, ManifestSource};
-pub use tag_index::TagIndex;
+pub use tag_index::{ReadFault, TagIndex};
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -94,6 +95,10 @@ pub struct Layout {
     prune_hook: Option<PruneHook>,
     /// 参照を辿るために読み込むマニフェストの最大の大きさ（バイト。REQ-0087）。
     max_manifest_bytes: u64,
+    /// 上流に繰り返し無いと答えられたマニフェスト（主記憶のみ。[`Layout::mark_missing`]）。
+    known_missing: std::sync::Mutex<HashSet<String>>,
+    /// 読み取りを失敗させる差し込み口（テスト用）。
+    read_fault: Option<ReadFault>,
 }
 
 impl Layout {
@@ -142,6 +147,8 @@ impl Layout {
             route_records: None,
             prune_hook: None,
             max_manifest_bytes: crate::cache::DEFAULT_MAX_MANIFEST_BYTES,
+            known_missing: Default::default(),
+            read_fault: None,
         })
     }
 
@@ -695,7 +702,7 @@ impl Layout {
         let dir = self
             .ensure_upstream_layout(upstream_id)
             .map_err(BlobFetchError::Io)?;
-        Ok(TagIndex::new(dir))
+        Ok(TagIndex::new(dir).with_read_fault(self.read_fault.clone()))
     }
 
     pub async fn get_tag(
@@ -1059,6 +1066,11 @@ impl Layout {
         (walked.contents, walked.unreadable)
     }
 
+    /// 保存されているマニフェスト自身の config と layers。読めなければ空。
+    pub(crate) async fn leaves_of(&self, digest: &str) -> Vec<String> {
+        self.referenced_digests(digest, true).await.leaves
+    }
+
     /// [`Layout::walk_contents`] に加えて、保存されていないために先を辿れなかった
     /// マニフェストと、その取得元を返す（REQ-0099 / REQ-0102）。
     pub async fn walk_detail(&self, roots: Vec<TagRoot>) -> Walk {
@@ -1067,46 +1079,69 @@ impl Layout {
         let mut unreadable = std::collections::BTreeSet::new();
         let mut walked = Walk::default();
         let mut queue = Vec::new();
-        // 根のダイジェスト → (タグの表示名, タグ索引に載っているか, 取得元)
-        let mut direct: std::collections::HashMap<String, (String, bool, Vec<ManifestSource>)> =
-            Default::default();
+        // 根のダイジェスト → (タグの表示名, タグ索引に載っているか)
+        let mut direct: std::collections::HashMap<String, (String, bool)> = Default::default();
+        // ダイジェスト → そこへ辿り着く全ての根の取得元
+        let mut sources: std::collections::HashMap<
+            String,
+            std::collections::BTreeSet<ManifestSource>,
+        > = Default::default();
         for root in roots {
-            let source = ManifestSource::of(&root);
-            let known =
-                direct
-                    .entry(root.digest.clone())
-                    .or_insert((root.label, false, Vec::new()));
+            sources
+                .entry(root.digest.clone())
+                .or_default()
+                .extend(ManifestSource::of(&root));
+            let known = direct
+                .entry(root.digest.clone())
+                .or_insert((root.label, false));
             known.1 |= root.indexed;
-            known.2.extend(source);
             if manifests.insert(root.digest.clone()) {
                 queue.push((root.digest.clone(), root.digest));
             }
         }
+        // ダイジェスト → 子。読むのは 1 回だけで、取得元が増えた時は子へ伝え直す。
+        let mut children: std::collections::HashMap<String, Vec<String>> = Default::default();
+        let mut missing: Vec<(String, u8)> = Vec::new();
         while let Some((digest, root)) = queue.pop() {
-            let referenced = self.referenced_digests(&digest, true).await;
-            let (label, indexed, sources) = &direct[&root];
-            let is_root = direct.contains_key(&digest);
-            let missing_indexed_root =
-                referenced.missing && direct.get(&digest).is_some_and(|known| known.1);
-            if referenced.unreadable || missing_indexed_root {
-                unreadable.insert(label.clone());
+            if !children.contains_key(&digest) {
+                let referenced = self.referenced_digests(&digest, true).await;
+                let (label, _) = &direct[&root];
+                let is_root = direct.contains_key(&digest);
+                let indexed = direct.get(&digest).is_some_and(|known| known.1);
+                let missing_indexed_root = referenced.missing && indexed;
+                if referenced.unreadable || missing_indexed_root {
+                    unreadable.insert(label.clone());
+                }
+                if referenced.missing {
+                    let class = match (missing_indexed_root, is_root) {
+                        (true, _) => 0,
+                        (false, true) => 1,
+                        (false, false) => 2,
+                    };
+                    missing.push((digest.clone(), class));
+                }
+                blobs.extend(referenced.leaves);
+                children.insert(digest.clone(), referenced.children);
             }
-            if referenced.missing {
-                let target = if missing_indexed_root {
-                    &mut walked.missing_roots
-                } else if is_root && !indexed {
-                    &mut walked.missing_revalidated
-                } else {
-                    &mut walked.missing_children
-                };
-                target.insert(digest.clone(), sources.clone());
-            }
-            blobs.extend(referenced.leaves);
-            for child in referenced.children {
-                if manifests.insert(child.clone()) {
-                    queue.push((child, root.clone()));
+            let inherited = sources.get(&digest).cloned().unwrap_or_default();
+            for child in &children[&digest] {
+                let known = sources.entry(child.clone()).or_default();
+                let before = known.len();
+                known.extend(inherited.iter().cloned());
+                let grown = known.len() > before;
+                if manifests.insert(child.clone()) || grown {
+                    queue.push((child.clone(), root.clone()));
                 }
             }
+        }
+        for (digest, class) in missing {
+            let target = match class {
+                0 => &mut walked.missing_roots,
+                1 => &mut walked.missing_revalidated,
+                _ => &mut walked.missing_children,
+            };
+            let found = sources.get(&digest).cloned().unwrap_or_default();
+            target.insert(digest, found.into_iter().collect());
         }
         // マニフェストと config・layers が同じダイジェストになることは
         // ないが、万一重なっても、止める範囲を広げないよう前者を優先する。
@@ -1260,7 +1295,18 @@ impl Layout {
                 .referenced_digests(&digest, direct.contains(&digest))
                 .await;
             // タグが直接指すマニフェストが無い場合も、辿れない（子が無いのは普通）。
-            if referenced.unreadable || (referenced.missing && direct.contains(&digest)) {
+            // 上流に繰り返し無いと答えられたマニフェストは、参照を持たないものとする。
+            // そのマニフェストだけが指す層は回収されうるが、戻れば取得し直せる。
+            // 保存し直されたものは、その印を外す。
+            let known_missing = if referenced.missing {
+                self.lock_missing().contains(&digest)
+            } else {
+                self.lock_missing().remove(&digest);
+                false
+            };
+            if referenced.unreadable
+                || (referenced.missing && !known_missing && direct.contains(&digest))
+            {
                 live.unreadable.push(digest.clone());
             }
             // config・layers はマニフェストが指す葉であり、OCI の仕様上

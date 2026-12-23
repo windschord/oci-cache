@@ -537,7 +537,7 @@ requirements:
 
   - id: REQ-0098
     title: 壊れたタグの記録の作り直し
-    statement: 起動時に上流のタグの記録（index.json）を解析できない場合、システムは壊れた記録を 1 つだけ退避し、保存済みのタグの再検証状態と保存内容から記録を作り直して、起動を続けなければならない。作り直せないタグは、次の取得要求で記録し直さなければならない。タグの記録を読めない間も、システムは保存領域の上限による退避を行わなければならず、その記録が指しうる内容を回収してはならない。タグの記録の書き込みは、途中で停止しても中身の欠けた記録が残らない順序で行わなければならない
+    statement: 起動時に上流のタグの記録（index.json）を解析できない場合、システムは壊れた記録を 1 つだけ退避し、保存済みのタグの再検証状態と保存内容から記録を作り直して、起動を続けなければならない。保存内容の有無を確かめられないタグは、作り直す記録に含めなければならない。作り直せないタグは、次の取得要求で記録し直さなければならない。タグの記録の読み取りそのものに失敗した場合、システムは記録を退避も作り直しもせずに残さなければならない。読み取りや作り直しに失敗した場合、システムは起動を続け、起動し直さなくても後でやり直し、記録を使えるようになれば保存内容の検査をやり直さなければならない。タグの記録を使えない間も、システムは保存領域の上限による退避を行わなければならず、その記録が指しうる内容を回収してはならない
     type: functional
     status: active
     priority: must
@@ -546,14 +546,17 @@ requirements:
     terms: [上流レジストリ]
     tags: [storage]
     rationale:
-      why: 壊れたタグの記録が残ると、タグを記録できず、管理画面の一覧とタグの拒否が失敗し、退避と回収が止まって保存領域の上限が効かなくなる。運用者は手で直したくなく、起動し直せば直ることを求めている。退避先（index.json.broken）を 1 つに限り上書きするのは、原因の調査に直前の内容は要るが、写しが増え続けてはならないため。壊れた記録を置き換えるまで残すので、途中で停止しても次の起動でやり直せる。作り直しの元はタグの再検証状態（index.redb）で、指す内容が保存されているものに限る。再検証状態の無いタグ（記録が永続化される前に停止した分など）は作り直せないが、次の要求で記録し直される。読めない間の退避は、タグの再検証状態が指すマニフェストを代わりに保護する（退避した内容は取り直せるが、退避を止めるとディスクを使い切る）。一方、回収は共有している層を消しうるので見送る。書き込みは、一時ファイルを同期してから改名し、ディレクトリも同期する
+      why: 壊れたタグの記録が残ると、タグを記録できず、管理画面の一覧とタグの拒否が失敗し、退避と回収が止まって保存領域の上限が効かなくなる。運用者は手で直したくなく、起動し直せば直ることを求めている。退避先（index.json.broken）を 1 つに限り上書きするのは、原因の調査に直前の内容は要るが、写しが増え続けてはならないため。壊れた記録を置き換えるまで残すので、途中で停止しても次の起動でやり直せる。ハードリンクを作れないファイルシステムでは写して残す。読み取りの誤り（装置の一時的な不調など）は壊れた証拠ではないので、解析できない場合と区別して残す。mediaType は OCI Image Index で省略できるので、無くても解析できる記録として扱う。作り直しの元はタグの再検証状態（index.redb）で、指す内容が保存されているものと、有無を確かめられないもの（落とすと戻らないが、含めて内容が無ければ取り直せる）。再検証状態の無いタグは作り直せないが、次の要求で記録し直される。使えない間の退避は、タグの再検証状態が指すマニフェストを代わりに保護する（退避した内容は取り直せるが、退避を止めるとディスクを使い切る）。一方、回収は共有している層を消しうるので見送る。書き込みは、電源断で中身の欠けた記録が残らないように、一時ファイルを同期してから改名し、ディレクトリも同期する。改名の後の同期の失敗は、書けた内容を失敗として扱わないように警告にとどめる
       source: 2026-12-22 運用者の指示（Issue 66）
       decided_at: 2026-12-22
       alternatives_rejected:
+        - 読み取りに失敗した記録も退避して作り直す方式（一時的な不調で健全な記録を失う）
         - 壊れた記録を空の記録として扱う方式（参照されている内容を回収してしまう）
         - 壊れた記録を日時つきの名前ですべて残す方式（繰り返し壊れると増え続ける）
         - 読めない間は退避も止める方式（保存領域の上限が効かない）
         - 保存済みのマニフェストからタグを推定する方式（マニフェストはタグ名を持たない）
+    design_refs:
+      - https://github.com/windschord/oci-cache/pull/68
     verification:
       - kind: server-test
         ref: tests/access.rs::broken_tag_index_is_rebuilt_on_startup
@@ -561,10 +564,19 @@ requirements:
         ref: tests/access.rs::unreadable_tag_index_neither_stops_eviction_nor_loses_shared_layers
       - kind: server-test
         ref: tests/access.rs::rebuilt_tag_index_protects_shared_layers_from_collection
+      - kind: server-test
+        ref: tests/access.rs::a_tag_index_without_a_media_type_is_accepted
+      - kind: server-test
+        ref: tests/access.rs::rebuild_keeps_tags_whose_content_cannot_be_checked
+      - kind: server-test
+        ref: tests/access.rs::a_tag_index_that_cannot_be_read_is_kept_and_read_again
+      - kind: server-test
+        ref: tests/access.rs::a_failed_rebuild_is_retried_in_the_background
+
 
   - id: REQ-0099
     title: 壊れた保存内容の破棄と取り直し
-    statement: 起動時に、タグの記録と拒否リストから辿れる保存済みのマニフェストのうち、装置の誤りで読めないものと、内容から計算したダイジェストが保存名と一致しないもの、およびタグの記録が指すのに保存されていないものがある場合、システムは壊れた内容を捨て、上流レジストリから匿名で取り直さなければならない。取り直しは待ち受けの開始を遅らせてはならない。上流レジストリに届かない場合は、起動を続けて裏で間隔を延ばしながら再試行しなければならない。上流レジストリに無いか匿名で取得できない場合は、捨てたままとし、繰り返し問い合わせてはならない。ダイジェストが保存名と一致するのに解析できない内容は、取り直してはならない
+    statement: 起動時に、タグの記録と拒否リストから辿れる保存済みのマニフェストのうち、内容から計算したダイジェストが読み直しても保存名と一致しないものがある場合、システムはその内容を捨てなければならない。装置の誤りで読めないものがある場合、システムは内容を消さずに残し、照合できる内容を取り直せた時に置き換え、後で読めて一致すればそのまま使わなければならない。捨てたもの、読めないもの、およびタグの記録が指すのに保存されていないものは、上流レジストリから取り直さなければならない。取り直した内容は、認証情報を用いない問い合わせで取得できることを確認できた場合に限り保存しなければならない。取り直しは待ち受けの開始を遅らせてはならない。取り直した内容から辿れる保存済みのマニフェストも、同じように確かめなければならない。取り直しでは、そのマニフェストへ辿れるすべての取得元を対象にしなければならない。取り直せない場合も、システムは起動を続け、断念せずに再試行しなければならない。上流レジストリに届かない場合や匿名のトークンを取得できない場合は間隔を延ばしながら、上流レジストリに無いか匿名で取得できないか大きさの上限を超えると答えられた場合は最長の間隔で再試行しなければならない。システムは、同じダイジェストへの 404 が 3 回以上かつ 2 時間以上続いた場合を除き、取り直せないことを理由にタグの記録を消してはならない。拒否しているタグの記録と、実体が残っている内容を指す記録は消してはならない。上流レジストリに無いか匿名で取得できない状態が 3 回以上かつ 2 時間以上続いたマニフェストの記録が残っていても、システムは回収を続けなければならない。回数は主記憶に持ち、起動し直すと数え直す。ダイジェストが保存名と一致するのに解析できない内容は、取り直してはならない
     type: functional
     status: active
     priority: must
@@ -573,10 +585,13 @@ requirements:
     terms: [マニフェスト, ダイジェスト, 上流レジストリ]
     tags: [storage]
     rationale:
-      why: 壊れたマニフェストが残ると、その内容の配信と拒否の導出が失敗し続ける。取り直せる内容は、運用者が何もしなくても元に戻す。確かめるのはマニフェスト（大きさは REQ-0087 の上限以下）だけで、config と層は読まない。起動の時間が保存量に比例して延びないようにするためで、層の破損は抜き取り検査（REQ-0077）が見つける。取り直しは同時に 2 件まで、1 回の巡回で 64 件までとし、一時的な失敗は 30 秒から倍々に延ばして最長 1 時間ごとに再試行する（止まった上流を叩き続けず、復旧の後は 1 時間以内に直る）。一時的に失敗した上流へは同じ巡回で重ねて問い合わせず、失敗の少ないものから試す。未修復の一覧は専用には保存せず、タグの記録が指すのに無いことから毎回求めるので、途中で停止しても次の起動で続きから行う。上流に無い内容を指すタグの記録は消し（拒否しているタグは残す）、回収（REQ-0025）が止まり続けないようにする。ダイジェストが一致して解析できない内容は、上流が同じものを返すので取り直しても直らない
+      why: 壊れたマニフェストが残ると、その内容の配信と拒否の導出が失敗し続ける。取り直せる内容は、運用者が何もしなくても元に戻す。確かめるのはマニフェスト（大きさは REQ-0087 の上限以下）だけで、config と層は読まない。起動の時間が保存量に比例して延びないようにするためで、層の破損は抜き取り検査（REQ-0077）が見つける。ダイジェストの不一致は壊れた証拠なので捨てる（一時的な読み違いで健全な内容を失わないように、一度読み直してから決める。壊れた内容は配信にも復元にも使えないので、退避せず消す）。読み取りの誤りは壊れた証拠ではないので残す。取り直しは同時に 2 件まで、1 回の巡回で 64 件までとし、一時的な失敗は 30 秒から倍々に延ばして最長 1 時間ごとに再試行する（止まった上流を叩き続けず、復旧の後は 1 時間以内に直る）。一時的に失敗した上流へは同じ巡回で重ねて問い合わせず、失敗の少ないものから試す。断念しないのは、途中の中継や上流の一時的な誤応答でも、何もしなくても戻るようにするため。タグの記録を消すのと回収を続けるのを 3 回かつ 2 時間にしたのは、1 回の誤応答や 1 時間程度の不調では達せず、1 時間ごとの再試行で 3 回目が 2 時間後になるため。匿名の拒否やトークンの失敗は、記録を消す理由にしない。回収ではそのマニフェストを参照の無いものとして扱う。そのマニフェストだけが指す層は回収されうるが、戻れば取得し直せる（他の現役のマニフェストと共有する層は残る）。未修復の一覧は専用には保存せず、タグの記録が指すのに無いことから毎回求めるので、途中で停止しても次の起動で続きから行う。ダイジェストが一致して解析できない内容は、上流が同じものを返すので取り直しても直らない
       source: 2026-12-22 運用者の指示（Issue 66）
       decided_at: 2026-12-22
       alternatives_rejected:
+        - 読み取りの誤りで内容を消す方式（瞬断で健全な内容を失う）
+        - 記録を消すまで回収を止め続ける方式（匿名の拒否の記録は消さないので、回収が止まったままになる）
+        - 1 回の否定の答えで断念してタグの記録を消す方式（一時的な誤応答で、再起動まで直らず記録も失う）
         - 起動時にすべての blob のハッシュを確かめる方式（保存量が大きいと起動が長く止まる）
         - 次に要求された時にだけ取り直す方式（直るまで拒否の導出が欠けるおそれがあり、運用者の対応なしに直らない）
         - 取り直しを終えてから待ち受けを始める方式（上流が止まると起動できない）
@@ -597,23 +612,69 @@ requirements:
         op: "=="
         value: 64
         unit: 件
+      - subject: storage.repair.confirm_answers
+        op: "=="
+        value: 3
+        unit: 回
+      - subject: storage.repair.confirm_span
+        op: "=="
+        value: 2
+        unit: h
+    design_refs:
+      - https://github.com/windschord/oci-cache/pull/68
     verification:
       - kind: server-test
         ref: tests/access.rs::damaged_manifest_is_discarded_and_fetched_again
       - kind: server-test
         ref: tests/access.rs::repair_is_retried_in_the_background_until_the_upstream_returns
       - kind: server-test
-        ref: tests/access.rs::content_gone_upstream_is_given_up_and_not_retried
+        ref: tests/access.rs::content_missing_upstream_is_retried_and_its_record_removed_only_when_persistent
       - kind: server-test
         ref: tests/access.rs::unparsable_content_matching_its_digest_is_not_refetched
       - kind: server-test
         ref: tests/access.rs::a_failing_repair_does_not_block_the_others
       - kind: server-test
         ref: tests/access.rs::repair_waits_while_free_space_is_below_the_floor
+      - kind: server-test
+        ref: tests/access.rs::a_failing_token_endpoint_is_retried_not_given_up
+      - kind: server-test
+        ref: tests/access.rs::one_negative_answer_neither_gives_up_nor_removes_the_tag_record
+      - kind: server-test
+        ref: tests/access.rs::a_restart_counts_the_missing_answers_again
+      - kind: server-test
+        ref: tests/access.rs::many_missing_answers_in_a_short_time_do_not_remove_the_record
+      - kind: server-test
+        ref: tests/access.rs::two_missing_answers_far_apart_do_not_remove_the_record
+      - kind: server-test
+        ref: tests/access.rs::denials_and_token_failures_never_remove_the_tag_record
+      - kind: server-test
+        ref: tests/access.rs::a_denied_tag_keeps_its_record
+      - kind: server-test
+        ref: tests/access.rs::collection_resumes_once_a_missing_manifest_is_confirmed
+      - kind: server-test
+        ref: tests/access.rs::an_unreadable_manifest_is_kept_until_a_verified_refetch_replaces_it
+      - kind: server-test
+        ref: tests/access.rs::a_manifest_that_becomes_readable_is_dropped_from_the_repair_list
+      - kind: server-test
+        ref: tests/access.rs::a_single_bad_read_does_not_discard_a_healthy_manifest
+      - kind: server-test
+        ref: tests/access.rs::registering_without_layers_still_wakes_the_repair_for_a_missing_root
+      - kind: server-test
+        ref: tests/access.rs::every_source_of_a_shared_digest_is_tried
+      - kind: server-test
+        ref: tests/access.rs::a_child_shared_by_several_roots_keeps_every_source
+      - kind: server-test
+        ref: tests/access.rs::a_damaged_child_denied_by_digest_is_refetched_through_its_parent
+      - kind: server-test
+        ref: tests/access.rs::children_of_a_restored_parent_are_checked_too
+      - kind: server-test
+        ref: tests/access.rs::removing_a_tag_record_is_retried_after_a_failure
+
+
 
   - id: REQ-0100
     title: 壊れていたことと修復の経過の記録
-    statement: システムは、保存内容の破損を見つけた時と、それを修復した時、後で再試行する時、修復できずに捨てた時のそれぞれで、対象と結果が分かるログを出力しなければならない
+    statement: システムは、保存内容の破損や読み取りの失敗を見つけた時、修復した時、後で再試行する時、上流レジストリに無いか匿名で取得できないと分かった時、およびタグの記録を消した時に、対象と結果が分かるログを出力しなければならない。同じ対象の同じ状態が続く間は、再試行のたびに出力してはならない
     type: functional
     status: active
     priority: must
@@ -621,12 +682,16 @@ requirements:
     depends_on: [REQ-0098, REQ-0099]
     tags: [storage, observability]
     rationale:
-      why: 自動で直すと、運用者は壊れたこと自体に気付けない。ディスクの不調などの原因を追えるように、何が壊れ、直ったのかをログから分かるようにする。再試行の知らせは対象ごとに最初の 1 回に限り、止まった上流の間にログがあふれないようにする
+      why: 自動で直すと、運用者は壊れたこと自体に気付けない。ディスクの不調などの原因を追えるように、何が壊れ、直ったのかをログから分かるようにする。知らせは状態が変わった時に限り、直らない状態が長く続いてもログがあふれないようにする
       source: 2026-12-22 運用者の指示（Issue 66）
       decided_at: 2026-12-22
       alternatives_rejected:
         - 直した件数だけを起動の終わりに出す方式（何が壊れたか分からない）
         - 再試行のたびに失敗を出力する方式（上流が長く止まるとログがあふれる）
+    design_refs:
+      - https://github.com/windschord/oci-cache/pull/68
     verification:
       - kind: server-test
         ref: tests/platform.rs::executable_repairs_broken_storage_and_logs_it_while_upstream_is_down
+      - kind: server-test
+        ref: tests/access.rs::refetching_and_being_unavailable_are_logged
