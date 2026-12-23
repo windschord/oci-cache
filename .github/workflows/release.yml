@@ -5,13 +5,15 @@
 # 公開リポジトリなので arm64 のランナーがそのまま使え、クロスコンパイルの
 # 仕組みを持ち込まずに実機と同じ組み合わせで組める。
 #
-# タグの実行では、ビルドの前に verify ジョブで「タグと Cargo.toml の版の一致」と
+# タグの実行では、ビルドの前に verify ジョブで「タグの形」「タグと Cargo.toml の版の一致」と
 # 「タグの指すコミットが main にあり CI が成功している」ことを確かめる。
+# リリース候補（vX.Y.Z-rc.N）は GitHub のプレリリースとして公開し、latest にしない。
 # 手順は docs/release.md。
 name: release
 
 on:
   push:
+    # リリース候補（v0.1.0-rc.1 など）もここに一致する。形の検査は verify で行う
     tags: ["v*"]
   # タグを打つ前に両アーキテクチャで組めることだけ確かめたいときのため
   workflow_dispatch:
@@ -34,14 +36,16 @@ jobs:
       contents: read
     outputs:
       version: ${{ steps.version.outputs.version }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
       # 版を間違えたまま公開すると、同じ版を作り直せない（docs/release.md）。
-      # タグ vX.Y.Z は Cargo.toml の version と一致していなければならない
-      - name: タグと Cargo.toml の版の一致
+      # タグは vX.Y.Z か vX.Y.Z-rc.N で、Cargo.toml の version と一致していなければならない。
+      # 判定は手元で試せるようにスクリプトへ分けてある（scripts/test_release_version.py）
+      - name: タグの形と Cargo.toml の版の一致
         id: version
         run: |
           set -euo pipefail
@@ -51,12 +55,9 @@ jobs:
             echo "タグの push による実行ではないため、タグと版の照合は行いません。"
             exit 0
           fi
-          if [ "${GITHUB_REF_NAME}" != "v${version}" ]; then
-            echo "タグ ${GITHUB_REF_NAME} が Cargo.toml の版 v${version} と一致しません。" >&2
-            echo "版を上げる PR を先に merge し、その merge コミットにタグを付け直してください（docs/release.md）。" >&2
-            exit 1
-          fi
-          echo "タグ ${GITHUB_REF_NAME} は Cargo.toml の版と一致しています。"
+          result="$(bash scripts/release-version.sh "${GITHUB_REF_NAME}" "${version}")"
+          echo "${result}" >> "$GITHUB_OUTPUT"
+          echo "タグ ${GITHUB_REF_NAME} は Cargo.toml の版と一致しています（${result}）。"
 
       # 緑でないコミットや main に無いコミットを配布しない。
       # ワークフロー側で CI を待たず、main への push で済んだ結果を条件にする
@@ -274,7 +275,7 @@ jobs:
               echo "action=reuse-draft" >> "${GITHUB_OUTPUT}"
             elif [ "${count}" != 0 ]; then
               echo "リリース ${tag} は既に公開され添付物を持っています（${count} 件）。一度公開した版は再利用しません。" >&2
-              echo "新しいパッチ版を切ってください（docs/release.md）。" >&2
+              echo "次の版（リリース候補なら次の rc 番号、正式版なら新しいパッチ版）を切ってください（docs/release.md）。" >&2
               exit 1
             else
               echo "公開済みのリリース ${tag} に添付物がありません。手動で作られたリリースの可能性があり、自動では添付しません。" >&2
@@ -303,16 +304,26 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           ACTION: ${{ steps.state.outputs.action }}
+          PRERELEASE: ${{ needs.verify.outputs.prerelease }}
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
+          # 判定できていないときは正式版扱いにせず止める
+          case "${PRERELEASE}" in
+            true) flags=(--prerelease --latest=false) ;;
+            false) flags=() ;;
+            *)
+              echo "プレリリースかどうかが決まっていません（'${PRERELEASE}'）。公開しません。" >&2
+              exit 1
+              ;;
+          esac
           if [ "${ACTION}" = "reuse-draft" ]; then
             # 前回の失敗で残った下書き。添付物を消して作り直す
             gh release view "$tag" --json assets --jq '.assets[].name' | while read -r name; do
               gh release delete-asset "$tag" "$name" --yes
             done
           else
-            gh release create "$tag" --draft --verify-tag --target "${GITHUB_SHA}" --title "$tag" --generate-notes
+            gh release create "$tag" --draft --verify-tag --target "${GITHUB_SHA}" --title "$tag" --generate-notes "${flags[@]}"
           fi
           gh release upload "$tag" dist/*
 
@@ -336,8 +347,19 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          PRERELEASE: ${{ needs.verify.outputs.prerelease }}
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
-          gh release edit "$tag" --draft=false
-          echo "リリース ${tag} を公開しました。"
+          # 再利用した下書きは手で属性が変えられている可能性があるので、公開時にも指定し直す。
+          # 正式版の latest は指定せず、GitHub の既定に任せる
+          case "${PRERELEASE}" in
+            true) flags=(--prerelease --latest=false) ;;
+            false) flags=(--prerelease=false) ;;
+            *)
+              echo "プレリリースかどうかが決まっていません（'${PRERELEASE}'）。公開しません。" >&2
+              exit 1
+              ;;
+          esac
+          gh release edit "$tag" --draft=false "${flags[@]}"
+          echo "リリース ${tag} を公開しました（${flags[*]}）。"
