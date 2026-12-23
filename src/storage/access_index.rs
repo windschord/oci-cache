@@ -18,7 +18,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 
 use redb::{CompactionMode, Database, ReadableDatabase, ReadableTable, TableDefinition};
@@ -180,6 +180,8 @@ pub struct AccessIndex {
     /// `flush` 同士を直列にする。スナップショットの取得と書き込みの間に別の
     /// `flush` が割り込むと、古い内容が新しい内容を上書きして永続化される。
     flush_lock: Mutex<()>,
+    /// 書き出しを失敗させる（テスト用）。
+    fail_flush: AtomicBool,
 }
 
 impl AccessIndex {
@@ -227,6 +229,7 @@ impl AccessIndex {
             state: Mutex::new(state),
             next_seq: AtomicU64::new(max_seq + 1),
             flush_lock: Mutex::new(()),
+            fail_flush: AtomicBool::new(false),
         })
     }
 
@@ -501,6 +504,9 @@ impl AccessIndex {
         };
 
         let result = (|| -> Result<(), redb::Error> {
+            if self.fail_flush.load(Ordering::SeqCst) {
+                return Err(std::io::Error::from(std::io::ErrorKind::StorageFull).into());
+            }
             let db = self
                 .db
                 .read()
@@ -580,6 +586,12 @@ impl AccessIndex {
             }
         }
         result
+    }
+
+    /// 書き出しを失敗させる（テスト用）。
+    #[doc(hidden)]
+    pub fn fail_flush_for_test(&self, fail: bool) {
+        self.fail_flush.store(fail, Ordering::SeqCst);
     }
 
     /// 索引ファイルを最適化する（REQ-0081）。削除で空いた領域を詰めてファイルの

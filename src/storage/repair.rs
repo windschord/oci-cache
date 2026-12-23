@@ -523,7 +523,8 @@ impl Layout {
             let missing = self.lock_missing();
             discarded
                 .into_iter()
-                .filter(|digest| !missing.contains(digest))
+                // 取り直して記録した内容は、印が残っていても待たない。
+                .filter(|digest| !missing.contains(digest) && !self.is_restored(digest))
                 .collect()
         };
         if !waiting.is_empty() {
@@ -538,6 +539,11 @@ impl Layout {
         }
         self.clear_index_report("", "collection");
         Ok(Some(permit))
+    }
+
+    /// 内容があり、マニフェストとして記録されている。
+    fn is_restored(&self, digest: &str) -> bool {
+        self.access.is_manifest(digest) && self.blob_path(digest).is_ok_and(|path| path.exists())
     }
 
     /// 取り直しの巡回を始める。返した値を持つ間は、回収しない。

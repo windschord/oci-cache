@@ -739,6 +739,10 @@ requirements:
         ref: tests/access.rs::low_free_space_does_not_postpone_collection_forever
       - kind: server-test
         ref: tests/access.rs::storing_discarded_content_by_a_request_removes_its_marker
+      - kind: server-test
+        ref: tests/access.rs::a_marker_is_kept_until_the_refetched_record_is_written
+      - kind: server-test
+        ref: tests/access.rs::a_leftover_marker_of_refetched_content_neither_stops_collection_nor_is_forgotten
 
   - id: REQ-0100
     title: 壊れていたことと修復の経過の記録

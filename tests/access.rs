@@ -4435,6 +4435,63 @@ async fn damaged_manifest_is_discarded_and_fetched_again() {
     assert!(report.fetched.is_empty() && report.waiting == 0);
 }
 
+/// REQ-0099: 取り直した記録を書き出せない間は印を残して次の巡回を予約し、書き出せて
+/// から消す。
+#[tokio::test]
+async fn a_marker_is_kept_until_the_refetched_record_is_written() {
+    let server = MockServer::start().await;
+    register_anonymous_v2(&server).await;
+    let img = image("c1", "l1");
+    publish(&server, REPO, "1.27", &img).await;
+    let dir = tempfile::tempdir().unwrap();
+    cache_and_close(dir.path(), &server, &[("1.27", &img)]).await;
+    std::fs::write(blob_file(dir.path(), &img.manifest_digest), b"damaged").unwrap();
+
+    let state = restart(dir.path(), &server.uri()).await;
+    state.layout().access_index().fail_flush_for_test(true);
+    // 取り直しの直後と、手元で読めることを確かめるだけの次の巡回の両方。
+    for _ in 0..2 {
+        let report = state.run_repair_once().await;
+        assert!(report.waiting > 0, "{report:?}");
+        assert_eq!(damage_markers(dir.path()), 1);
+    }
+
+    state.layout().access_index().fail_flush_for_test(false);
+    let report = state.run_repair_once().await;
+    assert_eq!(report.waiting, 0, "{report:?}");
+    assert_eq!(damage_markers(dir.path()), 0);
+}
+
+/// REQ-0099: 取り直せた後に印だけを消せない時は、次の巡回を予約し、回収は見送らない。
+#[tokio::test]
+async fn a_leftover_marker_of_refetched_content_neither_stops_collection_nor_is_forgotten() {
+    let server = MockServer::start().await;
+    register_anonymous_v2(&server).await;
+    let img = image("c1", "l1");
+    publish(&server, REPO, "1.27", &img).await;
+    let dir = tempfile::tempdir().unwrap();
+    cache_and_close(dir.path(), &server, &[("1.27", &img)]).await;
+    std::fs::write(blob_file(dir.path(), &img.manifest_digest), b"damaged").unwrap();
+
+    let state = restart(dir.path(), &server.uri()).await;
+    // ディレクトリはファイルとして消せない。
+    let marker = blob_file(dir.path(), &img.manifest_digest).with_extension("damaged");
+    std::fs::remove_file(&marker).unwrap();
+    std::fs::create_dir(&marker).unwrap();
+    let report = state.run_repair_once().await;
+    assert_eq!(report.fetched, vec![img.manifest_digest.clone()]);
+    assert!(report.waiting > 0, "{report:?}");
+    let orphan = store_orphan(&state).await;
+    state.layout().collect_garbage().await.unwrap();
+    assert!(!blob_file(dir.path(), &orphan).exists());
+
+    std::fs::remove_dir(&marker).unwrap();
+    std::fs::write(&marker, b"").unwrap();
+    let report = state.run_repair_once().await;
+    assert_eq!(report.waiting, 0, "{report:?}");
+    assert_eq!(damage_markers(dir.path()), 0);
+}
+
 /// REQ-0099: 起動時に上流へ届かなくても起動を続け、裏の再試行で、再起動せずに直る。
 #[tokio::test]
 async fn repair_is_retried_in_the_background_until_the_upstream_returns() {
