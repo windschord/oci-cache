@@ -178,7 +178,7 @@ PR では `.github/workflows/req-lint.yml` が同じ検査（`validate --strict`
 | 言語 | Rust | サーバ側は Go でも自作が必要（ggcr の `pkg/registry` はテスト用途と明記されている）ため、言語選択の決め手が「既存の Rust 製ツールとの収束」になった |
 | HTTP | axum 0.8 | |
 | 上流通信 | oci-client 0.17 | `pull_blob_stream_partial` によるレジューム可能なストリーム取得（REQ-0051 の前提） |
-| 保存 | OCI Image Layout + redb 4 | 標準仕様 + 単一ファイルで完結する索引 |
+| 保存 | OCI Image Layout + redb 5 | 標準仕様 + 単一ファイルで完結する索引 |
 | UI 同梱 | rust-embed 8 | 単一実行ファイル要件（REQ-0043 / REQ-0050） |
 
 ## 実装の進め方

@@ -21,7 +21,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 
-use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
+use redb::{CompactionMode, Database, ReadableDatabase, ReadableTable, TableDefinition};
 
 const SIZE_TABLE: TableDefinition<&str, u64> = TableDefinition::new("blob_size");
 const ACCESS_TABLE: TableDefinition<&str, u64> = TableDefinition::new("blob_last_access");
@@ -595,6 +595,12 @@ impl AccessIndex {
             .db
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        db.compact().map_err(redb::Error::from)
+        // `Balanced` は redb 4 の `compact()` と同じ詰め方（redb 5 の既定）で、
+        // 依存の更新で挙動を変えないために選ぶ。`Maximum` はページの中の空きも
+        // 詰め直すが、その分長くかかり（その間は定期の書き出しが待たされる）、
+        // 詰めた直後の挿入が遅くなる。こちらは 6 時間ごとに記録の更新が続く
+        // ファイルに呼ぶので、ページの中の空きは以降の挿入で埋まればよい。
+        db.compact(CompactionMode::Balanced)
+            .map_err(redb::Error::from)
     }
 }
