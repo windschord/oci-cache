@@ -1,6 +1,6 @@
 //! 永続化した記録の整理（REQ-0082）。
 //!
-//! タグの再検証状態（REQ-0080）とルーティングメモ（REQ-0079）は、追加の経路しか
+//! タグの再検証状態（REQ-0107）とルーティングメモ（REQ-0106）は、追加の経路しか
 //! 無いと `index.redb` と起動時の読み込みが際限なく増える。保存内容と連動させて、
 //! 実体が残っていない記録を定期メンテナンスで削除する。基準に時間や件数の数値は
 //! 使わない。ただし現状はタグ索引の項目を消す経路が無く、退避もタグから辿れる
@@ -37,6 +37,8 @@ pub trait TagStateRecords: Send + Sync {
     /// 記録が `key.digest` のままで、かつ `still_prunable()` が真の時だけ、主記憶と
     /// 永続側から削除する。確認と削除は同じロックの中で行う。削除したかを返す。
     fn remove_tag_state_if(&self, key: &TagStateKey, still_prunable: &dyn Fn() -> bool) -> bool;
+    /// 記録が無ければ、期限切れの状態として記録する（REQ-0105）。
+    fn restore_expired_tag_state(&self, key: &TagStateKey);
 }
 
 /// ルーティングメモの記録（メモが実装する）。

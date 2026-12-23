@@ -120,6 +120,7 @@ async fn run(config: Config) -> std::io::Result<()> {
                 .map_or(0, |admin| admin.max_connections),
     );
     let state = AppState::from_config(&config).map_err(std::io::Error::other)?;
+    // 壊れた索引（`index.redb`）は、上の組み立てで作り直し済み（REQ-0105）。
     // REQ-0098 / REQ-0099: 壊れた保存内容を、配信を始める前に退け、捨てる。
     state.repair_storage().await;
     // REQ-0088: この版より前に保存された内容を、マニフェストとして記録する。
@@ -210,8 +211,8 @@ async fn run(config: Config) -> std::io::Result<()> {
 
     // 停止の合図を受けたら待ち受け（クライアント向け・管理用のどちらも）を
     // 手放し、その後に保留中の変更を書き出す。書き出しは定期（30 秒ごと）なので、
-    // 通常の停止でも直近の更新を失い、再起動後に取り直しになるため（REQ-0079 /
-    // REQ-0080）。処理中の要求の完了は待たない（長い blob 転送で停止が
+    // 通常の停止でも直近の更新を失い、再起動後に取り直しになるため（REQ-0106 /
+    // REQ-0107）。処理中の要求の完了は待たない（長い blob 転送で停止が
     // 止まらないようにする。クライアントは取得を再試行できる）。
     let result = tokio::select! {
         result = serving => result,

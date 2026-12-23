@@ -110,6 +110,9 @@ impl Layout {
     /// `capacity_bytes` が `None` なら、保存先ファイルシステムの全容量の
     /// 50% を既定値として使う（REQ-0026）。`Some` を渡せばそれを使う
     /// （REQ-0027）。
+    ///
+    /// 同じ保存先に対する組み立ては、同時に 1 つだけにすること（索引の作り直しが
+    /// 重なると壊れる）。サーバは `denylist.redb` を先に開くことでこれを保証する。
     pub fn new(root: impl Into<PathBuf>, capacity_bytes: Option<u64>) -> std::io::Result<Self> {
         Self::with_source(root, capacity_bytes, Arc::new(OciBlobSource::new()))
     }
@@ -117,6 +120,9 @@ impl Layout {
     /// 上流からの取得元を呼び出し側と共有する。認証状態を取得経路ごとに
     /// 別々に持たないため（`AppState` が blob・マニフェスト・保存領域で
     /// 1つを共有する）。
+    ///
+    /// 同じ保存先に対する組み立ては、同時に 1 つだけにすること（索引の作り直しが
+    /// 重なると壊れる）。サーバは `denylist.redb` を先に開くことでこれを保証する。
     pub fn with_source(
         root: impl Into<PathBuf>,
         capacity_bytes: Option<u64>,
@@ -128,7 +134,7 @@ impl Layout {
             Some(bytes) => bytes,
             None => default_capacity_bytes(&root)?,
         };
-        let access = AccessIndex::open(root.join("index.redb")).map_err(redb_to_io)?;
+        let access = AccessIndex::open_or_rebuild(root.join("index.redb")).map_err(redb_to_io)?;
         // 前回の終了時に取得の途中だった一時ファイルの残骸。`Layout` は起動時に
         // 1度だけ作られ、その時点では取得が始まっていないため、全て消してよい。
         for algorithm in BLOB_ALGORITHMS {
@@ -161,7 +167,7 @@ impl Layout {
     }
 
     /// アクセス記録の索引（`index.redb`）。ルーティングメモとタグの再検証状態
-    /// （REQ-0079 / REQ-0080）も同じファイルに保持するため、共有する。
+    /// （REQ-0106 / REQ-0107）も同じファイルに保持するため、共有する。
     pub fn access_index(&self) -> Arc<AccessIndex> {
         Arc::clone(&self.access)
     }
@@ -1196,17 +1202,45 @@ impl Layout {
     /// マニフェストの形をしているものを記録する。記録済みのものは読まない。
     /// 大きさを確かめてから読むので、巨大な実体を主記憶に載せない。
     /// 記録した件数を返す。起動時（配信を始める前）に呼ぶ。
+    ///
+    /// 索引を作り直した後（REQ-0105）は、記録のあるマニフェストの子も辿り、記録済みの
+    /// タグの再検証状態を期限切れとして戻す。全てのタグ索引と、辿る先の内容を読めた
+    /// 時に、記録が揃ったことにして回収を再開する。揃うまでは修復の巡回のたびに呼ぶ。
     pub async fn backfill_manifest_records(&self) -> Result<usize, BlobFetchError> {
+        let pending = self.access.records_pending();
+        let mut complete = true;
         let mut roots = Vec::new();
+        let mut tagged = HashSet::new();
         // 1 つの上流の索引が読めなくても、他の上流の分は記録する。
         for upstream_id in self.list_upstream_ids().await? {
             match self.upstream_catalog(&upstream_id).await {
-                Ok(entries) => roots.extend(entries.into_iter().map(|entry| entry.digest)),
-                Err(err) => tracing::warn!(
-                    upstream = %upstream_id,
-                    %err,
-                    "タグの記録を読めないため、この上流の分はマニフェストとして記録できません"
-                ),
+                Ok(entries) => {
+                    self.clear_index_report(&upstream_id, "backfill");
+                    for entry in entries {
+                        if pending {
+                            tagged.insert(entry.digest.clone());
+                            if let Some(records) = &self.tag_state_records {
+                                records.restore_expired_tag_state(&TagStateKey {
+                                    upstream: entry.upstream_id,
+                                    repository: entry.repository,
+                                    tag: entry.tag,
+                                    digest: entry.digest.clone(),
+                                });
+                            }
+                        }
+                        roots.push(entry.digest);
+                    }
+                }
+                Err(err) => {
+                    complete = false;
+                    if self.first_index_report(&upstream_id, "backfill") {
+                        tracing::warn!(
+                            upstream = %upstream_id,
+                            %err,
+                            "タグの記録を読めないため、この上流の分はマニフェストとして記録できません"
+                        );
+                    }
+                }
             }
         }
         if let Some(records) = &self.tag_state_records {
@@ -1219,24 +1253,72 @@ impl Layout {
             .collect();
         let mut recorded = 0;
         while let Some(digest) = queue.pop() {
-            if self.access.is_manifest(&digest) {
+            let recorded_before = self.access.is_manifest(&digest);
+            if recorded_before && !pending {
                 continue;
             }
-            let Some(doc) = self.read_manifest_doc(&digest).await else {
+            let doc = if pending {
+                match self.account(&digest, tagged.contains(&digest)).await {
+                    Some(doc) => doc,
+                    None => {
+                        complete = false;
+                        continue;
+                    }
+                }
+            } else {
+                self.read_manifest_doc(&digest).await
+            };
+            let Some(doc) = doc else {
                 continue;
             };
             if !doc.looks_like_manifest() {
                 continue;
             }
-            self.access.record_manifest(&digest);
-            recorded += 1;
+            if !recorded_before {
+                self.access.record_manifest(&digest);
+                recorded += 1;
+            }
             for child in doc.child_digests() {
                 if seen.insert(child.clone()) {
                     queue.push(child);
                 }
             }
         }
+        if pending {
+            if !complete {
+                if self.first_index_report("", "records") {
+                    tracing::warn!(
+                        "マニフェストの記録を揃えられないため、揃うまで回収を見送ります"
+                    );
+                }
+            } else if let Err(err) = self.access.finish_record_rebuild() {
+                tracing::warn!(%err, "マニフェストの記録を書き出せないため、回収を見送ります");
+            } else {
+                tracing::info!(recorded, "作り直した索引のマニフェストの記録を揃えました");
+            }
+        }
         Ok(recorded)
+    }
+
+    /// 作り直した索引の記録を揃える上で、`digest` を数え終えたなら、辿るための解析
+    /// 結果（無ければ `Some(None)`）を返す。`None` は揃っていない。捨てたもの、
+    /// 読めないもの、タグ索引が指すのに無いもの（`tagged`）は、取り直せないと
+    /// 確かめられる（REQ-0099）まで数え終えない。判定と解析が食い違わないように、
+    /// 内容の読み取りは 1 回にする。
+    async fn account(
+        &self,
+        digest: &str,
+        tagged: bool,
+    ) -> Option<Option<crate::cache::ManifestDoc>> {
+        match self.inspect_manifest(digest).await {
+            repair::LocalManifest::Intact(doc) => Some(doc),
+            _ if self.lock_missing().contains(digest) => Some(None),
+            repair::LocalManifest::Absent => {
+                (!tagged && !self.is_discarded(digest)).then_some(None)
+            }
+            repair::LocalManifest::Oversize => (!tagged).then_some(None),
+            _ => None,
+        }
     }
 
     /// 保存済みのダイジェストの内容を、大きさが上限以下の時だけ読んで解釈する。

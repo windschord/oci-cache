@@ -289,11 +289,12 @@ requirements:
       - kind: review
         ref: README.md のクライアント設定の説明が hosts.toml の構成と一致することの確認手順
 
+  # --- 墓標: 索引を作り直した場合を除くため REQ-0106 へ置換された ---
   - id: REQ-0079
     title: ルーティングメモの再起動後の保持
     statement: システムはルーティングメモの記録を再起動後も保持しなければならない（設定順序が変わっていれば、REQ-0058 により破棄する）
     type: functional
-    status: active
+    status: superseded
     priority: must
     stories: [US-001, US-004]
     depends_on: [REQ-0003, REQ-0058]
@@ -303,8 +304,38 @@ requirements:
       why: 記録が再起動で消えると、再起動のたびに全リポジトリで順序フォールバックの探索をやり直し、Docker Hub の要求回数制限を消費して応答も遅くなる。設定順序が変わった場合に古い記録を残すと REQ-0007 の決定的な解決が崩れるので、REQ-0058 に従って破棄する。上流の id と順序が同じでも接続先の属性（base_url、信頼するトークン発行元）が変わった時も、旧い接続先で解決した記録を使い続けないよう破棄する。資格情報は指紋に含めない。負のキャッシュ（REQ-0004）は有効期間が短く、誤って残した時の害が大きいので保持しない
       source: 2026-12-17 ユーザー承認（Issue #18 の判断）
       decided_at: 2026-12-17
+      retired_why: 壊れた索引ファイルを作り直すと、この記録は引き継げないため（REQ-0105）。その場合を除く REQ-0106 に置き換えた
       alternatives_rejected:
         - 負のキャッシュ（REQ-0004）も保持する
+    verification:
+      - kind: server-test
+        ref: tests/routing.rs::routing_memo_survives_restart_through_the_server
+      - kind: server-test
+        ref: tests/routing.rs::routing_memo_is_discarded_on_restart_when_upstream_base_url_changed
+      - kind: server-test
+        ref: tests/routing.rs::routing_memo_is_discarded_on_restart_when_upstream_order_changed
+      - kind: test
+        ref: tests/routing.rs::discarded_routing_memo_entry_stays_discarded_after_restart
+
+  - id: REQ-0106
+    title: ルーティングメモの再起動後の保持
+    statement: システムはルーティングメモの記録を再起動後も保持しなければならない（設定順序が変わっていれば、REQ-0058 により破棄する）。ただし、壊れた索引ファイルを作り直した場合（REQ-0105）を除く
+    type: functional
+    status: active
+    priority: must
+    stories: [US-001, US-004]
+    depends_on: [REQ-0003, REQ-0058, REQ-0105]
+    supersedes: [REQ-0079]
+    terms: [ルーティングメモ, 上流レジストリ]
+    tags: [routing, storage]
+    rationale:
+      why: 記録が再起動で消えると、再起動のたびに全リポジトリで順序フォールバックの探索をやり直し、Docker Hub の要求回数制限を消費して応答も遅くなる。設定順序が変わった場合に古い記録を残すと REQ-0007 の決定的な解決が崩れるので、REQ-0058 に従って破棄する。上流の id と順序が同じでも接続先の属性（base_url、信頼するトークン発行元）が変わった時も、旧い接続先で解決した記録を使い続けないよう破棄する。資格情報は指紋に含めない。負のキャッシュ（REQ-0004）は有効期間が短く、誤って残した時の害が大きいので保持しない。壊れた索引を作り直した場合は、記録が壊れたファイルにしか無く引き継げないので除く（REQ-0105）
+      source: 2026-12-17 ユーザー承認（Issue #18 の判断）。2026-12-23 ユーザー承認（作り直した場合を除く置換、PR #74）
+      decided_at: 2026-12-23
+      alternatives_rejected:
+        - 負のキャッシュ（REQ-0004）も保持する
+    design_refs:
+      - https://github.com/windschord/oci-cache/pull/74
     verification:
       - kind: server-test
         ref: tests/routing.rs::routing_memo_survives_restart_through_the_server

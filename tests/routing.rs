@@ -834,7 +834,7 @@ async fn ns_hint_for_ghcr_and_quay_reaches_each_upstream_without_rewriting_the_r
     assert!(docker_server.received_requests().await.unwrap().is_empty());
 }
 
-// ルーティングメモの再起動後の保持（REQ-0079）。
+// ルーティングメモの再起動後の保持（REQ-0106）。
 //
 // 「再起動」は、同じデータディレクトリに対して `AppState` を作り直すことで
 // 表す。`index.redb` は同時に 1 か所しか開けないので、先に作った状態は
@@ -897,7 +897,7 @@ fn restart_state(
     Arc::new(oci_cache::server::AppState::new(config, root))
 }
 
-/// REQ-0079: 再起動の後も、記録された上流へ直接問い合わせる（探索しない）。
+/// REQ-0106: 再起動の後も、記録された上流へ直接問い合わせる（探索しない）。
 #[tokio::test]
 async fn routing_memo_survives_restart_through_the_server() {
     let (docker, docker_server) = spawn_upstream("docker.io").await;
@@ -929,7 +929,7 @@ async fn routing_memo_survives_restart_through_the_server() {
     );
 }
 
-/// REQ-0079 / REQ-0058: 再起動で設定順序が変わっていれば、保持した記録を破棄する。
+/// REQ-0106 / REQ-0058: 再起動で設定順序が変わっていれば、保持した記録を破棄する。
 #[tokio::test]
 async fn routing_memo_is_discarded_on_restart_when_upstream_order_changed() {
     let (docker, docker_server) = spawn_upstream("docker.io").await;
@@ -957,7 +957,7 @@ async fn routing_memo_is_discarded_on_restart_when_upstream_order_changed() {
     assert_eq!(manifest_requests(&docker_server, repo, "v2").await, 0);
 }
 
-/// REQ-0079 / REQ-0058: 上流の id と順序が同じでも、再起動で接続先（`base_url`）が
+/// REQ-0106 / REQ-0058: 上流の id と順序が同じでも、再起動で接続先（`base_url`）が
 /// 変わっていれば、旧い接続先で記録したメモは使わず、新しい接続先を探索する。
 #[tokio::test]
 async fn routing_memo_is_discarded_on_restart_when_upstream_base_url_changed() {
@@ -990,7 +990,7 @@ async fn routing_memo_is_discarded_on_restart_when_upstream_base_url_changed() {
     );
 }
 
-/// REQ-0079 / REQ-0056: 破棄した記録は、再起動後に復活しない。古い世代からの
+/// REQ-0106 / REQ-0056: 破棄した記録は、再起動後に復活しない。古い世代からの
 /// 書き込みは永続側にも反映しない。
 #[test]
 fn discarded_routing_memo_entry_stays_discarded_after_restart() {

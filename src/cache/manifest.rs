@@ -340,7 +340,7 @@ impl BlobSource for ManifestByDigestSource {
 struct TagState {
     digest: String,
     /// 最終再検証の時刻。`None` は「いつか分からないので期限切れとして扱う」
-    /// （再起動で読み込んだ状態の時計が戻っていた場合など。REQ-0080）。
+    /// （再起動で読み込んだ状態の時計が戻っていた場合など。REQ-0107）。
     fetched_at: Option<tokio::time::Instant>,
 }
 
@@ -395,6 +395,35 @@ impl crate::storage::TagStateRecords for TagStateRecordsHandle {
         }
         true
     }
+
+    fn restore_expired_tag_state(&self, key: &crate::storage::TagStateKey) {
+        let mut tag_state = self.tag_state.lock().unwrap();
+        let map_key = (
+            key.upstream.clone(),
+            key.repository.clone(),
+            key.tag.clone(),
+        );
+        if tag_state.contains_key(&map_key) {
+            return;
+        }
+        tag_state.insert(
+            map_key,
+            TagState {
+                digest: key.digest.clone(),
+                fetched_at: None,
+            },
+        );
+        if let Some(index) = &self.persist {
+            index.record_tag_state(&StoredTagState {
+                upstream: key.upstream.clone(),
+                repository: key.repository.clone(),
+                tag: key.tag.clone(),
+                digest: key.digest.clone(),
+                // 未来の時刻は、読み込む時に期限切れになる。
+                fetched_at_unix_ms: u64::MAX,
+            });
+        }
+    }
 }
 
 /// マニフェストのキャッシュ。
@@ -409,7 +438,7 @@ pub struct ManifestCache {
     /// 保存した内容を別の上流への要求にも誤って使い回す）。
     tag_state: SharedTagStates,
     tag_ttl: Duration,
-    /// 再検証状態の永続化先（REQ-0080）。`None` なら主記憶だけ。
+    /// 再検証状態の永続化先（REQ-0107）。`None` なら主記憶だけ。
     persist: Option<Arc<AccessIndex>>,
     /// 永続化先が無い時の、マニフェストとして保存したダイジェストの記録
     /// （REQ-0088）。永続化先がある時は、そちらが記録を持つ。
@@ -518,12 +547,13 @@ impl ManifestCache {
         }
         if let Err(err) = std::fs::remove_file(marker) {
             if err.kind() != std::io::ErrorKind::NotFound {
-                tracing::warn!(%digest, %err, "取り直しの印を消せませんでした");
+                // 知らせるのは、修復の巡回が同じ印を消そうとした時に 1 回だけ。
+                tracing::debug!(%digest, %err, "取り直しの印を消せませんでした");
             }
         }
     }
 
-    /// 再検証状態を `index` へも保持する（REQ-0080）。保持済みの状態を読み込み、
+    /// 再検証状態を `index` へも保持する（REQ-0107）。保持済みの状態を読み込み、
     /// 以降の更新を索引の主記憶上の変更に積む（redb への書き込みは索引の定期の
     /// 書き出しが行う）。
     ///
@@ -560,7 +590,7 @@ impl ManifestCache {
         self
     }
 
-    /// 再検証状態を更新する。永続化先があれば、そちらにも積む（REQ-0080）。
+    /// 再検証状態を更新する。永続化先があれば、そちらにも積む（REQ-0107）。
     /// `only_if_digest` を渡すと、現在の状態がそのダイジェストのままの時だけ
     /// 更新する（確認と更新を同じロックの中で行う）。更新したかを返す。
     fn put_tag_state(
@@ -1167,7 +1197,7 @@ impl ManifestCache {
     }
 }
 
-/// 現在の UNIX 時刻（ミリ秒）。再検証状態の永続化に使う（REQ-0080）。
+/// 現在の UNIX 時刻（ミリ秒）。再検証状態の永続化に使う（REQ-0107）。
 /// 秒単位だと復元時に有効期間が最大 1 秒ずれるため、ミリ秒で持つ。
 fn unix_now_ms() -> u64 {
     std::time::SystemTime::now()

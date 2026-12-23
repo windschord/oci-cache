@@ -113,12 +113,29 @@ pub enum StartupError {
         #[source]
         source: std::io::Error,
     },
-    #[error("拒否リスト（{path}）を開けませんでした: {source}")]
+    #[error("拒否リスト（{path}）を開けませんでした: {source}{}", data_dir_hint(.source))]
     DenyList {
         path: PathBuf,
         #[source]
         source: crate::storage::DenyError,
     },
+}
+
+/// 拒否リストは最初に開くので、保存先そのものの問題もここで分かる（REQ-0105）。
+fn data_dir_hint(source: &crate::storage::DenyError) -> &'static str {
+    use std::io::ErrorKind::{PermissionDenied, ReadOnlyFilesystem};
+    let about_dir = match source {
+        crate::storage::DenyError::Storage(redb::Error::DatabaseAlreadyOpen) => true,
+        crate::storage::DenyError::Storage(redb::Error::Io(err)) => {
+            matches!(err.kind(), PermissionDenied | ReadOnlyFilesystem)
+        }
+        _ => false,
+    };
+    if about_dir {
+        "（保存先のディレクトリを別のプロセスが使っているか、書き込めない可能性があります）"
+    } else {
+        ""
+    }
 }
 
 impl AppState {
@@ -142,6 +159,17 @@ impl AppState {
         let probe = HttpUpstreamProbe::with_timeouts(timeouts);
         // 上流ごとの認証状態は取得元が持つため、3つの取得経路で1つを共有する。
         let source = Arc::new(OciBlobSource::with_timeouts(timeouts));
+        // 拒否リストを先に開く。開いている間は他のプロセスが開けないので、同じ
+        // 保存先の索引を 2 つのプロセスが同時に作り直さない（REQ-0105）。
+        std::fs::create_dir_all(&root).map_err(|source| StartupError::Storage {
+            path: root.clone(),
+            source,
+        })?;
+        let deny_path = root.join("denylist.redb");
+        let deny = DenyIndex::open(&deny_path).map_err(|source| StartupError::DenyList {
+            path: deny_path,
+            source,
+        })?;
         let mut layout =
             crate::ui::new_layout(root.clone(), Arc::clone(&source)).map_err(|source| {
                 StartupError::Storage {
@@ -149,7 +177,7 @@ impl AppState {
                     source,
                 }
             })?;
-        // REQ-0079 / REQ-0080: ルーティングメモとタグの再検証状態は、保存領域の
+        // REQ-0106 / REQ-0107: ルーティングメモとタグの再検証状態は、保存領域の
         // 索引（`index.redb`）に保持する。同じファイルを開けるのは 1 か所だけなので、
         // `Layout` が開いた索引を共有する。
         let index = layout.access_index();
@@ -158,11 +186,6 @@ impl AppState {
         let manifest_cache = ManifestCache::new(root.clone(), source).with_persistence(index);
         // REQ-0082: 定期メンテナンスが、保存内容の残っていない記録を整理できるようにする。
         layout.set_record_stores(manifest_cache.tag_state_records(), memo);
-        let deny_path = root.join("denylist.redb");
-        let deny = DenyIndex::open(&deny_path).map_err(|source| StartupError::DenyList {
-            path: deny_path,
-            source,
-        })?;
         Ok(Self {
             router,
             upstreams: config,
@@ -480,7 +503,7 @@ impl AppState {
     /// 保留中の変更（アクセス記録・ルーティングメモ・タグの再検証状態。いずれも
     /// `index.redb` へ定期に書き出される）を今すぐ書き出す。通常の停止
     /// （SIGTERM / Ctrl-C）の前に呼び、定期の書き出しの間に溜まった変更を
-    /// 失わないようにする（REQ-0079 / REQ-0080）。
+    /// 失わないようにする（REQ-0106 / REQ-0107）。
     pub async fn flush_pending(&self) -> Result<(), crate::cache::BlobFetchError> {
         self.layout.flush_access().await
     }

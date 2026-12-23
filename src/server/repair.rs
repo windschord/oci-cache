@@ -91,6 +91,8 @@ pub struct RepairReport {
     pub next_retry: Option<Duration>,
     /// 上限を超えて次の巡回へ回した分がある。
     more: bool,
+    /// `fetched` のうち、取り直しの印が残ったものの数。再試行の間隔を戻さない。
+    marked: usize,
 }
 
 /// 上流が対象について明確に答えた「取得できない」。
@@ -280,7 +282,18 @@ impl Repairs {
     }
 
     /// 取り直せたか、対象から外すものの状態と印を消す。次に壊れた時は改めて知らせる。
-    fn forget(&self, state: &AppState, digest: &str) {
+    /// 印を消せたら `true`。
+    async fn forget(&self, state: &AppState, digest: &str) -> bool {
+        // 印を消すのは記録を書き出してから（書き出す前に停止しても、次の起動で記録し
+        // 直せるように）。
+        if state.layout().is_discarded(digest) {
+            if let Err(err) = state.layout().flush_access().await {
+                if self.first_time(format!("flush:{digest}")) {
+                    tracing::warn!(%digest, %err, "取り直した記録を書き出せません。後でもう一度書き出します");
+                }
+                return false;
+            }
+        }
         self.damaged.lock().unwrap().remove(digest);
         self.failures.lock().unwrap().remove(digest);
         self.source_failures
@@ -289,14 +302,23 @@ impl Repairs {
             .retain(|key, _| key.0 != digest);
         // 印を消せない間は、確かめた状態を残し、次の巡回でもう一度消す。
         if !state.layout().clear_damage_marker(digest) {
-            return;
+            return false;
         }
         self.absent.lock().unwrap().remove(digest);
         state.layout().clear_missing(digest);
         let mut reported = self.reported.lock().unwrap();
-        for kind in ["later", "missing", "no-source", "unreadable-file", "forget"] {
+        for kind in [
+            "later",
+            "missing",
+            "no-source",
+            "unreadable-file",
+            "forget",
+            "flush",
+            "readable",
+        ] {
             reported.remove(&format!("{kind}:{digest}"));
         }
+        true
     }
 
     /// まだ取得できていないものと、拒否に加え終えていないものを覚える。件数を返す。
@@ -628,7 +650,9 @@ async fn fetch_one(
                     state.layout().record_restored(digest, meta.len()).await;
                 }
             }
-            tracing::warn!(%digest, "保存内容を読めることを確かめました");
+            if state.repairs.first_time(format!("readable:{digest}")) {
+                tracing::warn!(%digest, "保存内容を読めることを確かめました");
+            }
             attempt.done = true;
             return attempt;
         }
@@ -989,6 +1013,17 @@ async fn pass(state: &Arc<AppState>, attempted: &HashSet<String>) -> RepairRepor
     if !failed {
         state.repairs.forget_report("derive");
     }
+    // REQ-0105: 作り直した索引の記録は、揃うまで巡回のたびに作り直す。揃うまでは
+    // 次の巡回を予約する（間隔は他の再試行と同じく延びる）。
+    let index = state.layout().access_index();
+    if index.records_pending() {
+        if let Err(err) = state.backfill_manifest_records().await {
+            if state.repairs.first_time("records".to_string()) {
+                tracing::warn!(%err, "保存済みのマニフェストを記録できませんでした。後で再試行します");
+            }
+        }
+        report.waiting = report.waiting.max(usize::from(index.records_pending()));
+    }
 
     let now = state.repairs.now();
     report.next_retry = state
@@ -1060,7 +1095,11 @@ async fn fetch_batch(
                     BTreeMap::from([(child.digest, child.sources)]),
                 );
             }
-            state.repairs.forget(state, &digest);
+            // 印が残る間は、次の巡回で書き出しと削除をやり直す。
+            if !state.repairs.forget(state, &digest).await {
+                report.waiting += 1;
+                report.marked += 1;
+            }
             report.fetched.push(digest);
         } else if attempt.held {
             note_held(state, &digest);
@@ -1189,7 +1228,7 @@ async fn note_answers(
         // 取得元が分からないものは、印を残しても直せないので、消して対象から外す。
         if sources.is_empty() && state.layout().is_discarded(digest) {
             tracing::warn!(%digest, "取得元が分からないため、壊れた内容の取り直しをやめます");
-            state.repairs.forget(state, digest);
+            state.repairs.forget(state, digest).await;
         }
     }
     settled
@@ -1340,7 +1379,7 @@ pub(crate) fn spawn(
             if let Some(reports) = &reports {
                 let _ = reports.send(report.clone());
             }
-            if !report.fetched.is_empty() {
+            if report.fetched.len() > report.marked {
                 delay = schedule.initial_backoff;
             }
             // 間を置かないのは、進んだ時だけ。試したものは続けて試さないので、

@@ -5,7 +5,7 @@ use crate::storage::{AccessIndex, RouteRecords};
 
 /// リポジトリ参照と、その参照を解決した上流レジストリの対応の記録。
 ///
-/// `Router` が依存するインターフェース。再起動後も保持する実装（REQ-0079）は
+/// `Router` が依存するインターフェース。再起動後も保持する実装（REQ-0106）は
 /// [`InMemoryRoutingMemo::persistent`]。
 ///
 /// `generation` は設定順序（指紋）が変わるたびに進む世代番号。同じメモを
@@ -66,7 +66,7 @@ struct Inner {
 /// `RoutingMemoStore` のインメモリ実装。
 ///
 /// [`InMemoryRoutingMemo::persistent`] で作ると、記録の追加・破棄と設定順序の
-/// 指紋を `index.redb` へも反映する（REQ-0079）。反映は索引の主記憶上の
+/// 指紋を `index.redb` へも反映する（REQ-0106）。反映は索引の主記憶上の
 /// 変更に積むだけで、redb への書き込み（fsync）は索引の定期の書き出しが
 /// 行う。応答の経路で書き込みを待たないため。負の記録（REQ-0004）は保持しない。
 #[derive(Default)]
@@ -76,7 +76,7 @@ pub struct InMemoryRoutingMemo {
 }
 
 impl InMemoryRoutingMemo {
-    /// `index` に保持された記録を読み込んで始める（REQ-0079）。読み込めなければ
+    /// `index` に保持された記録を読み込んで始める（REQ-0106）。読み込めなければ
     /// 空から始める（設定順序の指紋も無いため、最初の `activate_order` が
     /// 永続側も作り直す）。
     pub fn persistent(index: Arc<AccessIndex>) -> Self {
@@ -188,10 +188,10 @@ impl RoutingMemoStore for InMemoryRoutingMemo {
             inner.generation += 1;
             inner.order_fingerprint = Some(fingerprint.to_string());
             if let Some(index) = &self.persist {
-                // REQ-0058 / REQ-0079: 設定順序が変わっていれば、永続側も破棄する。
+                // REQ-0058 / REQ-0106: 設定順序が変わっていれば、永続側も破棄する。
                 index.reset_routes(fingerprint);
                 // 接続先が変わった以上、旧い接続先で確かめたタグの再検証状態も
-                // 信用しない（REQ-0080）。
+                // 信用しない（REQ-0107）。
                 index.reset_tags();
             }
         }

@@ -76,8 +76,8 @@ pub(crate) struct FaultyIndexes {
 pub(crate) enum LocalManifest {
     /// 保存されていない。
     Absent,
-    /// 保存名と内容が一致する。解析できれば子のダイジェストを持つ。
-    Intact(Option<Vec<String>>),
+    /// 保存名と内容が一致する。解析できれば解析結果を持つ。
+    Intact(Option<ManifestDoc>),
     /// 読み直しても保存名と内容が一致しない。
     Mismatch,
     /// 装置の誤りで読めない。内容が壊れているとは限らない。
@@ -317,7 +317,8 @@ impl Layout {
         expects_manifest: bool,
     ) -> (bool, Vec<String>) {
         let broken = match self.inspect_manifest(digest).await {
-            LocalManifest::Intact(Some(children)) => {
+            LocalManifest::Intact(Some(doc)) => {
+                let children = doc.child_digests();
                 // 内容があるのに印が残るのは、取り直した記録を書き出す前に止まった
                 // 場合がある。記録し直して、書き出してから印を消す。
                 if self.is_discarded(digest) {
@@ -387,7 +388,7 @@ impl Layout {
         }
         match read {
             Ok(Some(bytes)) if digest_matches(digest, &bytes) => {
-                LocalManifest::Intact(ManifestDoc::parse(&bytes).map(|doc| doc.child_digests()))
+                LocalManifest::Intact(ManifestDoc::parse(&bytes))
             }
             Ok(Some(_)) => LocalManifest::Mismatch,
             Ok(None) => LocalManifest::Oversize,
@@ -495,16 +496,22 @@ impl Layout {
         };
         match std::fs::remove_file(marker) {
             Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
-                tracing::warn!(%digest, %err, "取り直しの印を消せませんでした");
+                if self.first_index_report(digest, "marker") {
+                    tracing::warn!(%digest, %err, "取り直しの印を消せませんでした");
+                }
                 false
             }
-            _ => true,
+            _ => {
+                self.clear_index_report(digest, "marker");
+                true
+            }
         }
     }
 
     /// 回収してよいなら、回収の間だけ持つ巡回の排他を返す。次の間は回収しない
     /// （REQ-0099）。
     /// - 取り直しの巡回中（保存してから記録するまでの内容を読み落とさない）。
+    /// - 作り直した索引で、マニフェストの記録が揃っていない（REQ-0105）。
     /// - 捨てて取り直しを待つマニフェストがあり、取り直せないとまだ確かめられて
     ///   いない（何を参照していたか分からない）。
     ///
@@ -515,6 +522,9 @@ impl Layout {
         let Ok(permit) = self.repair_pass.try_lock() else {
             return Ok(None);
         };
+        if self.access.records_pending() {
+            return Ok(None);
+        }
         let discarded = self
             .discarded_manifests()
             .await
@@ -523,7 +533,8 @@ impl Layout {
             let missing = self.lock_missing();
             discarded
                 .into_iter()
-                .filter(|digest| !missing.contains(digest))
+                // 取り直して記録した内容は、印が残っていても待たない。
+                .filter(|digest| !missing.contains(digest) && !self.is_restored(digest))
                 .collect()
         };
         if !waiting.is_empty() {
@@ -538,6 +549,11 @@ impl Layout {
         }
         self.clear_index_report("", "collection");
         Ok(Some(permit))
+    }
+
+    /// 内容があり、マニフェストとして記録されている。
+    fn is_restored(&self, digest: &str) -> bool {
+        self.access.is_manifest(digest) && self.blob_path(digest).is_ok_and(|path| path.exists())
     }
 
     /// 取り直しの巡回を始める。返した値を持つ間は、回収しない。

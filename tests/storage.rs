@@ -1411,8 +1411,8 @@ fn maintenance_compacts_the_access_index() {
     assert!(after < before, "最適化で縮んでいない: {before} → {after}");
 }
 
-/// REQ-0081: 最適化の後も、ルーティングメモ（REQ-0079）とタグの再検証状態
-/// （REQ-0080）の記録が保たれる。
+/// REQ-0081: 最適化の後も、ルーティングメモ（REQ-0106）とタグの再検証状態
+/// （REQ-0107）の記録が保たれる。
 #[test]
 fn index_compaction_keeps_routing_memo_and_tag_state() {
     use oci_cache::storage::{AccessIndex, StoredTagState};
@@ -1563,8 +1563,16 @@ fn assembling_state_on_a_locked_storage_root_returns_an_error() {
 
     let second = AppState::try_new(RoutingConfig::default(), dir.path());
     match second {
-        Err(StartupError::Storage { path, .. }) => assert_eq!(path, dir.path()),
-        Err(other) => panic!("保存領域のエラーを期待した: {other}"),
+        // 拒否リストを最初に開くので、他が使っていることはここで分かる（REQ-0105）。
+        Err(err @ StartupError::DenyList { .. }) => {
+            let message = err.to_string();
+            assert!(message.contains("denylist.redb"), "{message}");
+            assert!(
+                message.contains("別のプロセスが使っているか、書き込めない"),
+                "{message}"
+            );
+        }
+        Err(other) => panic!("拒否リストのエラーを期待した: {other}"),
         Ok(_) => panic!("同じ保存先を二重に開けてはならない"),
     }
 }
@@ -2940,7 +2948,7 @@ fn free_space_floor_is_five_percent_of_capacity_with_a_one_gib_minimum() {
     assert_eq!(free_space_floor(u64::MAX), u64::MAX / 20);
 }
 
-/// REQ-0062 / REQ-0079 / REQ-0080: redb の依存を更新しても、以前の版が書いた
+/// REQ-0062 / REQ-0106 / REQ-0107: redb の依存を更新しても、以前の版が書いた
 /// `index.redb` / `denylist.redb` を同じ内容で開けること。
 ///
 /// 他のテストは書くのも読むのも同じ版の redb なので、ファイル形式の非互換は

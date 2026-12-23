@@ -221,11 +221,12 @@ requirements:
       - kind: test
         ref: tests/cache.rs::persistence_requires_anonymous_pull_success
 
+  # --- 墓標: 索引を作り直した場合を除くため REQ-0107 へ置換された ---
   - id: REQ-0080
     title: タグの再検証状態の再起動後の保持
     statement: システムはタグ参照マニフェストの最終再検証時刻を再起動後も保持し、再起動直後でも有効期間内は上流へ問い合わせてはならない
     type: functional
-    status: active
+    status: superseded
     priority: must
     stories: [US-004]
     depends_on: [REQ-0011]
@@ -235,6 +236,38 @@ requirements:
       why: 最終再検証時刻が再起動で消えると、保存済みの全タグが再起動の直後に一斉に再検証の対象となり、Docker Hub の要求回数制限を消費する。時刻は壁時計で保存し、読み込み時に経過時間から有効期間を判定する。保存時刻が現在より未来（時計が戻った）の場合は、有効期間を判定できないので期限切れとして読み込み、次の要求で再検証する（上流に届かなければ保存済みの内容を stale で返せる）。上流の id と順序が同じでも接続先の属性（base_url、信頼するトークン発行元）が変わった時は、旧い接続先で確かめた対応を信用しないので全て破棄する。時刻はミリ秒で保存し、復元時に有効期間が秒未満ずれないようにする（旧形式の秒の値は読み捨てる）。統計は保持しない
       source: 2026-12-17 ユーザー承認（Issue #18 の判断）
       decided_at: 2026-12-17
+      retired_why: 壊れた索引ファイルを作り直すと、この記録は引き継げないため（REQ-0105）。その場合を除く REQ-0107 に置き換えた
+    verification:
+      - kind: server-test
+        ref: tests/cache.rs::fresh_tag_state_survives_restart_through_the_server
+      - kind: server-test
+        ref: tests/cache.rs::expired_tag_state_is_revalidated_after_restart_through_the_server
+      - kind: server-test
+        ref: tests/cache.rs::tag_state_saved_in_the_future_is_not_trusted_after_restart
+      - kind: server-test
+        ref: tests/cache.rs::tag_state_saved_in_the_future_is_served_stale_when_upstream_is_down
+      - kind: server-test
+        ref: tests/cache.rs::tag_state_is_discarded_on_restart_when_upstream_base_url_changed
+      - kind: test
+        ref: tests/cache.rs::legacy_second_based_tag_state_is_ignored
+
+  - id: REQ-0107
+    title: タグの再検証状態の再起動後の保持
+    statement: システムはタグ参照マニフェストの最終再検証時刻を再起動後も保持し、再起動直後でも有効期間内は上流へ問い合わせてはならない。ただし、壊れた索引ファイルを作り直した場合（REQ-0105）を除く
+    type: functional
+    status: active
+    priority: must
+    stories: [US-004]
+    depends_on: [REQ-0011]
+    supersedes: [REQ-0080]
+    terms: [マニフェスト, 上流レジストリ]
+    tags: [cache, storage]
+    rationale:
+      why: 最終再検証時刻が再起動で消えると、保存済みの全タグが再起動の直後に一斉に再検証の対象となり、Docker Hub の要求回数制限を消費する。時刻は壁時計で保存し、読み込み時に経過時間から有効期間を判定する。保存時刻が現在より未来（時計が戻った）の場合は、有効期間を判定できないので期限切れとして読み込み、次の要求で再検証する（上流に届かなければ保存済みの内容を stale で返せる）。上流の id と順序が同じでも接続先の属性（base_url、信頼するトークン発行元）が変わった時は、旧い接続先で確かめた対応を信用しないので全て破棄する。時刻はミリ秒で保存し、復元時に有効期間が秒未満ずれないようにする（旧形式の秒の値は読み捨てる）。統計は保持しない。壊れた索引を作り直した場合は、記録が壊れたファイルにしか無く引き継げないので除く（REQ-0105）
+      source: 2026-12-17 ユーザー承認（Issue #18 の判断）。2026-12-23 ユーザー承認（作り直した場合を除く置換、PR #74）
+      decided_at: 2026-12-23
+    design_refs:
+      - https://github.com/windschord/oci-cache/pull/74
     verification:
       - kind: server-test
         ref: tests/cache.rs::fresh_tag_state_survives_restart_through_the_server

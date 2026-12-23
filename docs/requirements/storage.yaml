@@ -367,10 +367,10 @@ requirements:
     priority: should
     stories: [US-005]
     supersedes: [REQ-0075]
-    depends_on: [REQ-0074, REQ-0079, REQ-0080]
+    depends_on: [REQ-0074, REQ-0106, REQ-0107]
     tags: [storage]
     rationale:
-      why: 索引は退避や更新のたびに書き換えられ、長期間の運用で未使用の領域が溜まってファイルが肥大する。保存領域の容量を制御する目的（REQ-0023）に対し、索引自身が領域を食い続けるのは本末転倒であるため。ルーティングメモ（REQ-0079）とタグの再検証状態（REQ-0080）も同じファイルに保持するので、それらを含めた全体を最適化の対象にする
+      why: 索引は退避や更新のたびに書き換えられ、長期間の運用で未使用の領域が溜まってファイルが肥大する。保存領域の容量を制御する目的（REQ-0023）に対し、索引自身が領域を食い続けるのは本末転倒であるため。ルーティングメモ（REQ-0106）とタグの再検証状態（REQ-0107）も同じファイルに保持するので、それらを含めた全体を最適化の対象にする
       source: 2026-12-17 ユーザー承認（Issue #18 の判断）。REQ-0075 の保持内容の拡張による置換
       decided_at: 2026-12-17
     verification:
@@ -448,11 +448,11 @@ requirements:
     status: active
     priority: must
     stories: [US-005]
-    depends_on: [REQ-0074, REQ-0079, REQ-0080]
+    depends_on: [REQ-0074, REQ-0106, REQ-0107]
     terms: [ルーティングメモ, マニフェスト]
     tags: [storage, routing]
     rationale:
-      why: 永続化した記録（REQ-0079 / REQ-0080）に削除の経路が無く、index.redb と起動時の読み込みが際限なく増えるため。保存内容の側（退避・回収・抜き取り検査）が減らす記録に連動させることで、期間や件数の新しい数値を持ち込まない。ただし現状はタグ索引の項目を消す経路が無く、退避もタグから辿れるマニフェストを消さないため、一度タグを記録したリポジトリの記録は残り続ける。この要求で実際に整理されるのは、タグを持たないリポジトリのメモと、抜き取り検査や回収で実体が消えたタグの状態であり、保存領域の上限（REQ-0027）が記録の上限になるのはタグ索引の整理を別に入れてからである。REQ-0079 は再起動をまたいで保持することの要求であり、整理の対象は保存内容が残っていないリポジトリの記録だけで、メモを消したリポジトリは次の要求で順序フォールバックから解決し直すだけなので矛盾しない。判定から削除までの間に再取得や解決し直しで記録が更新されていたら、新しい記録を消さない（削除は、判定した時の状態のままの時だけ行う）
+      why: 永続化した記録（REQ-0106 / REQ-0107）に削除の経路が無く、index.redb と起動時の読み込みが際限なく増えるため。保存内容の側（退避・回収・抜き取り検査）が減らす記録に連動させることで、期間や件数の新しい数値を持ち込まない。ただし現状はタグ索引の項目を消す経路が無く、退避もタグから辿れるマニフェストを消さないため、一度タグを記録したリポジトリの記録は残り続ける。この要求で実際に整理されるのは、タグを持たないリポジトリのメモと、抜き取り検査や回収で実体が消えたタグの状態であり、保存領域の上限（REQ-0027）が記録の上限になるのはタグ索引の整理を別に入れてからである。REQ-0106 は再起動をまたいで保持することの要求であり、整理の対象は保存内容が残っていないリポジトリの記録だけで、メモを消したリポジトリは次の要求で順序フォールバックから解決し直すだけなので矛盾しない。判定から削除までの間に再取得や解決し直しで記録が更新されていたら、新しい記録を消さない（削除は、判定した時の状態のままの時だけ行う）
       source: 2026-12-18 ユーザー決定（Issue #40）
       decided_at: 2026-12-18
       alternatives_rejected:
@@ -542,7 +542,7 @@ requirements:
     status: active
     priority: must
     stories: [US-010]
-    depends_on: [REQ-0022, REQ-0023, REQ-0025, REQ-0080]
+    depends_on: [REQ-0022, REQ-0023, REQ-0025, REQ-0107]
     terms: [上流レジストリ]
     tags: [storage]
     rationale:
@@ -739,6 +739,10 @@ requirements:
         ref: tests/access.rs::low_free_space_does_not_postpone_collection_forever
       - kind: server-test
         ref: tests/access.rs::storing_discarded_content_by_a_request_removes_its_marker
+      - kind: server-test
+        ref: tests/access.rs::a_marker_is_kept_until_the_refetched_record_is_written
+      - kind: server-test
+        ref: tests/access.rs::a_leftover_marker_of_refetched_content_neither_stops_collection_nor_is_forgotten
 
   - id: REQ-0100
     title: 壊れていたことと修復の経過の記録
@@ -767,3 +771,47 @@ requirements:
         ref: tests/access.rs::a_rebuild_that_keeps_failing_is_logged_once
       - kind: server-test
         ref: tests/access.rs::a_discard_that_keeps_failing_is_logged_once
+
+  - id: REQ-0105
+    title: 壊れた索引ファイルの作り直し
+    statement: 起動時に索引ファイル（index.redb）が壊れていると判定できる場合、システムは壊れたファイルを 1 つだけ退避して作り直し、使用量・マニフェストの記録・拒否の導出を保存内容とタグの記録から作り直し、記録済みのタグの再検証状態を期限切れとして戻して、起動を続けなければならない。索引ファイルが無いか空で保存内容がある場合も、退避を除いて同じように扱わなければならない。取り直せないと確かめた内容を除いてマニフェストの記録が揃うまで、回収してはならない。壊れていると判定できない場合（別のプロセスが使っている、権限や空き容量の不足、装置の誤り、ファイル形式の版の違いを含む）は、作り直さずに起動を中止しなければならない
+    type: functional
+    status: active
+    priority: must
+    stories: [US-010]
+    depends_on: [REQ-0014, REQ-0025, REQ-0088, REQ-0093, REQ-0099, REQ-0100]
+    terms: [マニフェスト]
+    tags: [storage]
+    rationale:
+      why: 壊れた索引が残ると起動できず、運用者が消すまで直らない。一方、健全な索引を作り直すと記録を失うので、壊れた証拠がある場合に限る。開く時に全体の検査値を確かめ、壊れた内容を後から読んで異常終了しないようにする。記録の無い子が参照する層を、参照が無いと取り違えないように、記録が揃うまで回収しない。作り直した後も上流の障害中に保存内容を返せるように、タグの再検証状態を戻す。拒否リスト（denylist.redb）は作り直すと拒否が消えるので対象にしない
+      source: 2026-12-23 運用者の指示（Issue 69）
+      decided_at: 2026-12-23
+      alternatives_rejected:
+        - 開けない理由を問わず作り直す方式（使用中や一時的な誤りで健全な記録を失う）
+        - 検査値を確かめずに開き、開けない場合だけ作り直す方式（途中のページの破損を見つけられず、読んだ時に異常終了する）
+        - 壊れたファイルを日時つきの名前ですべて残す方式（繰り返し壊れると増え続ける）
+    design_refs:
+      - https://github.com/windschord/oci-cache/issues/69
+    verification:
+      - kind: server-test
+        ref: tests/access.rs::a_corrupted_access_index_is_rebuilt_on_startup
+      - kind: server-test
+        ref: tests/access.rs::collection_waits_until_the_records_of_a_rebuilt_index_are_complete
+      - kind: server-test
+        ref: tests/access.rs::denials_and_content_survive_when_both_indexes_are_broken
+      - kind: server-test
+        ref: tests/access.rs::a_lost_parent_holds_collection_until_its_children_are_recorded
+      - kind: server-test
+        ref: tests/access.rs::recorded_tags_are_served_stale_after_the_access_index_is_rebuilt
+      - kind: test
+        ref: tests/access.rs::the_access_index_is_not_touched_while_the_denylist_is_in_use
+      - kind: test
+        ref: src/storage/access_index.rs::a_new_index_beside_stored_content_is_marked
+      - kind: test
+        ref: src/storage/access_index.rs::only_proven_corruption_is_rebuilt
+      - kind: test
+        ref: src/storage/access_index.rs::damaged_files_are_set_aside_and_replaced
+      - kind: test
+        ref: src/storage/access_index.rs::healthy_or_unknown_files_are_left_alone
+      - kind: test
+        ref: src/storage/access_index.rs::preserving_falls_back_to_a_copy_when_links_are_unsupported
