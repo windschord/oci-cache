@@ -113,7 +113,8 @@ gh release list --repo windschord/oci-cache   # RC は Pre-release、Latest は�
   `conformance.yml` / `req-lint.yml` が成功していること。1つでも欠ければ
   ビルドへ進まない。タグの push 以外（workflow_dispatch）ではこの検査を行わず、
   両アーキテクチャでビルドできることだけを確かめる。
-- `build` ジョブ: 実行ファイルの `--version` が `Cargo.toml` の版と一致すること
+- `build` ジョブ: 配布物は `release.yml` の `RUSTUP_TOOLCHAIN` で固定した版の Rust で
+  組む（上げる時はその値を書き換える）。実行ファイルの `--version` が `Cargo.toml` の版と一致すること
   （タグの push では `verify` がタグとの一致を確認済み）、成果物を
   展開して `/v2/` が応答すること。
 - `publish` ジョブ: `SHA256SUMS` の作成、ビルド来歴の証明

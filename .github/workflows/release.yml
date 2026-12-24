@@ -106,6 +106,10 @@ jobs:
     needs: verify
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
+    env:
+      # 配布物を組むツールチェーンを固定する。ランナーの stable は黙って入れ替わり、
+      # 同じコミットから違う配布物ができる。上げる時はここを書き換える
+      RUSTUP_TOOLCHAIN: "1.97.0"
     strategy:
       fail-fast: false
       matrix:
@@ -118,6 +122,12 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
+
+      - name: 固定した Rust ツールチェーンの導入
+        run: |
+          set -euo pipefail
+          rustup toolchain install "${RUSTUP_TOOLCHAIN}" --profile minimal
+          rustc --version
 
       - name: リリースビルド
         run: cargo build --release --locked
