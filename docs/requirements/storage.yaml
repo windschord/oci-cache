@@ -545,6 +545,8 @@ requirements:
       - kind: server-test
         ref: tests/storage.rs::a_reference_made_after_a_clock_change_keeps_its_time
       - kind: server-test
+        ref: tests/storage.rs::a_clock_change_while_tags_are_judged_does_not_expire_a_recent_tag
+      - kind: server-test
         ref: tests/storage.rs::collection_after_expiry_follows_the_tags_that_are_recorded
       - kind: server-test
         ref: tests/storage.rs::rebuilding_the_record_of_expired_tags_is_retried_at_the_next_start

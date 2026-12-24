@@ -4012,6 +4012,58 @@ mod expire {
         assert_eq!(used().await, content.len() as u64);
     }
 
+    /// 期限切れの判定の途中で時刻が変わり、その補正が入っても、期限内のタグは
+    /// 外れない。
+    #[tokio::test]
+    async fn a_clock_change_while_tags_are_judged_does_not_expire_a_recent_tag() {
+        for jump in [-40 * DAY_MS, 40 * DAY_MS] {
+            let (upstream, _server) = upstream_with(&["old"]).await;
+            let root = tempdir().unwrap();
+            let shared: Arc<std::sync::OnceLock<std::sync::Weak<AppState>>> = Default::default();
+            let seen = shared.clone();
+            let changed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            // 1 つ目の上流の判定の後で、時刻が変わって定期の書き出しが走る。
+            let hook = super::prune::hook_at(PruneStage::ExpiredTagsJudged, move || {
+                let state = seen.get().and_then(std::sync::Weak::upgrade).unwrap();
+                let first = !changed.swap(true, std::sync::atomic::Ordering::SeqCst);
+                async move {
+                    if first {
+                        state.layout().shift_clock_for_test(jump);
+                        state.layout().flush_access().await.unwrap();
+                    }
+                }
+            });
+            let state = Arc::new(
+                AppState::new(routing(&upstream), root.path())
+                    .with_tag_manifest_ttl(Duration::ZERO)
+                    .with_prune_hook(hook),
+            );
+            shared.set(Arc::downgrade(&state)).unwrap();
+            let app = build_router_shared(state.clone());
+            assert_eq!(get(&app, REPO, "old").await.0, StatusCode::OK);
+            let digest = digest_of(&manifest("old"));
+            let tag = |upstream: &'static str, name: &'static str| {
+                let (state, digest) = (state.clone(), digest.clone());
+                async move {
+                    state
+                        .layout()
+                        .put_tag(upstream, REPO, name, &digest)
+                        .await
+                        .unwrap();
+                }
+            };
+            tag("ghcr.io", "old").await;
+            state.layout().age_tags_for_test(days(31));
+            // どちらの上流にも、参照したばかりのタグがある（読む順は決まっていない）。
+            tag("docker.io", "recent").await;
+            tag("ghcr.io", "recent").await;
+
+            assert_eq!(expire(&state).await, 2, "{jump}");
+            assert_eq!(expire(&state).await, 0, "{jump}");
+            assert_eq!(catalog_tags(&app).await, ["recent", "recent"], "{jump}");
+        }
+    }
+
     /// REQ-0094: 保持期間は既定で 30 日。設定ファイルの値が配備に反映される。
     #[tokio::test]
     async fn tag_retention_is_read_from_the_config_file() {

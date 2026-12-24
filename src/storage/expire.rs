@@ -92,6 +92,23 @@ impl Layout {
             .record_tag_use(tag_key(upstream_id, repository, tag), now);
     }
 
+    /// タグが保持期間を過ぎたかを判定する。記録が無い、記録が現在より後、拒否中の
+    /// タグは、今から数え直す。
+    ///
+    /// 時刻の変化の反映、現在時刻の取得、参照時刻の読み書きを同じ排他の中で行い、
+    /// 補正の前後の時刻を比べない（REQ-0094）。
+    fn judge_tag_use(&self, key: String, guarded: bool, retention_ms: u64) -> bool {
+        let mut anchor = self.lock_clock_anchor();
+        let now = self.correct_locked(&mut anchor);
+        match self.access.tag_use(&key) {
+            Some(used) if !guarded && used <= now => now - used > retention_ms,
+            _ => {
+                self.access.record_tag_use(key, now);
+                false
+            }
+        }
+    }
+
     /// 稼働中に壁時計が飛んだ（時刻合わせなど）時は、記録した参照時刻を同じだけ
     /// ずらし、経過時間を保つ。停止中の飛びは、停止していた時間と区別できないので
     /// 扱わない。
@@ -344,7 +361,6 @@ impl Layout {
                 return 0;
             }
         };
-        let now = self.wall_now_ms();
         let retention = u64::try_from(self.tag_retention.as_millis()).unwrap_or(u64::MAX);
         let mut present = HashSet::new();
         let mut all_readable = true;
@@ -380,14 +396,9 @@ impl Layout {
                     .tag_guard
                     .as_ref()
                     .is_some_and(|guard| guard(&repository, &tag));
-                match self.access.tag_use(&key) {
-                    Some(used) if !guarded && used <= now => {
-                        if now - used > retention {
-                            targets.insert((repository.clone(), tag.clone()), digest);
-                            expired.push((repository, tag));
-                        }
-                    }
-                    _ => self.access.record_tag_use(key, now),
+                if self.judge_tag_use(key, guarded, retention) {
+                    targets.insert((repository.clone(), tag.clone()), digest);
+                    expired.push((repository, tag));
                 }
             }
             // 辿る先を確かめられないタグは残す。
