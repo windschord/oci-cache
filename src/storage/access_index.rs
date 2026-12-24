@@ -444,12 +444,36 @@ impl AccessIndex {
     }
 
     /// `digest` を参照済みとして記録する。既存の記録があれば上書きする。
-    pub fn touch(&self, digest: &str, size: u64) {
+    pub fn touch(&self, digest: &str, size: u64) -> u64 {
         let mut state = self.lock();
         // 連番はロックの中で採る。外で採ると、同じダイジェストへの並行した
         // 参照で、古い連番が後から書き込まれて順序が後退する。
         let seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
         state.insert(digest, Entry { size, seq });
+        seq
+    }
+
+    /// 保存内容の `digest` を参照済みとして記録し、実体（`path`）が既に無ければ記録を
+    /// 取り消す（実体の無い記録は、使用量を実際より大きくする）。
+    ///
+    /// 削除の側は実体を消した後に [`AccessIndex::forget_if_absent`] を呼ぶ。記録して
+    /// から確かめ、消してから確かめるので、どちらが先でも記録は残らず、排他は要らない。
+    /// 確かめた後に別の処理が記録し直したものは、連番が変わるので取り消さない。
+    pub(crate) fn touch_stored(&self, digest: &str, size: u64, path: &Path) {
+        let seq = self.touch(digest, size);
+        if matches!(path.try_exists(), Ok(false)) {
+            self.remove_if_unchanged(digest, seq);
+        }
+    }
+
+    /// 実体（`path`）を消した後に呼び、消している間に作られた記録を取り消す。
+    pub(crate) fn forget_if_absent(&self, digest: &str, path: &Path) {
+        let seq = self.lock().entries.get(digest).map(|entry| entry.seq);
+        if let Some(seq) = seq {
+            if matches!(path.try_exists(), Ok(false)) {
+                self.remove_if_unchanged(digest, seq);
+            }
+        }
     }
 
     /// 既に記録のある `digest` の連番だけを進める（配信の命中の経路）。

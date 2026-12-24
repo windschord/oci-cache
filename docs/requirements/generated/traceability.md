@@ -36,7 +36,7 @@
 | US-003 | REQ-0022 | システムは保存するタグの情報を上流レジストリごとに分離して管理しなければならない | test:tests/storage.rs::tag_namespace_is_separated_per_upstream | - |
 | US-003 | REQ-0040 | 利用者が Web UI を開いた時、システムは保存済みのリポジトリ参照とタグの一覧を表示しなければならない | server-test:tests/ui.rs::catalog_lists_stored_repositories, server-test:tests/access.rs::catalog_marks_denied_entries_without_hiding_them | ○ |
 | US-003 | REQ-0041 | Web UI が保存済みのイメージを表示する時、システムはその取得元である上流レジストリを併せて表示しなければならない | server-test:tests/ui.rs::image_entry_shows_source_upstream | ○ |
-| US-003 | REQ-0042 | 利用者が Web UI を開いた時、システムはキャッシュの命中回数と不命中回数、および保存領域の使用量を表示しなければならない | server-test:tests/ui.rs::stats_endpoint_reports_hit_and_miss | ○ |
+| US-003 | REQ-0042 | 利用者が Web UI を開いた時、システムはキャッシュの命中回数と不命中回数、および保存領域の使用量を表示しなければならない | server-test:tests/ui.rs::stats_endpoint_reports_hit_and_miss, test:src/cache/manifest.rs::a_manifest_removed_before_it_is_recorded_is_not_counted, test:src/storage/mod.rs::removing_content_leaves_no_record_behind | ○ |
 | US-003 | REQ-0044 | 監視系がメトリクスの取得を要求した時、システムは Prometheus 形式でキャッシュ統計を返さなければならない | server-test:tests/ui.rs::metrics_endpoint_exposes_prometheus_format | ○ |
 | US-003 | REQ-0045 | 利用者が強制再取得を指示した時、システムは同一のイメージに対する次の強制再取得の指示を、設定された抑止時間が経過するまで受け付けてはならない | server-test:tests/ui.rs::force_refresh_rejected_within_cooldown | ○ |
 | US-003 | REQ-0046 | システムは強制再取得を受け付けない抑止時間の既定を60秒としなければならない | test:tests/ui.rs::force_refresh_cooldown_default_is_60_seconds | - |

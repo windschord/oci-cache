@@ -523,8 +523,11 @@ impl ManifestCache {
                 // 使用量の表示（REQ-0042）は索引の合計を使うので、保存した内容を
                 // 配信しない場合もサイズを記録する。保存したばかりの内容は、最も
                 // 新しい参照として扱う（REQ-0023）。
-                index.touch(digest, size as u64);
+                // 印を先に付ける。取り消し（実体が既に無い場合）は印ごと外す。
                 index.record_manifest(digest);
+                if let Ok(path) = self.digest_store.blob_path(digest) {
+                    index.touch_stored(digest, size as u64, &path);
+                }
             }
             None => {
                 self.local_records
@@ -1287,6 +1290,23 @@ fn is_unauthorized_or_denied(err: &OciDistributionError) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// REQ-0042: 記録するまでの間に退避された内容は、使用量に数えない。
+    #[tokio::test]
+    async fn a_manifest_removed_before_it_is_recorded_is_not_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = std::sync::Arc::new(
+            crate::storage::AccessIndex::open(dir.path().join("index.redb")).unwrap(),
+        );
+        let source = crate::cache::OciBlobSource::new();
+        let cache = super::ManifestCache::new(dir.path(), source).with_persistence(index.clone());
+        let digest = format!("sha256:{}", "a".repeat(64));
+
+        cache.record(&digest, 10);
+
+        assert_eq!(index.total_size(), 0);
+        assert!(!index.is_manifest(&digest));
+    }
+
     use super::*;
 
     // `client.auth()` に `RegistryAuth::Bearer` を渡す現在の呼び方では

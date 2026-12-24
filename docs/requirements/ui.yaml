@@ -55,6 +55,10 @@ requirements:
     verification:
       - kind: server-test
         ref: tests/ui.rs::stats_endpoint_reports_hit_and_miss
+      - kind: test
+        ref: src/cache/manifest.rs::a_manifest_removed_before_it_is_recorded_is_not_counted
+      - kind: test
+        ref: src/storage/mod.rs::removing_content_leaves_no_record_behind
 
   - id: REQ-0043
     title: UI の実行ファイルへの同梱

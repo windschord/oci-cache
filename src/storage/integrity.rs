@@ -346,6 +346,7 @@ impl Layout {
         if matches!(&moved, Ok(identity) if identity == read) {
             match tokio::fs::remove_file(&quarantine).await {
                 Ok(()) => {
+                    self.access.forget_if_absent(digest, &path);
                     metrics::counter!("oci_cache_integrity_corrupted_total").increment(1);
                     report.corrupted.push(digest.to_string());
                 }

@@ -349,8 +349,8 @@ impl Layout {
                 Ok(path) => tokio::fs::try_exists(&path).await.unwrap_or(false),
                 Err(_) => false,
             };
-            if exists {
-                self.access.touch(digest, size);
+            if let (true, Ok(path)) = (exists, self.blobs.blob_path(digest)) {
+                self.access.touch_stored(digest, size, &path);
             }
         }
         self.request_maintenance_if_over_capacity();
@@ -717,11 +717,13 @@ impl Layout {
     /// 実体を削除する。実体があって削除したら `true`。
     async fn unlink_blob(&self, digest: &str) -> Result<bool, BlobFetchError> {
         let path = self.blobs.blob_path(digest)?;
-        match tokio::fs::remove_file(&path).await {
-            Ok(()) => Ok(true),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(err) => Err(BlobFetchError::Io(err)),
-        }
+        let removed = match tokio::fs::remove_file(&path).await {
+            Ok(()) => true,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => return Err(BlobFetchError::Io(err)),
+        };
+        self.access.forget_if_absent(digest, &path);
+        Ok(removed)
     }
 
     /// `upstream_id` のタグ情報ディレクトリを用意し、このディレクトリ単体が
@@ -1833,4 +1835,21 @@ fn redb_to_io(err: redb::Error) -> std::io::Error {
 
 fn redb_to_blob_error(err: redb::Error) -> BlobFetchError {
     BlobFetchError::Io(redb_to_io(err))
+}
+
+#[cfg(test)]
+mod removal_tests {
+    /// REQ-0042: 実体を消している間に作られた記録は、使用量に残さない。
+    #[tokio::test]
+    async fn removing_content_leaves_no_record_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = super::Layout::new(dir.path(), None).unwrap();
+        let digest = format!("sha256:{}", "a".repeat(64));
+        // 削除の側が記録を外した後で、記録が作られた状態。
+        layout.access.touch(&digest, 10);
+
+        layout.unlink_blob(&digest).await.unwrap();
+
+        assert_eq!(layout.stored_bytes(), 0);
+    }
 }
