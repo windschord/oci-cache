@@ -156,3 +156,5 @@ gh attestation verify oci-cache-linux-amd64.tar.gz \
 ```bash
 gh release delete v<版> --cleanup-tag
 ```
+
+<!-- 試験用 -->
