@@ -16,13 +16,14 @@
 //! 拒否リストに登録されたリポジトリ参照・タグの記録は外さない。拒否の導出が
 //! 終わっていない内容を、手元に残すため。
 //!
-//! 経過にシステムが停止していた時間は含めない。定期の書き出しのたびに動いていた
-//! 時刻を残し、起動時に、停止していた分だけ参照の時刻を進める。
+//! 経過にシステムが停止していた時間は含めない。動いていた時刻を、他の書き出しに
+//! 合わせて（それが無ければ 1 時間ごとと通常の停止の時に）残し、起動時に、停止して
+//! いた分だけ参照の時刻を進める。
 //!
 //! 参照の記録と削除の判定は、どちらもタグ索引の排他の中で行う。判定の後に参照された
 //! タグは、参照した側が記録し直すので残る。
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -237,23 +238,63 @@ impl Layout {
         })
     }
 
+    /// 期限切れの記録にあるうち、保存されていないダイジェストを上流ごとに調べる。
+    /// 件数が多くなりうるので、タグ索引の排他の外で、専用のスレッドで確かめる。
+    async fn absent_recorded_content(&self) -> HashMap<String, Vec<String>> {
+        let mut recorded = Vec::new();
+        for upstream_id in self.list_upstream_ids().await.unwrap_or_default() {
+            let Ok(entries) = self.expired_index(&upstream_id).read().await else {
+                continue; // 読めないことは、整理の時に知らせる。
+            };
+            for digest in entries
+                .into_iter()
+                .flat_map(|entry| entry.manifests.into_iter().chain(entry.blobs))
+            {
+                let Ok(path) = self.blobs.blob_path(&digest) else {
+                    continue;
+                };
+                recorded.push((upstream_id.clone(), digest, path));
+            }
+        }
+        tokio::task::spawn_blocking(move || {
+            let mut absent: HashMap<String, Vec<String>> = HashMap::new();
+            for (upstream_id, digest, path) in recorded {
+                if matches!(path.try_exists(), Ok(false)) {
+                    absent.entry(upstream_id).or_default().push(digest);
+                }
+            }
+            absent
+        })
+        .await
+        .unwrap_or_default()
+    }
+
     /// 期限切れの記録から、保存されなくなった内容を落とす。呼び出し側はタグ索引の
-    /// 排他を持つこと。
-    async fn prune_expired_index(&self, upstream_id: &str) -> std::io::Result<()> {
+    /// 排他を持つこと。`absent` は排他の外で調べた結果で、その後に保存された内容を
+    /// 落とさないように、落とす前にもう一度確かめる。
+    async fn prune_expired_index(
+        &self,
+        upstream_id: &str,
+        absent: &[String],
+    ) -> std::io::Result<()> {
+        let gone: HashSet<&str> = absent
+            .iter()
+            .map(String::as_str)
+            .filter(|digest| !self.is_held_content(digest))
+            .collect();
+        if gone.is_empty() {
+            return Ok(());
+        }
         let index = self.expired_index(upstream_id);
-        let entries = index.read().await?;
-        let mut kept = entries.clone();
-        for entry in &mut kept {
+        let mut entries = index.read().await?;
+        for entry in &mut entries {
             entry
                 .manifests
-                .retain(|digest| self.is_held_content(digest));
-            entry.blobs.retain(|digest| self.is_held_content(digest));
+                .retain(|digest| !gone.contains(digest.as_str()));
+            entry.blobs.retain(|digest| !gone.contains(digest.as_str()));
         }
-        kept.retain(|entry| !entry.manifests.is_empty() || !entry.blobs.is_empty());
-        if kept != entries {
-            index.write(kept).await?;
-        }
-        Ok(())
+        entries.retain(|entry| !entry.manifests.is_empty() || !entry.blobs.is_empty());
+        index.write(entries).await
     }
 
     pub(super) fn new_clock_anchor() -> std::sync::Mutex<(u64, Instant)> {
@@ -278,6 +319,7 @@ impl Layout {
                 return 0;
             }
         };
+        let absent = self.absent_recorded_content().await;
         let _guard = self.tag_write_lock.lock().await;
         let upstream_ids = match self.list_upstream_ids().await {
             Ok(ids) => ids,
@@ -292,7 +334,8 @@ impl Layout {
         let mut all_readable = true;
         let mut removed = 0;
         for upstream_id in upstream_ids {
-            if let Err(err) = self.prune_expired_index(&upstream_id).await {
+            let gone = absent.get(&upstream_id).map_or(&[][..], Vec::as_slice);
+            if let Err(err) = self.prune_expired_index(&upstream_id, gone).await {
                 tracing::warn!(upstream = %upstream_id, %err, "期限切れのタグの記録を整理できません");
             }
             let listed = match self.tag_index(&upstream_id) {

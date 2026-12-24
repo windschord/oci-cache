@@ -546,7 +546,7 @@ impl AppState {
     /// （SIGTERM / Ctrl-C）の前に呼び、定期の書き出しの間に溜まった変更を
     /// 失わないようにする（REQ-0106 / REQ-0107）。
     pub async fn flush_pending(&self) -> Result<(), crate::cache::BlobFetchError> {
-        self.layout.flush_access().await
+        self.layout.flush_for_shutdown().await
     }
 
     /// 記録の整理（REQ-0082）の節目で呼ぶ関数を差し込む（テスト用）。

@@ -143,8 +143,9 @@ struct State {
     tag_uses: HashMap<String, u64>,
     /// 永続化されていない、参照時刻の変更。
     tag_use_ops: Pending<u64>,
-    /// 動いていた最後の時刻と、それが永続化されていないか。
+    /// 動いていた最後の時刻、永続化した値、それだけでも書き出す必要があるか。
     last_alive: Option<u64>,
+    alive_persisted: Option<u64>,
     alive_dirty: bool,
     /// マニフェストとして保存したダイジェスト（REQ-0088）。
     manifests: HashSet<String>,
@@ -185,8 +186,9 @@ impl State {
     }
 }
 
-/// 動いていた時刻を書き直す間隔。
-const ALIVE_GRANULARITY_MS: u64 = 60 * 1000;
+/// 他に書き出す変更が無い時に、動いていた時刻だけを書き直す間隔。停止時間の判定は
+/// 日単位の保持期間に対するものなので、粗くてよい。
+const ALIVE_WRITE_INTERVAL_MS: u64 = 60 * 60 * 1000;
 
 fn shift(state: &mut State, delta_ms: i64, now_unix_ms: u64) {
     for (key, used) in &mut state.tag_uses {
@@ -334,6 +336,7 @@ impl AccessIndex {
         state.last_alive = meta
             .get(LAST_ALIVE_KEY)?
             .and_then(|value| value.value().parse().ok());
+        state.alive_persisted = state.last_alive;
         drop(meta);
         drop(read_txn);
 
@@ -680,21 +683,26 @@ impl AccessIndex {
         self.lock().last_alive
     }
 
-    /// 動いていた時刻を記録する。`shift_ms` があれば、参照時刻も同じ排他の中で
-    /// ずらし、次の書き出しで両方を一緒に永続化する（片方だけ残ると、次の起動で
-    /// 二重にずれる）。短い間隔では書き直さない。
+    /// 動いていた時刻を記録する。永続化は他の変更の書き出しに合わせ、それだけなら
+    /// [`ALIVE_WRITE_INTERVAL_MS`] ごとにする。`shift_ms` があれば、参照時刻も同じ
+    /// 排他の中でずらし、次の書き出しで両方を一緒に永続化する（片方だけ残ると、次の
+    /// 起動で二重にずれる）。
     pub(super) fn note_alive(&self, now_unix_ms: u64, shift_ms: Option<i64>) {
         let mut state = self.lock();
         if let Some(delta) = shift_ms {
             shift(&mut state, delta, now_unix_ms);
         }
+        state.last_alive = Some(now_unix_ms);
         let stale = state
-            .last_alive
-            .is_none_or(|last| now_unix_ms.abs_diff(last) >= ALIVE_GRANULARITY_MS);
-        if stale || shift_ms.is_some() {
-            state.last_alive = Some(now_unix_ms);
-            state.alive_dirty = true;
-        }
+            .alive_persisted
+            .is_none_or(|last| now_unix_ms.abs_diff(last) >= ALIVE_WRITE_INTERVAL_MS);
+        state.alive_dirty |= stale || shift_ms.is_some();
+    }
+
+    /// 次の `flush` で、動いていた時刻を必ず書き出す（通常の停止の時）。
+    pub(super) fn require_alive_write(&self) {
+        let mut state = self.lock();
+        state.alive_dirty = state.last_alive.is_some();
     }
 
     /// 永続化されていない変更があるか。
@@ -759,9 +767,9 @@ impl AccessIndex {
             let fingerprint = state.routing_fingerprint.take();
             let tags = std::mem::take(&mut state.tags);
             let tag_uses = std::mem::take(&mut state.tag_use_ops);
-            let alive = std::mem::take(&mut state.alive_dirty)
-                .then_some(state.last_alive)
-                .flatten();
+            // 他の書き出しがある時は、動いていた時刻も同じ書き込みに含める。
+            state.alive_dirty = false;
+            let alive = state.last_alive;
             let manifest_ops = std::mem::take(&mut state.manifest_ops);
             let dirty = std::mem::take(&mut state.dirty);
             let removed = std::mem::take(&mut state.removed);
@@ -849,6 +857,9 @@ impl AccessIndex {
             write_txn.commit()?;
             Ok(())
         })();
+        if result.is_ok() {
+            self.lock().alive_persisted = alive;
+        }
 
         if result.is_err() {
             // 書けなかった分を戻す。その間に更新・削除されたものは、新しい
@@ -870,7 +881,7 @@ impl AccessIndex {
             }
             state.tags.restore(tags);
             state.tag_use_ops.restore(tag_uses);
-            state.alive_dirty |= alive.is_some();
+            state.alive_dirty |= alive != state.alive_persisted;
             // 書けなかった分を戻す。その間に変更されたものは、新しい状態を優先する。
             for (digest, value) in manifest_ops {
                 state.manifest_ops.entry(digest).or_insert(value);
@@ -912,7 +923,42 @@ impl AccessIndex {
 mod tests {
     use std::io::{Error as IoError, ErrorKind};
 
-    use super::{preserve, proves_corruption, AccessIndex};
+    use super::{preserve, proves_corruption, AccessIndex, ALIVE_WRITE_INTERVAL_MS};
+
+    /// REQ-0094: 動いていた時刻は他の書き出しに合わせ、それだけの書き込みは間隔を空ける。
+    #[test]
+    fn the_last_alive_time_does_not_cause_frequent_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.redb");
+        let index = AccessIndex::open(&path).unwrap();
+        let start = 1_000_000_000;
+        index.note_alive(start, None);
+        assert!(index.has_unflushed_changes());
+        index.flush().unwrap();
+        index.note_alive(start + ALIVE_WRITE_INTERVAL_MS - 1, None);
+        assert!(!index.has_unflushed_changes(), "これだけでは書かない");
+        index.touch("sha256:aa", 1);
+        index.flush().unwrap();
+        drop(index);
+        let index = AccessIndex::open(&path).unwrap();
+        assert_eq!(
+            index.last_alive(),
+            Some(start + ALIVE_WRITE_INTERVAL_MS - 1),
+            "他の書き出しに含める"
+        );
+        index.note_alive(start + 2 * ALIVE_WRITE_INTERVAL_MS, None);
+        assert!(index.has_unflushed_changes(), "間隔が空けば書く");
+        index.flush().unwrap();
+        index.note_alive(start + 2 * ALIVE_WRITE_INTERVAL_MS + 5, None);
+        index.require_alive_write();
+        index.flush().unwrap();
+        drop(index);
+        assert_eq!(
+            AccessIndex::open(&path).unwrap().last_alive(),
+            Some(start + 2 * ALIVE_WRITE_INTERVAL_MS + 5),
+            "通常の停止では書く"
+        );
+    }
 
     /// REQ-0105: 作り直すのは、壊れていると言える誤りだけ。
     #[test]

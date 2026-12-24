@@ -4450,6 +4450,9 @@ async fn a_corrupted_access_index_is_rebuilt_on_startup() {
         );
     }
     assert!(log.contains("マニフェストの記録を揃えました"));
+    // 破棄の時の検証は、同期の中で非同期のロックを待つ。タスクの協調実行の枠を
+    // 使い切っていると、そのまま返らなくなるので、枠の制限の外で破棄する。
+    tokio::task::unconstrained(async move { drop(server) }).await;
 }
 
 /// REQ-0105: 作り直した索引のマニフェストの記録が揃うまで回収せず、次の巡回を予約して、

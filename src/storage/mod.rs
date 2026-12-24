@@ -395,6 +395,13 @@ impl Layout {
             .map_err(redb_to_blob_error)
     }
 
+    /// 通常の停止の前の書き出し。動いていた時刻も書き出す（REQ-0094）。
+    pub async fn flush_for_shutdown(&self) -> Result<(), BlobFetchError> {
+        self.note_alive();
+        self.access.require_alive_write();
+        self.flush_access().await
+    }
+
     /// 維持管理のうち短い周期で行うもの（REQ-0074）。起動後の最初の呼び出しでは、
     /// 先に索引を実体から再構成する。容量を超えていれば退避し、アクセス記録を
     /// 永続化する。
