@@ -83,7 +83,8 @@ fn uses_https(upstream: &Upstream, realm: &str) -> bool {
 /// トークン発行元の応答として読む量の上限（トークンは通常 数 KiB）。
 const TOKEN_RESPONSE_LIMIT: u64 = 1024 * 1024;
 
-#[derive(Debug, Deserialize)]
+// トークンを含むので `Debug` は実装しない。
+#[derive(Deserialize)]
 struct TokenResponse {
     token: Option<String>,
     access_token: Option<String>,

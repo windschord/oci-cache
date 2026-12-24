@@ -97,7 +97,7 @@ pub const DEFAULT_ADMIN_LISTEN: &str = "127.0.0.1:5001";
 
 /// 管理用待ち受けの設定（REQ-0063 〜 0066）。`[admin] token` が設定されて
 /// いる時だけ `Config::admin` に入る（REQ-0065）。
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AdminConfig {
     pub listen: String,
     pub token: String,
@@ -109,6 +109,27 @@ pub struct AdminConfig {
     pub max_connections: usize,
     /// REQ-0097: 同じ送信元から同時に保持する接続数の上限。
     pub max_connections_per_source: usize,
+}
+
+/// 秘密の有無だけを `Debug` に出す。
+fn redacted(secret: &Option<String>) -> Option<&'static str> {
+    secret.as_ref().map(|_| "<redacted>")
+}
+
+impl std::fmt::Debug for AdminConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdminConfig")
+            .field("listen", &self.listen)
+            .field("token", &"<redacted>")
+            .field("allowed_sources", &self.allowed_sources)
+            .field("ipv6_prefix", &self.ipv6_prefix)
+            .field("max_connections", &self.max_connections)
+            .field(
+                "max_connections_per_source",
+                &self.max_connections_per_source,
+            )
+            .finish()
+    }
 }
 
 /// 起動に使う、読み込み済みの設定一式。
@@ -139,6 +160,8 @@ pub struct Config {
     pub listener: ListenerLimits,
     /// REQ-0090: 上流との通信の期限。
     pub upstream_timeouts: UpstreamTimeouts,
+    /// 秘密を書いた設定ファイルを、所有者とグループ以外も読める（起動時に警告する）。
+    pub secrets_exposed: bool,
 }
 
 impl Config {
@@ -221,6 +244,7 @@ impl Config {
         };
 
         Ok(Self {
+            secrets_exposed: readable_by_others(path) && file_has_secrets(path),
             listen: raw.server.listen.clone(),
             tls,
             routing: raw.routing_config()?,
@@ -276,6 +300,30 @@ impl Config {
             },
         })
     }
+}
+
+/// `path` が、所有者とグループ以外にも読める権限か（Unix だけで判定する）。
+fn readable_by_others(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o004 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// 設定ファイル自体（環境変数を除く）に、トークンや認証情報が書かれているか。
+fn file_has_secrets(path: &Path) -> bool {
+    Figment::new()
+        .merge(Toml::file(path))
+        .extract::<RawConfig>()
+        .is_ok_and(|file| {
+            file.admin.token.is_some() || file.upstreams.values().any(|entry| entry.auth.is_some())
+        })
 }
 
 /// `figment` がそのまま deserialize する構造体。TOML の文字列をそのまま
@@ -410,7 +458,7 @@ impl Default for RawUi {
 /// `[admin]`（REQ-0063 〜 0067）。`token` が無ければ管理用待ち受けは無効。
 /// 環境変数 `OCI_CACHE_ADMIN__TOKEN` でも与えられる（トークンを設定
 /// ファイルに書かずに済む）。
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct RawAdmin {
     listen: String,
@@ -423,6 +471,16 @@ struct RawAdmin {
     max_connections: i64,
     /// REQ-0097。環境変数では `OCI_CACHE_ADMIN__MAX_CONNECTIONS_PER_SOURCE=16`。
     max_connections_per_source: i64,
+}
+
+impl std::fmt::Debug for RawAdmin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RawAdmin")
+            .field("listen", &self.listen)
+            .field("token", &redacted(&self.token))
+            .field("allowed_sources", &self.allowed_sources)
+            .finish_non_exhaustive()
+    }
 }
 
 /// `[upstream]`（REQ-0090）。
@@ -460,10 +518,19 @@ struct RawUpstreamEntry {
     auth: Option<RawUpstreamAuth>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct RawUpstreamAuth {
     username: String,
     password: String,
+}
+
+impl std::fmt::Debug for RawUpstreamAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RawUpstreamAuth")
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .finish()
+    }
 }
 
 /// `id`（例: `"docker.io"`）に対応する認証情報を環境変数から直接読む。
@@ -620,6 +687,29 @@ fn parse_size(key: &'static str, value: &str) -> Result<u64, ConfigError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 秘密（トークン・パスワード）は `Debug` の出力に含めない。
+    #[test]
+    fn debug_output_hides_secrets() {
+        let raw: RawConfig = Figment::new()
+            .merge(Toml::string(
+                "[admin]\ntoken = \"sekret-token-0123456\"\n\
+                 [upstreams.\"docker.io\".auth]\nusername = \"user\"\npassword = \"sekret-pass\"\n",
+            ))
+            .extract()
+            .unwrap();
+        let admin = AdminConfig {
+            listen: String::new(),
+            token: "sekret-token-0123456".to_string(),
+            allowed_sources: Vec::new(),
+            ipv6_prefix: 64,
+            max_connections: 1,
+            max_connections_per_source: 1,
+        };
+        let output = format!("{raw:?}{admin:?}");
+        assert!(!output.contains("sekret"), "{output}");
+        assert!(output.contains("user"), "{output}");
+    }
 
     #[test]
     fn parses_seconds_minutes_and_hours() {

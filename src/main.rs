@@ -69,6 +69,13 @@ async fn main() -> ExitCode {
         }
     };
 
+    if config.secrets_exposed {
+        tracing::warn!(
+            path = %config_path.display(),
+            "トークンや認証情報を含む設定ファイルを、他の利用者も読めます。権限を 0600 か 0640 にしてください"
+        );
+    }
+
     match run(config).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {

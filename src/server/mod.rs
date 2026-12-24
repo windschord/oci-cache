@@ -123,6 +123,22 @@ pub enum StartupError {
     },
 }
 
+/// 保存先のディレクトリを作る。ここで作る場合は、所有者だけが読める権限（0700）に
+/// する。既にあるディレクトリ（コンテナのボリュームや、運用者が用意した場所）の
+/// 権限は変えない。途中の親ディレクトリは通常の権限で作る。
+fn create_private_dir(root: &Path) -> std::io::Result<()> {
+    if let Some(parent) = root.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    match builder.create(root) {
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && root.is_dir() => Ok(()),
+        result => result,
+    }
+}
+
 /// 拒否リストは最初に開くので、保存先そのものの問題もここで分かる（REQ-0105）。
 fn data_dir_hint(source: &crate::storage::DenyError) -> &'static str {
     use std::io::ErrorKind::{PermissionDenied, ReadOnlyFilesystem};
@@ -163,7 +179,7 @@ impl AppState {
         let source = Arc::new(OciBlobSource::with_timeouts(timeouts));
         // 拒否リストを先に開く。開いている間は他のプロセスが開けないので、同じ
         // 保存先の索引を 2 つのプロセスが同時に作り直さない（REQ-0105）。
-        std::fs::create_dir_all(&root).map_err(|source| StartupError::Storage {
+        create_private_dir(&root).map_err(|source| StartupError::Storage {
             path: root.clone(),
             source,
         })?;

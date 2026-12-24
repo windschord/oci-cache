@@ -1596,3 +1596,49 @@ async fn executable_repairs_broken_storage_and_logs_it_while_upstream_is_down() 
     assert!(data.join("upstreams/ghcr.io/index.json.broken").exists());
     assert!(!file.exists(), "壊れた内容が残っている");
 }
+
+// ---------------------------------------------------------------------------
+// Issue 48（情報）: 保存先の権限と、秘密を含む設定ファイルの権限
+// ---------------------------------------------------------------------------
+
+/// このプログラムが作る保存先は、所有者だけが読める（0700）。既にあるディレクトリ
+/// （コンテナのボリュームなど）の権限は変えない。
+#[cfg(unix)]
+#[tokio::test]
+async fn created_storage_directory_is_private_and_existing_one_is_left_alone() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode =
+        |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let dir = tempfile::tempdir().unwrap();
+
+    let created = dir.path().join("parent").join("data");
+    AppState::try_new(RoutingConfig::default(), &created).unwrap();
+    assert_eq!(mode(&created), 0o700);
+
+    let existing = dir.path().join("volume");
+    std::fs::create_dir(&existing).unwrap();
+    std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o755)).unwrap();
+    AppState::try_new(RoutingConfig::default(), &existing).unwrap();
+    assert_eq!(mode(&existing), 0o755);
+}
+
+/// 秘密（管理用トークン・上流の認証情報）を書いた設定ファイルを、他の利用者が
+/// 読める時だけ知らせる。
+#[cfg(unix)]
+#[test]
+fn config_with_secrets_readable_by_others_is_reported() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let exposed = |body: &str, mode: u32| {
+        let path = write_config(dir.path(), body);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        Config::load(&path).unwrap().secrets_exposed
+    };
+    let token = "[admin]\ntoken = \"0123456789abcdef\"\n";
+    let auth = "[upstreams.\"docker.io\".auth]\nusername = \"u\"\npassword = \"p\"\n";
+
+    assert!(exposed(token, 0o644));
+    assert!(exposed(auth, 0o604));
+    assert!(!exposed(token, 0o640));
+    assert!(!exposed("[cache]\n", 0o644));
+}
