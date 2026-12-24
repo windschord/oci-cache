@@ -9,7 +9,7 @@
 //! ため、他のメソッドは axum の既定動作により HTTP 405（REQ-0036）になる。
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::extract::{Path as PathExtractor, Query, State};
