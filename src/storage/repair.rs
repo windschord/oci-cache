@@ -63,9 +63,9 @@ pub struct DamagedManifest {
     pub sources: Vec<ManifestSource>,
 }
 
-/// 使えないタグ索引（[`Layout::faulty_tag_indexes`]）。
+/// 使えないタグ索引と期限切れの記録（[`Layout::faulty_tag_indexes`]）。
 pub(crate) struct FaultyIndexes {
-    /// 読み取れないか解析できない索引がある上流。上流の一覧そのものを読めない時は
+    /// 読み取れないか解析できない索引か期限切れの記録がある上流。上流の一覧そのものを読めない時は
     /// 空文字列を 1 つ持つ。
     pub upstream_ids: BTreeSet<String>,
     /// そのうち、解析できないものの数。
@@ -210,7 +210,7 @@ impl Layout {
             .insert((upstream_id.to_string(), state))
     }
 
-    /// 使えないタグ索引がある上流を返す。
+    /// 使えないタグ索引か、直す必要がある期限切れの記録（REQ-0094）がある上流を返す。
     pub(crate) async fn faulty_tag_indexes(&self) -> FaultyIndexes {
         let mut faulty = FaultyIndexes {
             upstream_ids: BTreeSet::new(),
@@ -226,10 +226,12 @@ impl Layout {
                 Ok(index) => index.damage().await.map(|damage| damage.is_some()),
                 Err(_) => Err(std::io::ErrorKind::Other.into()),
             };
-            match damage {
-                Ok(false) => continue,
-                Ok(true) => faulty.broken += 1,
-                Err(_) => {}
+            let expired = self.expired_index_damaged(&upstream_id).await;
+            if matches!(damage, Ok(true)) || matches!(expired, Ok(true)) {
+                faulty.broken += 1;
+            }
+            if matches!((damage, expired), (Ok(false), Ok(false))) {
+                continue;
             }
             faulty.upstream_ids.insert(upstream_id);
         }

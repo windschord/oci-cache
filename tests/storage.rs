@@ -4039,6 +4039,57 @@ mod expire {
         }
     }
 
+    /// 起動の時に作り直せなかった期限切れの記録は、動いたまま裏でやり直す。写しを
+    /// 読み取れない間は、壊れた記録を置き換えない。
+    #[tokio::test]
+    async fn rebuilding_the_record_of_expired_tags_is_retried_while_running() {
+        // 書き込みの失敗（元が壊れた場合と無い場合）と、写しの読み取りの失敗。
+        for (missing, unreadable_copy) in [(false, false), (true, false), (false, true)] {
+            let (upstream, _server) = upstream_with(&["a"]).await;
+            let root = tempdir().unwrap();
+            expire_and_forget_states(&upstream, root.path()).await;
+            let record = expired_record(root.path());
+            if missing {
+                std::fs::remove_file(&record).unwrap();
+            } else {
+                std::fs::write(&record, b"{broken").unwrap();
+            }
+            let copy = expired_copy(root.path());
+            let saved = copy.with_extension("saved");
+            let blocker = record.with_extension("json.tmp");
+            if unreadable_copy {
+                // 自身を指すリンクにして、読み取りだけを失敗させる。
+                std::fs::rename(&copy, &saved).unwrap();
+                std::os::unix::fs::symlink(&copy, &copy).unwrap();
+            } else {
+                // 一時ファイルの名前にディレクトリを置き、元の書き込みを失敗させる。
+                std::fs::create_dir(&blocker).unwrap();
+            }
+
+            let (state, app) = restart(&upstream, root.path()).await;
+            let untouched = if missing {
+                None
+            } else {
+                Some(b"{broken".to_vec())
+            };
+            assert_eq!(std::fs::read(&record).ok(), untouched);
+            let admin = build_admin_router(state.clone(), TOKEN);
+            assert_ne!(deny(&admin, "repository", REPO).await, StatusCode::OK);
+
+            if unreadable_copy {
+                std::fs::rename(&saved, &copy).unwrap();
+            } else {
+                std::fs::remove_dir(&blocker).unwrap();
+            }
+            state.run_repair_once().await;
+            assert_eq!(
+                std::fs::read(&record).unwrap(),
+                std::fs::read(&copy).unwrap()
+            );
+            assert_denied_by_digest(&app, &manifest("a")).await;
+        }
+    }
+
     /// 保存したばかりのマニフェストは、並行する退避で消さない。
     #[tokio::test]
     async fn a_freshly_fetched_manifest_is_not_evicted_before_it_is_recorded() {

@@ -250,6 +250,23 @@ impl Layout {
         }
     }
 
+    /// 期限切れの記録に、直す必要があるものが残っているか。読めないものは
+    /// `Err`、作り直すか写しを書き直すものは `Ok(true)`。
+    pub(super) async fn expired_index_damaged(&self, upstream_id: &str) -> std::io::Result<bool> {
+        let index = self.expired_index(upstream_id);
+        let main = match index.read_main().await {
+            Ok(Some(record)) => record,
+            Ok(None) => return index.has_copy(),
+            Err(err) if err.kind() == std::io::ErrorKind::InvalidData => return Ok(true),
+            Err(err) => return Err(err),
+        };
+        match index.read_copy().await {
+            Ok(copy) => Ok(copy != Some(main)),
+            Err(err) if err.kind() == std::io::ErrorKind::InvalidData => Ok(true),
+            Err(err) => Err(err),
+        }
+    }
+
     /// 元が正しい時に、写しを揃え、終わった不完全の印を外す。
     async fn sync_expired_copy(
         &self,

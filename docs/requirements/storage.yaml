@@ -558,6 +558,8 @@ requirements:
         ref: tests/storage.rs::an_emptied_record_of_expired_tags_is_not_treated_as_damaged
       - kind: server-test
         ref: tests/storage.rs::a_lost_copy_of_expired_tags_is_written_again
+      - kind: server-test
+        ref: tests/storage.rs::rebuilding_the_record_of_expired_tags_is_retried_while_running
       - kind: test
         ref: src/storage/expire.rs::the_alive_time_is_recorded_on_the_same_clock_as_the_reference_times
 
