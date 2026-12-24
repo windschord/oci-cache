@@ -521,8 +521,9 @@ impl ManifestCache {
         match &self.persist {
             Some(index) => {
                 // 使用量の表示（REQ-0042）は索引の合計を使うので、保存した内容を
-                // 配信しない場合もサイズを記録する。参照の順序は配信の時に進める。
-                index.register_untracked(digest, size as u64);
+                // 配信しない場合もサイズを記録する。保存したばかりの内容は、最も
+                // 新しい参照として扱う（REQ-0023）。
+                index.touch(digest, size as u64);
                 index.record_manifest(digest);
             }
             None => {

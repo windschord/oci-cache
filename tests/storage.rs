@@ -3490,6 +3490,40 @@ mod expire {
         );
     }
 
+    /// 保存したばかりのマニフェストは、並行する退避で消さない。
+    #[tokio::test]
+    async fn a_freshly_fetched_manifest_is_not_evicted_before_it_is_recorded() {
+        let (upstream, _server) = upstream_with(&["a"]).await;
+        let root = tempdir().unwrap();
+        let state =
+            Arc::new(AppState::new(routing(&upstream), root.path()).with_storage_capacity(100));
+        let app = build_router_shared(state.clone());
+        let older = vec![7u8; 1000];
+        state
+            .layout()
+            .store_blob(&digest_of(&older), &older)
+            .await
+            .unwrap();
+        let tags = state.layout().lock_tags().await;
+        let evicting = {
+            let state = state.clone();
+            tokio::spawn(async move { state.layout().evict_once().await.unwrap() })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let request = tokio::spawn({
+            let app = app.clone();
+            async move { get(&app, REPO, "a").await.0 }
+        });
+        while !stored(&state, &manifest("a")) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        drop(tags);
+        assert_eq!(evicting.await.unwrap(), [digest_of(&older)]);
+        assert_eq!(request.await.unwrap(), StatusCode::OK);
+        assert!(stored(&state, &manifest("a")));
+    }
+
     /// REQ-0094: 保持期間は既定で 30 日。設定ファイルの値が配備に反映される。
     #[tokio::test]
     async fn tag_retention_is_read_from_the_config_file() {
