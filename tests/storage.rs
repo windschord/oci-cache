@@ -3048,6 +3048,7 @@ mod expire {
     use oci_cache::server::{build_admin_router, build_router_shared, AppState};
     use oci_cache::storage::PruneStage;
     use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
     use tempfile::tempdir;
@@ -4088,6 +4089,61 @@ mod expire {
             );
             assert_denied_by_digest(&app, &manifest("a")).await;
         }
+    }
+
+    /// タグの拒否の登録で、上流の一覧の 2 回目の取得に失敗しても、キャッシュに
+    /// 無いとは扱わない。
+    #[tokio::test]
+    async fn a_failed_upstream_listing_is_not_taken_as_no_expired_tags() {
+        let (upstream, _server) = upstream_with(&["a"]).await;
+        let root = tempdir().unwrap();
+        expire_and_forget_states(&upstream, root.path()).await;
+        // 仕掛けた後の 2 回目の取得だけを失敗させる。
+        let calls = Arc::new(AtomicUsize::new(usize::MAX / 2));
+        let fault = {
+            let calls = calls.clone();
+            Arc::new(move |_: &Path| {
+                (calls.fetch_add(1, Ordering::SeqCst) == 1)
+                    .then(|| std::io::Error::from_raw_os_error(5))
+            })
+        };
+        let state = Arc::new(
+            AppState::new(routing(&upstream), root.path()).with_list_fault_for_test(fault),
+        );
+        let admin = build_admin_router(state.clone(), TOKEN);
+        calls.store(0, Ordering::SeqCst);
+
+        let tag = format!("{REPO}:a");
+        let status = deny(&admin, "tag", &tag).await;
+
+        // 一覧を読めない分は未完了として知らせ、名前は登録する。
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(state.layout().catalog().await.unwrap().len(), 0);
+        let (_, body) = request(&admin, "GET", "/admin/api/denylist").await;
+        assert!(String::from_utf8_lossy(&body).contains(&tag));
+    }
+
+    /// 再検証状態が指す内容の有無を確かめられない時も、キャッシュに無いとは扱わない。
+    #[tokio::test]
+    async fn content_that_cannot_be_checked_is_not_taken_as_not_cached() {
+        let (upstream, _server) = upstream_with(&["a"]).await;
+        let root = tempdir().unwrap();
+        let (state, app) = start(&upstream, root.path());
+        assert_eq!(get(&app, REPO, "a").await.0, StatusCode::OK);
+        std::fs::remove_file(root.path().join("upstreams/docker.io/index.json")).unwrap();
+        // 自身を指すリンクにして、有無の確認だけを失敗させる。
+        let digest = digest_of(&manifest("a"));
+        remove_stored(root.path(), &manifest("a"));
+        let path = root
+            .path()
+            .join("blobs/sha256")
+            .join(digest.trim_start_matches("sha256:"));
+        std::os::unix::fs::symlink(&path, &path).unwrap();
+
+        let admin = build_admin_router(state.clone(), TOKEN);
+        let status = deny(&admin, "tag", &format!("{REPO}:a")).await;
+
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     /// 保存したばかりのマニフェストは、並行する退避で消さない。

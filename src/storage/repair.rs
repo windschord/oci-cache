@@ -606,6 +606,10 @@ impl Layout {
 
     /// 保存内容の削除を失敗させる（テスト用）。組み立ての途中で呼ぶこと。
     #[doc(hidden)]
+    pub(crate) fn set_list_fault(&mut self, fault: ReadFault) {
+        self.list_fault = Some(fault);
+    }
+
     pub fn set_remove_fault(&mut self, fault: ReadFault) {
         self.remove_fault = Some(fault);
     }

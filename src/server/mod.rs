@@ -350,6 +350,15 @@ impl AppState {
         self
     }
 
+    /// 上流の一覧の取得を失敗させる（テスト用）。
+    #[doc(hidden)]
+    pub fn with_list_fault_for_test(mut self, fault: crate::storage::ReadFault) -> Self {
+        Arc::get_mut(&mut self.layout)
+            .expect("組み立ての途中で呼ぶ")
+            .set_list_fault(fault);
+        self
+    }
+
     /// 修復と拒否の導出を 1 回巡回する。
     pub async fn run_repair_once(self: &Arc<Self>) -> RepairReport {
         repair::run_pass(self.clone(), Default::default()).await

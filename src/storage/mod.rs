@@ -113,6 +113,8 @@ pub struct Layout {
     /// 読み取りを失敗させる差し込み口（テスト用）。
     read_fault: Option<ReadFault>,
     remove_fault: Option<ReadFault>,
+    /// 上流の一覧の取得を失敗させる差し込み口（テスト用）。
+    list_fault: Option<ReadFault>,
     /// 使えないタグ索引について知らせた（上流, 状態）。
     index_reports: std::sync::Mutex<HashSet<(String, &'static str)>>,
 }
@@ -177,6 +179,7 @@ impl Layout {
             repair_pass: AsyncMutex::new(()),
             read_fault: None,
             remove_fault: None,
+            list_fault: None,
             index_reports: Default::default(),
         };
         layout.resume_tag_clock();
@@ -924,6 +927,13 @@ impl Layout {
     /// 上流ごとに読むために使う。
     async fn list_upstream_ids(&self) -> Result<Vec<String>, BlobFetchError> {
         let upstreams_dir = self.root.join("upstreams");
+        if let Some(err) = self
+            .list_fault
+            .as_ref()
+            .and_then(|fault| fault(&upstreams_dir))
+        {
+            return Err(BlobFetchError::Io(err));
+        }
         let mut upstream_ids = Vec::new();
         match tokio::fs::read_dir(&upstreams_dir).await {
             Ok(mut entries) => {
@@ -1023,7 +1033,16 @@ impl Layout {
             }
         }
         let mut expired = Vec::new();
-        for upstream_id in self.list_upstream_ids().await.unwrap_or_default() {
+        // 2 回目の取得も、失敗を「記録が無い」とは扱わない。
+        let upstream_ids = self.list_upstream_ids().await.unwrap_or_else(|error| {
+            unreadable.push(UnreadableRecord {
+                upstream: None,
+                error,
+                incomplete: false,
+            });
+            Vec::new()
+        });
+        for upstream_id in upstream_ids {
             match self.expired_roots(&upstream_id).await {
                 Ok((found, incomplete)) => {
                     expired.extend(
@@ -1056,11 +1075,9 @@ impl Layout {
                 .iter()
                 .flat_map(|root| &root.recorded_blobs)
                 .any(|digest| self.is_held_content(digest))
-            || revalidated.iter().any(|root| {
-                self.blobs
-                    .blob_path(&root.digest)
-                    .is_ok_and(|path| path.exists())
-            });
+            || revalidated
+                .iter()
+                .any(|root| self.is_held_content(&root.digest));
         roots.extend(expired);
         roots.extend(revalidated);
         (roots, unreadable, cached)
