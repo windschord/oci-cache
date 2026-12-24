@@ -6252,7 +6252,7 @@ async fn redirected_token_during_existence_check_falls_back_to_the_next_upstream
     assert!(untouched(&target).await);
 }
 
-/// 取得の前のトークン取得が 3xx なら 502。
+/// 取得の前のトークン取得が 3xx なら 502。保存済みのタグがあっても返さない。
 #[tokio::test]
 async fn redirected_token_for_a_manifest_is_an_error() {
     let target = redirect_target().await;
@@ -6271,6 +6271,32 @@ async fn redirected_token_for_a_manifest_is_an_error() {
 
     assert_eq!(manifest_result(&app, "latest").await, (502, false));
     assert_eq!(requests_to(&server, "GET", "/token").await, 1);
+    assert!(untouched(&target).await);
+
+    // 一度取得して保存した後に、トークンの取得だけがリダイレクトになる
+    server.reset().await;
+    mount(&server, "GET", tags_path(), ResponseTemplate::new(200)).await;
+    mount(
+        &server,
+        "GET",
+        "/v2/".to_string(),
+        bearer_challenge(&server),
+    )
+    .await;
+    let token = ResponseTemplate::new(200).set_body_json(serde_json::json!({"token": "t"}));
+    mount(&server, "GET", "/token".to_string(), token).await;
+    let ok = ResponseTemplate::new(200).set_body_bytes(REDIRECT_BODY.to_vec());
+    for verb in ["HEAD", "GET"] {
+        mount(&server, verb, manifest_path("latest"), ok.clone()).await;
+    }
+    assert_eq!(manifest_result(&app, "latest").await, (200, false));
+
+    server.reset().await;
+    // 存在確認にもトークンが要る上流にする
+    mount(&server, "GET", tags_path(), bearer_challenge(&server)).await;
+    mount(&server, "GET", "/token".to_string(), redirect_to(&target)).await;
+    assert_eq!(manifest_result(&app, "latest").await, (502, false));
+    assert!(requests_to(&server, "GET", "/token").await >= 1);
     assert!(untouched(&target).await);
 }
 

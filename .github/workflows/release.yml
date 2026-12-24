@@ -126,7 +126,7 @@ jobs:
           set -euo pipefail
           version="$(cat .github/release-toolchain)"
           # fork からの PR でも書き換えられる値なので、版番号の形だけに絞る
-          if ! printf '%s' "$version" | grep -qxE '[0-9]+\.[0-9]+\.[0-9]+'; then
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo ".github/release-toolchain が版番号の形をしていません" >&2
             exit 1
           fi
