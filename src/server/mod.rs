@@ -9,7 +9,7 @@
 //! ため、他のメソッドは axum の既定動作により HTTP 405（REQ-0036）になる。
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::extract::{Path as PathExtractor, Query, State};
@@ -92,7 +92,6 @@ pub struct AppState {
     stats: CacheStats,
     refresh_gate: RefreshGate,
     prometheus_handle: PrometheusHandle,
-    root: PathBuf,
     fail_second_denial_write: bool,
     panic_in_denial_extend: bool,
     repository_denial_hook: Option<RepositoryDenialHook>,
@@ -201,7 +200,6 @@ impl AppState {
             stats: CacheStats::default(),
             refresh_gate: RefreshGate::default(),
             prometheus_handle: crate::ui::prometheus_handle(),
-            root,
             repository_denial_hook: None,
             tag_denial_hook: None,
             repair_hook: Default::default(),
@@ -547,10 +545,6 @@ impl AppState {
 
     pub(crate) fn prometheus_handle(&self) -> &PrometheusHandle {
         &self.prometheus_handle
-    }
-
-    pub(crate) fn root(&self) -> &Path {
-        &self.root
     }
 }
 

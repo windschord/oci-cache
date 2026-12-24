@@ -517,9 +517,14 @@ impl ManifestCache {
     }
 
     /// REQ-0088: マニフェストとして保存した内容として記録する。
-    fn record(&self, digest: &str) {
+    fn record(&self, digest: &str, size: usize) {
         match &self.persist {
-            Some(index) => index.record_manifest(digest),
+            Some(index) => {
+                // 使用量の表示（REQ-0042）は索引の合計を使うので、保存した内容を
+                // 配信しない場合もサイズを記録する。参照の順序は配信の時に進める。
+                index.register_untracked(digest, size as u64);
+                index.record_manifest(digest);
+            }
             None => {
                 self.local_records
                     .lock()
@@ -884,7 +889,7 @@ impl ManifestCache {
             Ok((content, digest)) => {
                 self.digest_store.store(&digest, &content).await?;
                 // REQ-0088: マニフェストとして保存した内容として記録する。
-                self.record(&digest);
+                self.record(&digest, content.len());
                 self.put_tag_state(
                     key,
                     TagState {
@@ -1150,7 +1155,7 @@ impl ManifestCache {
         if !self.digest_store.replace(digest, &content, permit).await? {
             return Ok(None);
         }
-        self.record(digest);
+        self.record(digest, content.len());
         Ok(Some(content.len() as u64))
     }
 
@@ -1192,7 +1197,7 @@ impl ManifestCache {
             .fetch_by_digest(upstream, repository, digest)
             .await?;
         self.digest_store.store(digest, &content).await?;
-        self.record(digest);
+        self.record(digest, content.len());
         Ok(content.to_vec())
     }
 }

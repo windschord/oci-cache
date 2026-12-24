@@ -2924,9 +2924,8 @@ async fn blob_disk_usage_counts_sha512_blobs() {
     layout.store_blob(&digest_of(&a), &a).await.unwrap();
     layout.store_blob(&sha512_digest_of(&b), &b).await.unwrap();
 
-    let usage = oci_cache::storage::blobs_disk_usage(root.path())
-        .await
-        .unwrap();
+    layout.run_maintenance_once().await.unwrap();
+    let usage = layout.stored_bytes();
 
     assert_eq!(usage, 35, "sha256 の 10 バイトと sha512 の 25 バイト");
 }
@@ -3529,5 +3528,29 @@ mod expire {
                 "{bad}"
             );
         }
+    }
+
+    /// REQ-0042: 保存領域の使用量は索引の合計で、配信せずに保存したマニフェストも数え、
+    /// 保存先の余分なファイルは数えない。
+    #[tokio::test]
+    async fn stats_report_the_indexed_total_without_scanning_the_store() {
+        let (upstream, _server) = upstream_with(&["a"]).await;
+        let root = tempdir().unwrap();
+        let (_state, app) = start(&upstream, root.path());
+        std::fs::write(
+            root.path()
+                .join("blobs/sha256")
+                .join(format!("{}.tmp.1.1", "1".repeat(64))),
+            vec![0u8; 5000],
+        )
+        .unwrap();
+        let refresh = serde_json::json!({"upstream": "docker.io", "repository": REPO, "tag": "a"});
+        assert_eq!(post(&app, "/api/refresh", refresh).await, StatusCode::OK);
+        let (_, body) = request(&app, "GET", "/api/stats").await;
+        let stats: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            stats["storage_bytes_used"].as_u64().unwrap(),
+            manifest("a").len() as u64
+        );
     }
 }

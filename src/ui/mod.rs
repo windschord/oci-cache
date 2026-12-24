@@ -275,9 +275,9 @@ struct StatsJson {
 /// REQ-0042: キャッシュの命中・不命中回数と保存領域の使用量。
 pub(crate) async fn get_stats(State(state): State<std::sync::Arc<AppState>>) -> Response {
     let snapshot = state.stats().snapshot();
-    let storage_bytes_used = crate::storage::blobs_disk_usage(state.root())
-        .await
-        .unwrap_or(0);
+    // 要求のたびに保存先を走査しないで、索引が持つ合計を使う。取得途中の一時
+    // ファイルと、捨てて取り直しを待つ内容は、保存済みではないので含まない。
+    let storage_bytes_used = state.layout().stored_bytes();
     axum::Json(StatsJson {
         blob_hits: snapshot.blob_hits,
         blob_misses: snapshot.blob_misses,

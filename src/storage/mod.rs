@@ -1727,27 +1727,6 @@ pub fn filesystem_capacity(path: &Path) -> std::io::Result<u64> {
     Ok(stat.f_blocks * stat.f_frsize)
 }
 
-/// 共有 blob ストア（`<root>/blobs/sha256/` と `blobs/sha512/`）が実際に使っている容量
-/// （バイト）。REQ-0042 の保存領域の使用量表示に使う。`AccessIndex`
-/// の合計（`touch` された blob だけを数える）とは異なり、ディスク上の
-/// 実体をそのまま数える。`crate::cache` 経由の取得（`Layout` を経由
-/// しない）で保存された blob も正しく数えるため。
-pub async fn blobs_disk_usage(root: &Path) -> std::io::Result<u64> {
-    let mut total = 0u64;
-    for algorithm in BLOB_ALGORITHMS {
-        let blobs_dir = root.join("blobs").join(algorithm);
-        let mut entries = match tokio::fs::read_dir(&blobs_dir).await {
-            Ok(entries) => entries,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(err),
-        };
-        while let Some(entry) = entries.next_entry().await? {
-            total += entry.metadata().await?.len();
-        }
-    }
-    Ok(total)
-}
-
 /// REQ-0026: 既定の上限はファイルシステム全容量の50%。
 fn default_capacity_bytes(root: &Path) -> std::io::Result<u64> {
     Ok(filesystem_capacity(root)? / 2)
