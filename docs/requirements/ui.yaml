@@ -49,7 +49,7 @@ requirements:
     stories: [US-003]
     tags: [ui]
     rationale:
-      why: キャッシュが効いているかを判断する材料がなければ、設定順序と有効期間を調整する根拠が得られないため
+      why: キャッシュが効いているかを判断する材料がなければ、設定順序と有効期間を調整する根拠が得られないため。使用量は索引の合計を返す（要求のたびに保存先を走査しないため）。索引を作り直した起動の直後は、保存内容の確認が終わるまで実際より小さい値になる。確認を待つと応答の時間が保存量に比例して延びるので、待たない
       source: 2026-08-25 設計相談
       decided_at: 2026-08-25
     verification:
@@ -59,6 +59,8 @@ requirements:
         ref: src/cache/manifest.rs::a_manifest_removed_before_it_is_recorded_is_not_counted
       - kind: test
         ref: src/storage/mod.rs::removing_content_leaves_no_record_behind
+      - kind: server-test
+        ref: tests/storage.rs::stats_do_not_wait_for_the_store_to_be_checked
 
   - id: REQ-0043
     title: UI の実行ファイルへの同梱

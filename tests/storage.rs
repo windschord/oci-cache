@@ -3989,6 +3989,29 @@ mod expire {
         );
     }
 
+    /// 使用量の表示は、保存先の確認を待たずに索引の合計を返し、確認の後にそろう。
+    #[tokio::test]
+    async fn stats_do_not_wait_for_the_store_to_be_checked() {
+        let (upstream, _server) = upstream_with(&["a"]).await;
+        let root = tempdir().unwrap();
+        let content = b"not yet indexed";
+        let digest = digest_of(content);
+        let path = root.path().join("blobs/sha256");
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join(digest.trim_start_matches("sha256:")), content).unwrap();
+        let (state, app) = start(&upstream, root.path());
+        let used = || async {
+            let (status, body) = request(&app, "GET", "/api/stats").await;
+            assert_eq!(status, StatusCode::OK);
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            json["storage_bytes_used"].as_u64().unwrap()
+        };
+
+        assert_eq!(used().await, 0);
+        state.layout().run_maintenance_once().await.unwrap();
+        assert_eq!(used().await, content.len() as u64);
+    }
+
     /// REQ-0094: 保持期間は既定で 30 日。設定ファイルの値が配備に反映される。
     #[tokio::test]
     async fn tag_retention_is_read_from_the_config_file() {

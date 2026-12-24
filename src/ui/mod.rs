@@ -277,6 +277,8 @@ pub(crate) async fn get_stats(State(state): State<std::sync::Arc<AppState>>) -> 
     let snapshot = state.stats().snapshot();
     // 要求のたびに保存先を走査しないで、索引が持つ合計を使う。取得途中の一時
     // ファイルと、捨てて取り直しを待つ内容は、保存済みではないので含まない。
+    // 索引を作り直した起動の直後は、保存先の確認が終わるまで実際より小さい。
+    // 確認は保存量に比例して時間がかかるので、待たずに現在の合計を返す。
     let storage_bytes_used = state.layout().stored_bytes();
     axum::Json(StatsJson {
         blob_hits: snapshot.blob_hits,
