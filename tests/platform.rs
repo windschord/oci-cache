@@ -197,13 +197,20 @@ fn version_flag_prints_package_version() {
     );
 }
 
+/// 設定ファイルの内容・環境変数・表示に含まれるはずの文言。
+type LoadErrorCase = (
+    String,
+    &'static [(&'static str, &'static str)],
+    &'static str,
+);
+
 /// 設定の誤りの表示は、場所と項目と種類だけで、該当の行や値を含まない（トークンや
 /// パスワードでありうる）。
 #[test]
 fn config_load_errors_do_not_print_values() {
     // 値には、どの表示にも現れないはずの印を含める
     let auth = "[upstreams.\"docker.io\".auth]\nusername = \"u\"\n";
-    let cases: [(String, &[(&str, &str)], &str); 8] = [
+    let cases: [LoadErrorCase; 8] = [
         (
             "[storage]\nfoo = 7777300000000000001\n".to_string(),
             &[],
