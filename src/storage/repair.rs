@@ -112,8 +112,7 @@ impl Layout {
         let mut rebuilt = 0;
         for upstream_id in upstream_ids {
             let _guard = self.tag_write_lock.lock().await;
-            self.rebuild_broken_expired_index(&upstream_id, &states)
-                .await;
+            self.check_expired_index(&upstream_id, &states).await;
             let index = match self.tag_index(&upstream_id) {
                 Ok(index) => index,
                 Err(err) => {
@@ -123,8 +122,7 @@ impl Layout {
             };
             let damage = match index.damage().await {
                 Ok(None) => {
-                    self.lock_index_reports()
-                        .retain(|(upstream, _)| upstream != &upstream_id);
+                    self.clear_tag_index_reports(&upstream_id);
                     continue;
                 }
                 Ok(Some(damage)) => damage,
@@ -166,8 +164,7 @@ impl Layout {
             match index.rebuild(&entries).await {
                 Ok(()) => {
                     rebuilt += 1;
-                    self.lock_index_reports()
-                        .retain(|(upstream, _)| upstream != &upstream_id);
+                    self.clear_tag_index_reports(&upstream_id);
                     tracing::warn!(
                         upstream = %upstream_id,
                         tags = entries.len(),
@@ -186,6 +183,13 @@ impl Layout {
             }
         }
         rebuilt
+    }
+
+    /// 期限切れの記録の分は、それ自身の確認で消す。
+    fn clear_tag_index_reports(&self, upstream_id: &str) {
+        self.lock_index_reports().retain(|(upstream, state)| {
+            upstream != upstream_id || super::expire::EXPIRED_REPORTS.contains(state)
+        });
     }
 
     fn lock_index_reports(&self) -> std::sync::MutexGuard<'_, HashSet<(String, &'static str)>> {

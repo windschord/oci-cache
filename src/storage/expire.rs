@@ -31,7 +31,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::access_index::tag_key;
-use super::expired_index::{ExpiredIndex, ExpiredTag};
+use super::expired_index::{ExpiredIndex, ExpiredRecord, ExpiredTag};
 use super::{Layout, PruneStage, TagRoot, TagStateKey};
 
 /// 保持期間の既定値（REQ-0094）。
@@ -39,6 +39,14 @@ pub const DEFAULT_TAG_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 6
 
 /// 壁時計と単調時計の進みの差がこれを超えたら、壁時計が飛んだとみなす。
 const CLOCK_JUMP_TOLERANCE_MS: u64 = 60 * 60 * 1000;
+
+/// 期限切れの記録の状態の知らせ（同じ状態は、戻るまで繰り返さない）。
+pub(super) const EXPIRED_REPORTS: [&str; 4] = [
+    "expired-broken",
+    "expired-write",
+    "expired-unreadable",
+    "expired-incomplete",
+];
 
 /// これより短い停止は、数え方を直さない。
 const DOWNTIME_TOLERANCE_MS: u64 = 60 * 1000;
@@ -170,18 +178,19 @@ impl Layout {
         self.access.note_alive(now, None);
     }
 
-    /// 期限切れの記録を、拒否の導出の起点にする。
+    /// 期限切れの記録を、拒否の導出の起点にする。2 つ目は、記録が不完全か
+    /// （[`super::expired_index`]）。
     pub(super) async fn expired_roots(
         &self,
         upstream_id: &str,
-    ) -> Result<Vec<(String, TagRoot)>, crate::cache::BlobFetchError> {
-        let entries = self
+    ) -> Result<(Vec<(String, TagRoot)>, bool), crate::cache::BlobFetchError> {
+        let record = self
             .expired_index(upstream_id)
             .read()
             .await
             .map_err(crate::cache::BlobFetchError::Io)?;
         let mut roots = Vec::new();
-        for entry in entries {
+        for entry in record.tags {
             let root = |digest: String, recorded_blobs: Vec<String>| {
                 (
                     entry.repository.clone(),
@@ -204,7 +213,7 @@ impl Layout {
                 roots.push(root(String::new(), entry.blobs.iter().cloned().collect()));
             }
         }
-        Ok(roots)
+        Ok((roots, record.incomplete))
     }
 
     fn expired_index(&self, upstream_id: &str) -> ExpiredIndex {
@@ -219,19 +228,86 @@ impl Layout {
         path.try_exists().unwrap_or(true) || self.is_discarded(digest)
     }
 
-    /// 解析できない期限切れの記録の写しを残し、タグの再検証状態から作り直す。呼び出し側は
-    /// タグ索引の排他を持つこと。
-    pub(super) async fn rebuild_broken_expired_index(
+    /// 期限切れの記録を確かめる。元が壊れていれば作り直し、写しが元と違えば
+    /// 書き直す。呼び出し側はタグ索引の排他を持つこと。
+    pub(super) async fn check_expired_index(&self, upstream_id: &str, states: &[TagStateKey]) {
+        let index = self.expired_index(upstream_id);
+        match index.read_main().await {
+            Ok(Some(record)) => self.sync_expired_copy(upstream_id, &index, record).await,
+            Ok(None) => match index.has_copy() {
+                Ok(true) => {
+                    self.rebuild_expired_index(upstream_id, &index, states)
+                        .await
+                }
+                Ok(false) => self.clear_expired_reports(upstream_id),
+                Err(err) => self.report_unreadable_expired(upstream_id, &err),
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
+                self.rebuild_expired_index(upstream_id, &index, states)
+                    .await;
+            }
+            Err(err) => self.report_unreadable_expired(upstream_id, &err),
+        }
+    }
+
+    /// 元が正しい時に、写しを揃え、終わった不完全の印を外す。
+    async fn sync_expired_copy(
         &self,
         upstream_id: &str,
+        index: &ExpiredIndex,
+        mut record: ExpiredRecord,
+    ) {
+        let ended = record.incomplete && !index.has_broken();
+        record.incomplete &= !ended;
+        let copy = match index.read_copy().await {
+            Ok(copy) => copy,
+            Err(err) if err.kind() == std::io::ErrorKind::InvalidData => None,
+            Err(err) => return self.report_unreadable_expired(upstream_id, &err),
+        };
+        if ended || copy.as_ref() != Some(&record) {
+            if let Err(err) = index.write(&record).await {
+                if self.first_index_report(upstream_id, "expired-write") {
+                    tracing::error!(upstream = %upstream_id, %err, "期限切れのタグの記録の写しを書けません。後でやり直します");
+                }
+                return;
+            }
+        }
+        if ended {
+            tracing::info!(upstream = %upstream_id, "expired.json.broken が無いため、期限切れのタグの記録の不完全の印を外しました");
+        }
+        if record.incomplete {
+            self.report_incomplete_expired(upstream_id);
+        } else {
+            self.clear_expired_reports(upstream_id);
+        }
+    }
+
+    /// 壊れた記録を、写しとタグの再検証状態の和集合から作り直す。写しが読めない
+    /// だけの時は、何も変えずに後でやり直す。
+    async fn rebuild_expired_index(
+        &self,
+        upstream_id: &str,
+        index: &ExpiredIndex,
         states: &[TagStateKey],
     ) {
-        let index = self.expired_index(upstream_id);
-        match index.read().await {
-            Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
-                tracing::error!(upstream = %upstream_id, %err, "期限切れのタグの記録が壊れています。写しを残して作り直します");
+        let mut record = match index.read_copy().await {
+            Ok(Some(mut copy)) => {
+                copy.incomplete &= index.has_broken();
+                copy
             }
-            _ => return,
+            // 写しも使えないので、外したタグの分を失った可能性がある。
+            Ok(None) => ExpiredRecord {
+                incomplete: true,
+                ..ExpiredRecord::default()
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::InvalidData => ExpiredRecord {
+                incomplete: true,
+                ..ExpiredRecord::default()
+            },
+            Err(err) => return self.report_unreadable_expired(upstream_id, &err),
+        };
+        if self.first_index_report(upstream_id, "expired-broken") {
+            tracing::error!(upstream = %upstream_id, "期限切れのタグの記録が壊れているか、ありません。壊れた内容を残して作り直します");
         }
         let mut entries = Vec::new();
         for state in states.iter().filter(|state| state.upstream == upstream_id) {
@@ -245,12 +321,43 @@ impl Layout {
                 entries.push(entry);
             }
         }
-        let rebuilt = match index.keep_copy().await {
-            Ok(()) => index.write(entries).await,
+        record.merge(entries);
+        // 印を持つ記録より先に残す（印は、このファイルがある間だけ有効）。
+        let rebuilt = match index.keep_broken().await {
+            Ok(()) => index.write(&record).await,
             Err(err) => Err(err),
         };
-        if let Err(err) = rebuilt {
-            tracing::error!(upstream = %upstream_id, %err, "期限切れのタグの記録を作り直せません");
+        match rebuilt {
+            Ok(()) => {
+                self.clear_expired_reports(upstream_id);
+                tracing::warn!(upstream = %upstream_id, tags = record.tags.len(), "期限切れのタグの記録を作り直しました。壊れた内容は expired.json.broken に残します");
+                if record.incomplete {
+                    self.report_incomplete_expired(upstream_id);
+                }
+            }
+            Err(err) => {
+                if self.first_index_report(upstream_id, "expired-write") {
+                    tracing::error!(upstream = %upstream_id, %err, "期限切れのタグの記録を作り直せません。後でやり直します");
+                }
+            }
+        }
+    }
+
+    fn report_unreadable_expired(&self, upstream_id: &str, err: &std::io::Error) {
+        if self.first_index_report(upstream_id, "expired-unreadable") {
+            tracing::error!(upstream = %upstream_id, %err, "期限切れのタグの記録を読み取れません。壊れているとは限らないため残し、後で読み直します");
+        }
+    }
+
+    fn report_incomplete_expired(&self, upstream_id: &str) {
+        if self.first_index_report(upstream_id, "expired-incomplete") {
+            tracing::error!(upstream = %upstream_id, "期限切れのタグの記録は不完全です。タグとリポジトリの拒否が、一覧から外れたタグの内容に及ばない可能性があります。確認して expired.json.broken を消すまで、拒否の登録で知らせます");
+        }
+    }
+
+    fn clear_expired_reports(&self, upstream_id: &str) {
+        for state in EXPIRED_REPORTS {
+            self.clear_index_report(upstream_id, state);
         }
     }
 
@@ -283,10 +390,11 @@ impl Layout {
     async fn absent_recorded_content(&self) -> HashMap<String, Vec<String>> {
         let mut recorded = Vec::new();
         for upstream_id in self.list_upstream_ids().await.unwrap_or_default() {
-            let Ok(entries) = self.expired_index(&upstream_id).read().await else {
-                continue; // 読めないことは、整理の時に知らせる。
+            let Ok(record) = self.expired_index(&upstream_id).read().await else {
+                continue; // 読めないことは、起動時と拒否の登録で知らせる。
             };
-            for digest in entries
+            for digest in record
+                .tags
                 .into_iter()
                 .flat_map(|entry| entry.manifests.into_iter().chain(entry.blobs))
             {
@@ -326,15 +434,17 @@ impl Layout {
             return Ok(());
         }
         let index = self.expired_index(upstream_id);
-        let mut entries = index.read().await?;
-        for entry in &mut entries {
+        let mut record = index.read().await?;
+        for entry in &mut record.tags {
             entry
                 .manifests
                 .retain(|digest| !gone.contains(digest.as_str()));
             entry.blobs.retain(|digest| !gone.contains(digest.as_str()));
         }
-        entries.retain(|entry| !entry.manifests.is_empty() || !entry.blobs.is_empty());
-        index.write(entries).await
+        record
+            .tags
+            .retain(|entry| !entry.manifests.is_empty() || !entry.blobs.is_empty());
+        index.write(&record).await
     }
 
     pub(super) fn new_clock_anchor() -> std::sync::Mutex<(u64, Instant)> {

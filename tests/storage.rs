@@ -3364,7 +3364,12 @@ mod expire {
             expire(&state).await;
             state.flush_pending().await.unwrap();
         }
-        assert!(!expired_record(root.path()).exists(), "記録が残り続ける");
+        // ファイルは残し、項目を空にする（無いことは破損と区別できなくなる）。
+        assert_eq!(
+            std::fs::read(expired_record(root.path())).unwrap(),
+            br#"{"tags":[]}"#,
+            "記録が残り続ける"
+        );
         assert_eq!(super::prune::persisted(root.path()), (vec![], vec![]));
     }
 
@@ -3878,6 +3883,160 @@ mod expire {
                 .0,
             StatusCode::FORBIDDEN
         );
+    }
+
+    /// `a` を期限切れにし、再検証状態を失う。以後、`a` の内容を知るのは期限切れの
+    /// 記録とその写しだけになる。
+    async fn expire_and_forget_states(upstream: &Upstream, root: &Path) {
+        {
+            let (state, app) = start(upstream, root);
+            assert_eq!(get(&app, REPO, "a").await.0, StatusCode::OK);
+            state.layout().age_tags_for_test(days(31));
+            assert_eq!(expire(&state).await, 1);
+            state.flush_pending().await.unwrap();
+        }
+        std::fs::remove_file(root.join("index.redb")).unwrap();
+    }
+
+    fn expired_copy(root: &Path) -> std::path::PathBuf {
+        expired_record(root).with_extension("json.bak")
+    }
+
+    async fn assert_denied_by_digest(app: &axum::Router, content: &[u8]) {
+        let status = get(app, "library/other", &digest_of(content)).await.0;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    /// リポジトリの拒否を登録し、状態と本文を返す。
+    async fn deny_repository(admin: &axum::Router) -> (StatusCode, String) {
+        let entry = serde_json::json!(
+            {"kind": "repository", "value": REPO, "reason": "テスト", "include_layers": true}
+        );
+        let request = HttpRequest::builder()
+            .method("POST")
+            .uri("/admin/api/denylist")
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .header("Content-Type", "application/json")
+            .body(Body::from(entry.to_string()))
+            .unwrap();
+        let response = admin.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    async fn listed_as_unreadable(admin: &axum::Router) -> bool {
+        let (_, body) = request(admin, "GET", "/admin/api/denylist").await;
+        let entries: Vec<serde_json::Value> = serde_json::from_slice(&body).unwrap();
+        entries.iter().any(|e| e["unreadable_tag_records"] == true)
+    }
+
+    /// 期限切れの記録が壊れるか無くなっても、写しから作り直し、後から登録する拒否が
+    /// 写しだけが知る内容に及ぶ。
+    #[tokio::test]
+    async fn a_denial_registered_after_damage_uses_the_copy_of_expired_tags() {
+        for damaged in [true, false] {
+            let (upstream, _server) = upstream_with(&["a"]).await;
+            let root = tempdir().unwrap();
+            expire_and_forget_states(&upstream, root.path()).await;
+            let record = expired_record(root.path());
+            if damaged {
+                std::fs::write(&record, b"{broken").unwrap();
+            } else {
+                std::fs::remove_file(&record).unwrap();
+            }
+
+            let (state, app) = restart(&upstream, root.path()).await;
+            let admin = build_admin_router(state.clone(), TOKEN);
+            assert_eq!(deny_repository(&admin).await.0, StatusCode::OK, "{damaged}");
+            assert_denied_by_digest(&app, &manifest("a")).await;
+            assert_eq!(
+                std::fs::read(&record).unwrap(),
+                std::fs::read(expired_copy(root.path())).unwrap()
+            );
+        }
+    }
+
+    /// 元も写しも使えない時は、記録が不完全であることを、運用者が
+    /// `expired.json.broken` を消すまで拒否の登録で知らせる。配信と他のタグの
+    /// 期限切れは止めない。
+    #[tokio::test]
+    async fn an_incomplete_record_of_expired_tags_is_reported_until_the_broken_file_is_removed() {
+        let (upstream, _server) = upstream_with(&["a", "b"]).await;
+        let root = tempdir().unwrap();
+        expire_and_forget_states(&upstream, root.path()).await;
+        let record = expired_record(root.path());
+        std::fs::write(&record, b"{broken").unwrap();
+        std::fs::write(expired_copy(root.path()), b"{broken").unwrap();
+        {
+            let (state, app) = restart(&upstream, root.path()).await;
+            assert_eq!(get(&app, REPO, "b").await.0, StatusCode::OK);
+            state.layout().age_tags_for_test(days(31));
+            assert_eq!(expire(&state).await, 1);
+            state.flush_pending().await.unwrap();
+        }
+
+        // 再起動の後も、後から記録を書き足した後も、知らせ続ける。
+        let (state, _app) = restart(&upstream, root.path()).await;
+        let admin = build_admin_router(state.clone(), TOKEN);
+        let (status, body) = deny_repository(&admin).await;
+        assert_ne!(status, StatusCode::OK);
+        assert!(body.contains("不完全"), "{body}");
+        assert!(listed_as_unreadable(&admin).await);
+
+        std::fs::remove_file(record.with_extension("json.broken")).unwrap();
+        state.derive_denials().await.unwrap();
+        assert!(!listed_as_unreadable(&admin).await);
+        assert_eq!(deny_repository(&admin).await.0, StatusCode::OK);
+    }
+
+    /// 最後の項目を整理して空になった記録は、破損とはみなさない。
+    #[tokio::test]
+    async fn an_emptied_record_of_expired_tags_is_not_treated_as_damaged() {
+        let (upstream, _server) = upstream_with(&["a"]).await;
+        let root = tempdir().unwrap();
+        {
+            let (state, app) = start(&upstream, root.path());
+            assert_eq!(get(&app, REPO, "a").await.0, StatusCode::OK);
+            state.layout().age_tags_for_test(days(31));
+            assert_eq!(expire(&state).await, 1);
+            remove_stored(root.path(), &manifest("a"));
+            expire(&state).await;
+            state.flush_pending().await.unwrap();
+        }
+        let record = expired_record(root.path());
+        for path in [record.clone(), expired_copy(root.path())] {
+            assert_eq!(std::fs::read(path).unwrap(), br#"{"tags":[]}"#);
+        }
+
+        let (state, _app) = restart(&upstream, root.path()).await;
+        assert!(!record.with_extension("json.broken").exists());
+        let admin = build_admin_router(state.clone(), TOKEN);
+        assert_eq!(deny_repository(&admin).await.0, StatusCode::OK);
+    }
+
+    /// 壊れるか無くなった写しは、起動の時に元から書き直す。
+    #[tokio::test]
+    async fn a_lost_copy_of_expired_tags_is_written_again() {
+        for damaged in [true, false] {
+            let (upstream, _server) = upstream_with(&["a"]).await;
+            let root = tempdir().unwrap();
+            expire_and_forget_states(&upstream, root.path()).await;
+            let copy = expired_copy(root.path());
+            if damaged {
+                std::fs::write(&copy, b"{broken").unwrap();
+            } else {
+                std::fs::remove_file(&copy).unwrap();
+            }
+
+            let (_state, _app) = restart(&upstream, root.path()).await;
+            assert_eq!(
+                std::fs::read(&copy).unwrap(),
+                std::fs::read(expired_record(root.path())).unwrap()
+            );
+        }
     }
 
     /// 保存したばかりのマニフェストは、並行する退避で消さない。

@@ -992,6 +992,7 @@ impl Layout {
             unreadable.push(UnreadableRecord {
                 upstream: None,
                 error,
+                incomplete: false,
             });
             Vec::new()
         });
@@ -1014,6 +1015,7 @@ impl Layout {
                         unreadable.push(UnreadableRecord {
                             upstream: Some(upstream_id.clone()),
                             error,
+                            incomplete: false,
                         });
                         break;
                     }
@@ -1023,18 +1025,24 @@ impl Layout {
         let mut expired = Vec::new();
         for upstream_id in self.list_upstream_ids().await.unwrap_or_default() {
             match self.expired_roots(&upstream_id).await {
-                Ok(found) => expired.extend(
-                    found
-                        .into_iter()
-                        .filter(|(repository, root)| {
-                            repositories.contains(&repository.as_str())
-                                && root.label == format!("{repository}:{tag}")
-                        })
-                        .map(|(_, root)| root),
-                ),
+                Ok((found, incomplete)) => {
+                    expired.extend(
+                        found
+                            .into_iter()
+                            .filter(|(repository, root)| {
+                                repositories.contains(&repository.as_str())
+                                    && root.label == format!("{repository}:{tag}")
+                            })
+                            .map(|(_, root)| root),
+                    );
+                    if incomplete {
+                        unreadable.push(UnreadableRecord::incomplete(upstream_id));
+                    }
+                }
                 Err(error) => unreadable.push(UnreadableRecord {
                     upstream: Some(upstream_id),
                     error,
+                    incomplete: false,
                 }),
             }
         }
@@ -1114,15 +1122,22 @@ impl Layout {
                 unreadable.push(UnreadableRecord {
                     upstream: None,
                     error,
+                    incomplete: false,
                 });
                 Vec::new()
             });
             for upstream_id in upstream_ids {
                 match self.expired_roots(&upstream_id).await {
-                    Ok(expired) => roots.extend(expired),
+                    Ok((expired, incomplete)) => {
+                        roots.extend(expired);
+                        if incomplete {
+                            unreadable.push(UnreadableRecord::incomplete(upstream_id.clone()));
+                        }
+                    }
                     Err(error) => unreadable.push(UnreadableRecord {
                         upstream: Some(upstream_id.clone()),
                         error,
+                        incomplete: false,
                     }),
                 }
                 let entries = match self.upstream_catalog(&upstream_id).await {
@@ -1131,6 +1146,7 @@ impl Layout {
                         unreadable.push(UnreadableRecord {
                             upstream: Some(upstream_id),
                             error,
+                            incomplete: false,
                         });
                         continue;
                     }
@@ -1340,7 +1356,8 @@ impl Layout {
         // 期限切れのタグが辿っていたマニフェストも記録し直す。
         for upstream_id in self.list_upstream_ids().await? {
             match self.expired_roots(&upstream_id).await {
-                Ok(expired) => roots.extend(
+                // 不完全な記録でも、ある分は記録し直す（回収は止めない）。
+                Ok((expired, _)) => roots.extend(
                     expired
                         .into_iter()
                         .map(|(_, root)| root.digest)
@@ -1729,12 +1746,27 @@ pub struct UnreadableRecord {
     pub upstream: Option<String>,
     /// 原因。内部のパスを含みうるので、応答には出さずログにだけ残す。
     pub error: BlobFetchError,
+    /// 読めてはいるが、期限切れのタグの記録が不完全（REQ-0094）。
+    pub incomplete: bool,
 }
 
 impl UnreadableRecord {
+    fn incomplete(upstream_id: String) -> Self {
+        Self {
+            upstream: Some(upstream_id),
+            error: BlobFetchError::Io(std::io::Error::other(
+                "期限切れのタグの記録が不完全です。確認して expired.json.broken を消すと終わります",
+            )),
+            incomplete: true,
+        }
+    }
+
     /// 応答にも出せる呼び名。
     pub fn label(&self) -> String {
         match &self.upstream {
+            Some(upstream) if self.incomplete => {
+                format!("上流 {upstream} の期限切れのタグの記録（不完全）")
+            }
             Some(upstream) => format!("上流 {upstream} のタグの記録"),
             None => "上流のタグの記録の一覧".to_string(),
         }
