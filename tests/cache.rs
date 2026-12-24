@@ -5981,3 +5981,123 @@ async fn temp_sweep_keeps_the_temp_file_of_an_active_fetch_even_when_old() {
     request.abort();
     let _ = request.await;
 }
+
+/// 認証が要らないと判定した上流が、その後の取得に 401 と `realm` を返しても、
+/// `realm`（`realm_is_trusted` を通っていない宛先）へは問い合わせない。
+#[tokio::test]
+async fn anonymous_upstream_never_contacts_an_unchecked_realm() {
+    let server = MockServer::start().await;
+    let elsewhere = MockServer::start().await;
+    let repository = "library/nginx";
+    let digest = digest_of(b"never served");
+
+    Mock::given(method("GET"))
+        .and(path("/v2/"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let challenge = ResponseTemplate::new(401).insert_header(
+        "WWW-Authenticate",
+        format!(r#"Bearer realm="{}/token""#, elsewhere.uri()),
+    );
+    Mock::given(path(format!("/v2/{repository}/blobs/{digest}")))
+        .respond_with(challenge.clone())
+        .mount(&server)
+        .await;
+    Mock::given(path(format!("/v2/{repository}/manifests/latest")))
+        .respond_with(challenge)
+        .mount(&server)
+        .await;
+
+    let upstream = Upstream::new("docker.io", server.uri());
+    let store_dir = tempdir().unwrap();
+    let blobs = BlobCache::new(store_dir.path(), OciBlobSource::new());
+    let manifests = ManifestCache::new(store_dir.path(), OciBlobSource::new());
+
+    assert!(blobs.get(&upstream, repository, &digest).await.is_err());
+    let reference = ManifestReference::Tag("latest".to_string());
+    assert!(manifests
+        .get(&upstream, repository, &reference)
+        .await
+        .is_err());
+    assert!(elsewhere.received_requests().await.unwrap().is_empty());
+}
+
+/// blob は保存先（CDN）へのリダイレクトを追うが、別の宛先へは認証情報を渡さない。
+#[tokio::test]
+async fn blob_redirect_to_another_host_is_followed_without_credentials() {
+    let server = MockServer::start().await;
+    let cdn = MockServer::start().await;
+    let repository = "library/nginx";
+    let content = b"served by the storage backend".to_vec();
+    let digest = digest_of(&content);
+
+    Mock::given(method("GET"))
+        .and(path("/v2/"))
+        .respond_with(ResponseTemplate::new(401).insert_header(
+            "WWW-Authenticate",
+            format!(r#"Bearer realm="{}/token""#, server.uri()),
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(path("/token"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"token": "opaque"})),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(path(format!("/v2/{repository}/blobs/{digest}")))
+        .respond_with(
+            ResponseTemplate::new(307).insert_header("Location", format!("{}/x", cdn.uri())),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(path("/x"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(content.clone()))
+        .mount(&cdn)
+        .await;
+
+    let upstream = Upstream::new("docker.io", server.uri());
+    let store_dir = tempdir().unwrap();
+    let cache = BlobCache::new(store_dir.path(), OciBlobSource::new());
+
+    let path = cache.get(&upstream, repository, &digest).await.unwrap();
+
+    assert_eq!(std::fs::read(path).unwrap(), content);
+    let requests = cdn.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(!requests[0].headers.contains_key("authorization"));
+}
+
+/// 受け付けないアルゴリズム（sha384）のダイジェストを上流が付けても、その名前では
+/// 保存しない（退避・掃除の対象外で、取得の経路からも使われないため）。
+#[tokio::test]
+async fn upstream_sha384_digest_is_not_stored() {
+    let server = MockServer::start().await;
+    let repository = "library/nginx";
+    let body = br#"{"schemaVersion":2}"#.to_vec();
+    let sha384 = format!("sha384:{}", hex::encode(sha2::Sha384::digest(&body)));
+    Mock::given(method("GET"))
+        .and(path("/v2/"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    Mock::given(path(format!("/v2/{repository}/manifests/latest")))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Docker-Content-Digest", sha384.as_str())
+                .set_body_bytes(body),
+        )
+        .mount(&server)
+        .await;
+
+    let upstream = Upstream::new("docker.io", server.uri());
+    let store_dir = tempdir().unwrap();
+    let cache = ManifestCache::new(store_dir.path(), OciBlobSource::new());
+    let reference = ManifestReference::Tag("latest".to_string());
+
+    let result = cache.get(&upstream, repository, &reference).await;
+
+    assert!(result.is_err());
+    assert!(!store_dir.path().join("blobs").join("sha384").exists());
+}

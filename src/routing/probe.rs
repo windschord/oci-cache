@@ -51,11 +51,9 @@ impl HttpUpstreamProbe {
     /// 存在確認全体の待ち時間（REQ-0057 / REQ-0059 の `probe_timeout`）は
     /// 呼び出し側が別に課すため、ここの期限はそれより長い通信の停滞を防ぐ備え。
     pub fn with_timeouts(timeouts: registry_auth::UpstreamTimeouts) -> Self {
-        let client = reqwest::Client::builder()
-            .connect_timeout(timeouts.connect)
-            .read_timeout(timeouts.read)
-            .build()
-            .expect("reqwest クライアントの構築に失敗しました");
+        // 存在確認はリダイレクトを追わない。追うと、上流の応答 1 つで、このサーバから
+        // 任意の宛先（平文の HTTP を含む）へ要求させられる。3xx は `Denied` になる。
+        let client = registry_auth::new_token_client_with(Some(timeouts));
         Self::with_client(client, Some(timeouts))
     }
 
