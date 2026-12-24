@@ -3040,13 +3040,13 @@ fn files_written_by_redb_4_6_are_read_and_stay_writable() {
 
 mod expire {
     use super::prune::{get, manifest, serve, state, StatusCode};
-    use super::{digest_of, spawn_upstream};
+    use super::{digest_of, register_blob, spawn_upstream};
     use axum::body::Body;
     use axum::http::Request as HttpRequest;
     use oci_cache::config::Config;
     use oci_cache::routing::{RoutingConfig, Upstream};
     use oci_cache::server::{build_admin_router, build_router_shared, AppState};
-    use oci_cache::storage::{PruneStage, TagIndex};
+    use oci_cache::storage::PruneStage;
     use std::path::Path;
     use std::sync::Arc;
     use std::time::Duration;
@@ -3076,6 +3076,147 @@ mod expire {
             probe_timeout: Duration::from_secs(2),
             ..Default::default()
         }
+    }
+
+    fn image(name: &str, layer: &[u8]) -> Vec<u8> {
+        format!(
+            r#"{{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:0000000000000000000000000000000000000000000000000000000000000000","size":0}},"layers":[{{"mediaType":"application/vnd.oci.image.layer.v1.tar","digest":"{}","size":{}}}],"annotations":{{"name":"{name}"}}}}"#,
+            digest_of(layer),
+            layer.len()
+        )
+        .into_bytes()
+    }
+
+    /// 2 つの子を持つ Image Index のタグ `multi`。
+    struct Multi {
+        index: Vec<u8>,
+        children: Vec<Vec<u8>>,
+        layers: Vec<Vec<u8>>,
+    }
+
+    impl Multi {
+        async fn serve(server: &MockServer) -> Self {
+            let layers = vec![b"layer-one".to_vec(), b"layer-two".to_vec()];
+            let children = vec![image("one", &layers[0]), image("two", &layers[1])];
+            let entries: Vec<String> = children
+                .iter()
+                .map(|child| {
+                    format!(
+                        r#"{{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"{}","size":{}}}"#,
+                        digest_of(child),
+                        child.len()
+                    )
+                })
+                .collect();
+            let index = format!(
+                r#"{{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[{}]}}"#,
+                entries.join(",")
+            )
+            .into_bytes();
+            let mut routes = vec![
+                ("multi".to_string(), index.clone()),
+                (digest_of(&index), index.clone()),
+            ];
+            routes.extend(children.iter().map(|c| (digest_of(c), c.clone())));
+            let routes: Vec<(&str, Vec<u8>)> = routes
+                .iter()
+                .map(|(reference, content)| (reference.as_str(), content.clone()))
+                .collect();
+            serve(server, REPO, &routes).await;
+            for layer in &layers {
+                register_blob(server, REPO, &digest_of(layer), layer).await;
+            }
+            Self {
+                index,
+                children,
+                layers,
+            }
+        }
+
+        async fn pull(&self, app: &axum::Router) {
+            assert_eq!(get(app, REPO, "multi").await.0, StatusCode::OK);
+            for child in &self.children {
+                assert_eq!(get(app, REPO, &digest_of(child)).await.0, StatusCode::OK);
+            }
+            for layer in &self.layers {
+                assert_eq!(get_blob(app, REPO, layer).await, StatusCode::OK);
+            }
+        }
+
+        /// タグ指定とダイジェスト指定のどちらでも返さない。
+        async fn assert_denied(&self, app: &axum::Router, context: &str) {
+            assert_eq!(
+                get(app, REPO, "multi").await.0,
+                StatusCode::FORBIDDEN,
+                "{context}"
+            );
+            for repository in [REPO, "library/other"] {
+                for child in &self.children {
+                    assert_eq!(
+                        get(app, repository, &digest_of(child)).await.0,
+                        StatusCode::FORBIDDEN,
+                        "{context} {repository}"
+                    );
+                }
+                for layer in &self.layers {
+                    assert_eq!(
+                        get_blob(app, repository, layer).await,
+                        StatusCode::FORBIDDEN,
+                        "{context} {repository}"
+                    );
+                }
+            }
+        }
+    }
+
+    async fn get_blob(app: &axum::Router, repository: &str, content: &[u8]) -> StatusCode {
+        let uri = format!("/v2/{repository}/blobs/{}", digest_of(content));
+        request(app, "GET", &uri).await.0
+    }
+
+    /// config と層も止める拒否を登録する。
+    async fn deny(admin: &axum::Router, kind: &str, value: &str) -> StatusCode {
+        let entry = serde_json::json!(
+            {"kind": kind, "value": value, "reason": "テスト", "include_layers": true}
+        );
+        post(admin, "/admin/api/denylist", entry).await
+    }
+
+    /// 起動の時の手順を踏んで組み立て直す。
+    async fn restart(upstream: &Upstream, root: &Path) -> (Arc<AppState>, axum::Router) {
+        let (state, app) = start(upstream, root);
+        state.repair_storage().await;
+        state.backfill_manifest_records().await.unwrap();
+        state.derive_denials().await.unwrap();
+        (state, app)
+    }
+
+    /// 退避された状態にする（実体を消す）。
+    fn remove_stored(root: &Path, content: &[u8]) {
+        let digest = digest_of(content);
+        let hex = digest.trim_start_matches("sha256:");
+        std::fs::remove_file(root.join("blobs/sha256").join(hex)).unwrap();
+    }
+
+    fn expired_record(root: &Path) -> std::path::PathBuf {
+        root.join("upstreams/docker.io/expired.json")
+    }
+
+    /// 上限を最小にした状態。
+    fn evicting_state(upstream: &Upstream, root: &Path) -> Arc<AppState> {
+        Arc::new(AppState::new(routing(upstream), root).with_storage_capacity(1))
+    }
+
+    /// 保護されていない内容を全て退避する（最も新しく参照した 1 件は残るので、別の
+    /// 内容を最後に保存する）。
+    async fn evict_all_unprotected(state: &AppState) {
+        let filler = b"newest".to_vec();
+        state
+            .layout()
+            .store_blob(&digest_of(&filler), &filler)
+            .await
+            .unwrap();
+        state.layout().evict_once().await.unwrap();
     }
 
     async fn upstream_with(tags: &[&str]) -> (Upstream, MockServer) {
@@ -3151,46 +3292,109 @@ mod expire {
             .exists()
     }
 
-    /// 期限を過ぎたタグは一覧から消え、内容はすぐには削除せず、容量による退避の対象に
-    /// なる。退避されるまでは上流に届かなくても stale で返し、退避の後は返せない。
+    /// 期限を過ぎたタグは一覧から消え、内容はすぐには削除しない。退避の対象になるのは
+    /// そのタグの内容だけで、期限内のタグが指す内容は、参照が古くても残る。
     #[tokio::test]
     async fn an_expired_tag_leaves_the_index_and_its_content_becomes_evictable() {
-        let (upstream, server) = upstream_with(&["a", "b"]).await;
+        let (upstream, server) = upstream_with(&["live", "old"]).await;
+        let root = tempdir().unwrap();
+        {
+            let (state, app) = start(&upstream, root.path());
+            // 参照の順は live が古く、old が新しい。
+            assert_eq!(get(&app, REPO, "live").await.0, StatusCode::OK);
+            assert_eq!(get(&app, REPO, "old").await.0, StatusCode::OK);
+            state.layout().age_tags_for_test(days(31));
+            // 保存内容の参照の順は変えずに、live のタグだけを参照し直す。
+            state
+                .layout()
+                .put_tag("docker.io", REPO, "live", &digest_of(&manifest("live")))
+                .await
+                .unwrap();
+
+            assert_eq!(expire(&state).await, 1);
+            assert_eq!(catalog_tags(&app).await, ["live"]);
+            assert!(
+                stored(&state, &manifest("old")),
+                "期限切れだけで内容を消した"
+            );
+            take_down(&server).await;
+            assert_eq!(get(&app, REPO, "old").await.0, StatusCode::OK, "stale");
+            state.layout().age_tags_for_test(days(31));
+            state
+                .layout()
+                .put_tag("docker.io", REPO, "live", &digest_of(&manifest("live")))
+                .await
+                .unwrap();
+            assert_eq!(expire(&state).await, 1);
+            state.flush_pending().await.unwrap();
+        }
+        let state = evicting_state(&upstream, root.path());
+        let app = build_router_shared(state.clone());
+        evict_all_unprotected(&state).await;
+        assert!(
+            stored(&state, &manifest("live")),
+            "期限内のタグの内容を退避した"
+        );
+        assert!(
+            !stored(&state, &manifest("old")),
+            "期限切れの内容が退避されない"
+        );
+        assert_eq!(get(&app, REPO, "live").await.0, StatusCode::OK);
+        assert_ne!(get(&app, REPO, "old").await.0, StatusCode::OK);
+    }
+
+    /// 退避の後の定期メンテナンスは、期限切れのタグの再検証状態、ルーティングメモ、
+    /// 辿っていた内容の記録を削除する。
+    #[tokio::test]
+    async fn records_of_an_expired_tag_are_removed_after_its_content_is_evicted() {
+        let (upstream, _server) = upstream_with(&["a"]).await;
+        let root = tempdir().unwrap();
+        {
+            let (state, app) = start(&upstream, root.path());
+            assert_eq!(get(&app, REPO, "a").await.0, StatusCode::OK);
+            state.layout().age_tags_for_test(days(31));
+            assert_eq!(expire(&state).await, 1);
+            state.flush_pending().await.unwrap();
+        }
+        assert!(expired_record(root.path()).exists());
+        {
+            let state = evicting_state(&upstream, root.path());
+            evict_all_unprotected(&state).await;
+            assert!(!stored(&state, &manifest("a")));
+            expire(&state).await;
+            state.flush_pending().await.unwrap();
+        }
+        assert!(!expired_record(root.path()).exists(), "記録が残り続ける");
+        assert_eq!(super::prune::persisted(root.path()), (vec![], vec![]));
+    }
+
+    /// 期限切れのタグと期限内のタグが共有する層は、タグから辿れない内容を回収しても
+    /// 残る。期限切れのタグだけの内容は回収の対象になる。
+    #[tokio::test]
+    async fn a_layer_shared_with_a_live_tag_is_kept_when_unreferenced_content_is_collected() {
+        let (upstream, server) = spawn_upstream("docker.io").await;
+        let shared = b"shared-layer".to_vec();
+        let (live, old) = (image("live", &shared), image("old", &shared));
+        serve(
+            &server,
+            REPO,
+            &[("live", live.clone()), ("old", old.clone())],
+        )
+        .await;
+        register_blob(&server, REPO, &digest_of(&shared), &shared).await;
         let root = tempdir().unwrap();
         let (state, app) = start(&upstream, root.path());
-        assert_eq!(get(&app, REPO, "a").await.0, StatusCode::OK);
-        assert_eq!(get(&app, REPO, "b").await.0, StatusCode::OK);
+        assert_eq!(get(&app, REPO, "old").await.0, StatusCode::OK);
+        assert_eq!(get_blob(&app, REPO, &shared).await, StatusCode::OK);
         state.layout().age_tags_for_test(days(31));
-        assert_eq!(get(&app, REPO, "b").await.0, StatusCode::OK);
-
+        assert_eq!(get(&app, REPO, "live").await.0, StatusCode::OK);
         assert_eq!(expire(&state).await, 1);
-        assert_eq!(catalog_tags(&app).await, ["b"]);
-        assert!(stored(&state, &manifest("a")), "期限切れだけで内容を消した");
-        take_down(&server).await;
-        assert_eq!(get(&app, REPO, "a").await.0, StatusCode::OK, "stale");
+        assert!(stored(&state, &old), "期限切れだけで内容を消した");
 
-        // stale の参照で記録が戻る。もう一度期限切れにして、容量を絞って退避させる。
-        state.layout().age_tags_for_test(days(31));
-        assert_eq!(expire(&state).await, 2);
-        drop((state, app));
-        let state = Arc::new(
-            AppState::new(routing(&upstream), root.path())
-                .with_tag_manifest_ttl(Duration::ZERO)
-                .with_storage_capacity(1),
-        );
-        let app = build_router_shared(state.clone());
-        state.layout().run_maintenance_once().await.unwrap();
-        // 最も新しく参照された 1 件は退避しないので、残りは消える。
-        assert!(
-            !stored(&state, &manifest("a")) || !stored(&state, &manifest("b")),
-            "期限切れのタグの内容が退避されない"
-        );
-        let gone = if stored(&state, &manifest("a")) {
-            "b"
-        } else {
-            "a"
-        };
-        assert_ne!(get(&app, REPO, gone).await.0, StatusCode::OK);
+        state.layout().collect_garbage().await.unwrap();
+        assert!(!stored(&state, &old));
+        assert!(stored(&state, &live));
+        assert!(stored(&state, &shared), "期限内のタグの層を回収した");
     }
 
     /// 期限を過ぎて外れたタグは、次の要求で上流から取得して記録し直す。
@@ -3307,7 +3511,8 @@ mod expire {
             let (state, app) = start(&upstream, root.path());
             state.layout().shift_clock_for_test(100 * DAY_MS);
             assert_eq!(get(&app, REPO, "a").await.0, StatusCode::OK);
-            state.layout().flush_access().await.unwrap();
+            // 動いていた時刻を残さずに書き出す（残っていれば、起動時に打ち消す）。
+            state.layout().access_index().flush().unwrap();
         }
         let (state, _app) = start(&upstream, root.path());
         assert_eq!(expire(&state).await, 0);
@@ -3468,25 +3673,208 @@ mod expire {
         assert_eq!(expire(&state).await, 1);
     }
 
-    /// 別の経路で索引に入ったタグも、同じ基準で外す（読めない索引は変えない）。
+    /// 読めないタグ索引は変えず、その上流の参照の時刻も保つ。読める索引の期限切れは
+    /// 外す。
     #[tokio::test]
     async fn an_unreadable_tag_index_is_left_alone() {
         let (upstream, _server) = upstream_with(&["a"]).await;
         let root = tempdir().unwrap();
         let (state, app) = start(&upstream, root.path());
         assert_eq!(get(&app, REPO, "a").await.0, StatusCode::OK);
-        let broken = root.path().join("upstreams/ghcr.io");
-        std::fs::create_dir_all(&broken).unwrap();
-        std::fs::write(broken.join("index.json"), b"{broken").unwrap();
-        TagIndex::new(root.path().join("upstreams/docker.io"))
-            .put(REPO, "b", &digest_of(&manifest("a")))
+        let digest = digest_of(&manifest("a"));
+        state
+            .layout()
+            .put_tag("ghcr.io", REPO, "kept", &digest)
             .await
             .unwrap();
+        let path = root.path().join("upstreams/ghcr.io/index.json");
+        let healthy = std::fs::read(&path).unwrap();
+        std::fs::write(&path, b"{broken").unwrap();
         state.layout().age_tags_for_test(days(31));
-        assert_eq!(expire(&state).await, 1, "記録の無い b は数え始め");
+
+        assert_eq!(expire(&state).await, 1);
+        assert_eq!(std::fs::read(&path).unwrap(), b"{broken");
+
+        std::fs::write(&path, healthy).unwrap();
+        assert_eq!(expire(&state).await, 1, "参照の時刻を失った");
+    }
+
+    /// 停止していた時間は、経過に数えない。
+    #[tokio::test]
+    async fn downtime_does_not_count_towards_the_retention() {
+        let (upstream, _server) = upstream_with(&["a"]).await;
+        let root = tempdir().unwrap();
+        {
+            let (state, app) = start(&upstream, root.path());
+            assert_eq!(get(&app, REPO, "a").await.0, StatusCode::OK);
+            state.layout().age_tags_for_test(days(29));
+            // このプロセスが 400 日前に止まったことにする。
+            state.layout().shift_clock_for_test(-400 * DAY_MS);
+            state.layout().flush_access().await.unwrap();
+        }
+        let (state, app) = start(&upstream, root.path());
+        assert_eq!(expire(&state).await, 0, "停止していた時間を数えた");
+        assert_eq!(catalog_tags(&app).await, ["a"]);
+        state.layout().age_tags_for_test(days(2));
+        assert_eq!(expire(&state).await, 1);
+    }
+
+    /// 期限切れの後に登録する拒否は、再検証状態を失っても、Image Index が退避されても、
+    /// 保存されている内容に及ぶ。タグの拒否もリポジトリの拒否も同じ。
+    #[tokio::test]
+    async fn a_later_denial_covers_an_expired_image_index_without_its_revalidation_state() {
+        for condition in ["upstream_changed", "index_rebuilt", "image_index_evicted"] {
+            for kind in ["tag", "repository"] {
+                let context = format!("{condition} {kind}");
+                let (upstream, server) = spawn_upstream("docker.io").await;
+                let multi = Multi::serve(&server).await;
+                let root = tempdir().unwrap();
+                {
+                    let (state, app) = start(&upstream, root.path());
+                    multi.pull(&app).await;
+                    state.layout().age_tags_for_test(days(31));
+                    assert_eq!(expire(&state).await, 1, "{context}");
+                    state.flush_pending().await.unwrap();
+                }
+                let (mut upstream, mut server) = (upstream, server);
+                match condition {
+                    "upstream_changed" => {
+                        (upstream, server) = spawn_upstream("docker.io").await;
+                        Multi::serve(&server).await;
+                    }
+                    "index_rebuilt" => {
+                        std::fs::remove_file(root.path().join("index.redb")).unwrap()
+                    }
+                    _ => remove_stored(root.path(), &multi.index),
+                }
+                let value = match kind {
+                    "tag" => format!("{REPO}:multi"),
+                    _ => REPO.to_string(),
+                };
+                {
+                    let (state, app) = restart(&upstream, root.path()).await;
+                    let admin = build_admin_router(state.clone(), TOKEN);
+                    assert_eq!(
+                        deny(&admin, kind, &value).await,
+                        StatusCode::OK,
+                        "{context}"
+                    );
+                    multi.assert_denied(&app, &context).await;
+                    state.flush_pending().await.unwrap();
+                }
+                let (_state, app) = restart(&upstream, root.path()).await;
+                multi.assert_denied(&app, &context).await;
+                drop(server);
+            }
+        }
+    }
+
+    /// マニフェストが退避されて層だけが残り、上流から取り直せなくても、後から登録する
+    /// 拒否は残っている層に及ぶ。
+    #[tokio::test]
+    async fn a_later_denial_covers_layers_whose_manifests_were_evicted() {
+        for kind in ["tag", "repository"] {
+            let (upstream, server) = spawn_upstream("docker.io").await;
+            let multi = Multi::serve(&server).await;
+            let root = tempdir().unwrap();
+            {
+                let (state, app) = start(&upstream, root.path());
+                multi.pull(&app).await;
+                state.layout().age_tags_for_test(days(31));
+                assert_eq!(expire(&state).await, 1);
+                state.flush_pending().await.unwrap();
+            }
+            remove_stored(root.path(), &multi.index);
+            for child in &multi.children {
+                remove_stored(root.path(), child);
+            }
+            take_down(&server).await;
+            let (state, app) = restart(&upstream, root.path()).await;
+            let admin = build_admin_router(state.clone(), TOKEN);
+            let value = match kind {
+                "tag" => format!("{REPO}:multi"),
+                _ => REPO.to_string(),
+            };
+            deny(&admin, kind, &value).await;
+            for layer in &multi.layers {
+                assert_eq!(
+                    get_blob(&app, "library/other", layer).await,
+                    StatusCode::FORBIDDEN,
+                    "{kind}"
+                );
+            }
+        }
+    }
+
+    /// 期限切れのタグが別の内容を指すようになっても、以前の内容が保存されている間は、
+    /// タグの拒否が以前の内容にも及ぶ。
+    #[tokio::test]
+    async fn a_tag_denial_covers_content_the_tag_held_before_it_expired() {
+        let (upstream, server) = upstream_with(&["a"]).await;
+        let root = tempdir().unwrap();
+        let (state, app) = start(&upstream, root.path());
+        assert_eq!(get(&app, REPO, "a").await.0, StatusCode::OK);
+        state.layout().age_tags_for_test(days(31));
+        assert_eq!(expire(&state).await, 1);
+        server.reset().await;
+        serve(&server, REPO, &[("a", manifest("new"))]).await;
+        assert_eq!(get(&app, REPO, "a").await.1, manifest("new"));
+        expire(&state).await;
+
+        let admin = build_admin_router(state.clone(), TOKEN);
         assert_eq!(
-            std::fs::read(broken.join("index.json")).unwrap(),
-            b"{broken"
+            deny(&admin, "tag", &format!("{REPO}:a")).await,
+            StatusCode::OK
+        );
+        for content in [manifest("a"), manifest("new")] {
+            assert_eq!(
+                get(&app, "library/other", &digest_of(&content)).await.0,
+                StatusCode::FORBIDDEN
+            );
+        }
+    }
+
+    /// 辿る先を確かめられないタグは外さない。
+    #[tokio::test]
+    async fn a_tag_whose_reach_cannot_be_determined_is_kept() {
+        let (upstream, _server) = upstream_with(&["a"]).await;
+        let root = tempdir().unwrap();
+        let (state, app) = start(&upstream, root.path());
+        assert_eq!(get(&app, REPO, "a").await.0, StatusCode::OK);
+        state.layout().age_tags_for_test(days(31));
+        let path = state
+            .layout()
+            .blob_path(&digest_of(&manifest("a")))
+            .unwrap();
+        std::fs::write(&path, b"{").unwrap();
+        assert_eq!(expire(&state).await, 0);
+        assert_eq!(catalog_tags(&app).await, ["a"]);
+    }
+
+    /// 解析できない期限切れの記録は退避して、再検証状態から作り直す。
+    #[tokio::test]
+    async fn a_broken_record_of_expired_tags_is_rebuilt() {
+        let (upstream, _server) = upstream_with(&["a"]).await;
+        let root = tempdir().unwrap();
+        {
+            let (state, app) = start(&upstream, root.path());
+            assert_eq!(get(&app, REPO, "a").await.0, StatusCode::OK);
+            state.layout().age_tags_for_test(days(31));
+            assert_eq!(expire(&state).await, 1);
+            state.flush_pending().await.unwrap();
+        }
+        std::fs::write(expired_record(root.path()), b"{broken").unwrap();
+        let (state, app) = restart(&upstream, root.path()).await;
+        assert!(expired_record(root.path())
+            .with_extension("json.broken")
+            .exists());
+        let admin = build_admin_router(state.clone(), TOKEN);
+        assert_eq!(deny(&admin, "repository", REPO).await, StatusCode::OK);
+        assert_eq!(
+            get(&app, "library/other", &digest_of(&manifest("a")))
+                .await
+                .0,
+            StatusCode::FORBIDDEN
         );
     }
 

@@ -112,6 +112,8 @@ impl Layout {
         let mut rebuilt = 0;
         for upstream_id in upstream_ids {
             let _guard = self.tag_write_lock.lock().await;
+            self.rebuild_broken_expired_index(&upstream_id, &states)
+                .await;
             let index = match self.tag_index(&upstream_id) {
                 Ok(index) => index,
                 Err(err) => {
@@ -237,6 +239,9 @@ impl Layout {
         let (recorded, _) = self.recorded_roots().await;
         let mut targets = BTreeMap::new();
         for (_, root) in &recorded {
+            if root.digest.is_empty() {
+                continue;
+            }
             let target: &mut Target = targets.entry(root.digest.clone()).or_default();
             target.0 |= root.indexed;
             target.1.extend(ManifestSource::of(root));

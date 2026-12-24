@@ -237,6 +237,7 @@ pub(crate) async fn deny_resolved(
             label: format!("{repository}:{tag}"),
             digest,
             indexed: true,
+            recorded_blobs: Vec::new(),
         };
         let (contents, unreadable) = derive(&state, vec![root]).await;
         if !unreadable.is_empty() {

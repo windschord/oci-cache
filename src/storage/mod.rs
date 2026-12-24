@@ -20,6 +20,7 @@
 mod access_index;
 mod deny_index;
 mod expire;
+mod expired_index;
 mod integrity;
 mod maintenance;
 mod prune;
@@ -150,7 +151,7 @@ impl Layout {
         for algorithm in BLOB_ALGORITHMS {
             remove_stale_temp_files(&root.join("blobs").join(algorithm))?;
         }
-        Ok(Self {
+        let layout = Self {
             blobs: BlobCache::new(root.clone(), source)
                 .with_fetch_limit(MAX_CONCURRENT_BLOB_FETCHES),
             root,
@@ -177,7 +178,9 @@ impl Layout {
             read_fault: None,
             remove_fault: None,
             index_reports: Default::default(),
-        })
+        };
+        layout.resume_tag_clock();
+        Ok(layout)
     }
 
     /// アクセス記録の索引（`index.redb`）。ルーティングメモとタグの再検証状態
@@ -384,6 +387,7 @@ impl Layout {
     /// redb の書き込みは fsync を伴いスレッドを塞ぐため、専用のスレッドで行う。
     pub async fn flush_access(&self) -> Result<(), BlobFetchError> {
         self.correct_clock_jump();
+        self.note_alive();
         let access = Arc::clone(&self.access);
         tokio::task::spawn_blocking(move || access.flush())
             .await
@@ -983,6 +987,7 @@ impl Layout {
                         label: format!("{repository}:{tag}"),
                         digest,
                         indexed: true,
+                        recorded_blobs: Vec::new(),
                     }),
                     Ok(None) => {}
                     Err(error) => {
@@ -995,13 +1000,40 @@ impl Layout {
                 }
             }
         }
+        let mut expired = Vec::new();
+        for upstream_id in self.list_upstream_ids().await.unwrap_or_default() {
+            match self.expired_roots(&upstream_id).await {
+                Ok(found) => expired.extend(
+                    found
+                        .into_iter()
+                        .filter(|(repository, root)| {
+                            repositories.contains(&repository.as_str())
+                                && root.label == format!("{repository}:{tag}")
+                        })
+                        .map(|(_, root)| root),
+                ),
+                Err(error) => unreadable.push(UnreadableRecord {
+                    upstream: Some(upstream_id),
+                    error,
+                }),
+            }
+        }
         let revalidated = self.revalidated_tag_roots(repositories, tag);
+        // 期限切れの記録は、保存されなくなった分を定期メンテナンスで落とす。
         let cached = !roots.is_empty()
+            || expired
+                .iter()
+                .any(|root| self.is_held_content(&root.digest))
+            || expired
+                .iter()
+                .flat_map(|root| &root.recorded_blobs)
+                .any(|digest| self.is_held_content(digest))
             || revalidated.iter().any(|root| {
                 self.blobs
                     .blob_path(&root.digest)
                     .is_ok_and(|path| path.exists())
             });
+        roots.extend(expired);
         roots.extend(revalidated);
         (roots, unreadable, cached)
     }
@@ -1021,6 +1053,7 @@ impl Layout {
                 label: format!("{}:{}", state.repository, state.tag),
                 digest: state.digest,
                 indexed: false,
+                recorded_blobs: Vec::new(),
             })
             .collect()
     }
@@ -1065,6 +1098,13 @@ impl Layout {
                 Vec::new()
             });
             for upstream_id in upstream_ids {
+                match self.expired_roots(&upstream_id).await {
+                    Ok(expired) => roots.extend(expired),
+                    Err(error) => unreadable.push(UnreadableRecord {
+                        upstream: Some(upstream_id.clone()),
+                        error,
+                    }),
+                }
                 let entries = match self.upstream_catalog(&upstream_id).await {
                     Ok(entries) => entries,
                     Err(error) => {
@@ -1081,6 +1121,7 @@ impl Layout {
                         label: format!("{}:{}", entry.repository, entry.tag),
                         digest: entry.digest,
                         indexed: true,
+                        recorded_blobs: Vec::new(),
                     };
                     roots.push((entry.repository, root));
                 }
@@ -1093,6 +1134,7 @@ impl Layout {
                     label: format!("{}:{}", state.repository, state.tag),
                     digest: state.digest,
                     indexed: false,
+                    recorded_blobs: Vec::new(),
                 };
                 roots.push((state.repository, root));
             }
@@ -1127,6 +1169,10 @@ impl Layout {
             std::collections::BTreeSet<ManifestSource>,
         > = Default::default();
         for root in roots {
+            if root.digest.is_empty() {
+                blobs.extend(root.recorded_blobs);
+                continue;
+            }
             sources
                 .entry(root.digest.clone())
                 .or_default()
@@ -1270,6 +1316,21 @@ impl Layout {
         }
         if let Some(records) = &self.tag_state_records {
             roots.extend(records.tag_states().into_iter().map(|key| key.digest));
+        }
+        // 期限切れのタグが辿っていたマニフェストも記録し直す。
+        for upstream_id in self.list_upstream_ids().await? {
+            match self.expired_roots(&upstream_id).await {
+                Ok(expired) => roots.extend(
+                    expired
+                        .into_iter()
+                        .map(|(_, root)| root.digest)
+                        .filter(|digest| !digest.is_empty()),
+                ),
+                Err(err) => {
+                    complete = false;
+                    tracing::warn!(upstream = %upstream_id, %err, "期限切れのタグの記録を読めません");
+                }
+            }
         }
         let mut seen = HashSet::new();
         let mut queue: Vec<String> = roots
@@ -1690,8 +1751,11 @@ pub struct TagRoot {
     /// `リポジトリ参照:タグ`。読めない時の知らせに使う。
     pub label: String,
     pub digest: String,
-    /// タグ索引に載っているか（`false` は再検証状態だけ）。
+    /// タグ索引に載っているか（`false` は再検証状態か、期限切れの記録）。
     pub indexed: bool,
+    /// マニフェストを読まずに分かる config と層（期限切れの記録。REQ-0094）。この根は
+    /// `digest` が空で、マニフェストを持たない。
+    pub recorded_blobs: Vec<String>,
 }
 
 /// [`Layout::tag_contents`] の戻り値。

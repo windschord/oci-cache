@@ -2,31 +2,43 @@
 //!
 //! タグ索引の項目がある間、そのタグから辿れるマニフェストは退避の対象にならない。
 //! 最後に参照されてから保持期間を過ぎた項目を外し、内容を通常の退避（REQ-0023）の
-//! 対象にする。ここでは内容を削除せず、回収の待ち行列にも積まない。
+//! 対象にする。ここでは内容を削除せず、回収の待ち行列にも積まない。外したタグが
+//! 後で別の内容を指しても、以前の内容は回収の対象にならず、退避だけで消える。
 //!
-//! タグの再検証状態（REQ-0107）は残す。指す内容が保存されている間は、拒否の導出
-//! （REQ-0093 / REQ-0104）が引き続き辿れ、上流に届かない時は stale で返せる
-//! （REQ-0014）。内容が退避されれば、記録の整理（REQ-0082）が削除する。
+//! 外す前に、タグから辿れる全ての内容のダイジェストを、タグ索引とは別の記録
+//! （[`super::expired_index`]）に残す。後から登録する拒否は、内容が保存されている
+//! 間、この記録から辿る。辿る先を確かめられないタグは外さない。
+//!
+//! タグの再検証状態（REQ-0107）は残すので、指す内容が保存されている間は、上流に
+//! 届かない時に stale で返せる（REQ-0014）。内容が退避されれば、記録の整理
+//! （REQ-0082）が削除する。
 //!
 //! 拒否リストに登録されたリポジトリ参照・タグの記録は外さない。拒否の導出が
 //! 終わっていない内容を、手元に残すため。
 //!
+//! 経過にシステムが停止していた時間は含めない。定期の書き出しのたびに動いていた
+//! 時刻を残し、起動時に、停止していた分だけ参照の時刻を進める。
+//!
 //! 参照の記録と削除の判定は、どちらもタグ索引の排他の中で行う。判定の後に参照された
 //! タグは、参照した側が記録し直すので残る。
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::access_index::tag_key;
-use super::{Layout, PruneStage};
+use super::expired_index::{ExpiredIndex, ExpiredTag};
+use super::{Layout, PruneStage, TagRoot, TagStateKey};
 
 /// 保持期間の既定値（REQ-0094）。
 pub const DEFAULT_TAG_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 /// 壁時計と単調時計の進みの差がこれを超えたら、壁時計が飛んだとみなす。
 const CLOCK_JUMP_TOLERANCE_MS: u64 = 60 * 60 * 1000;
+
+/// これより短い停止は、数え方を直さない。
+const DOWNTIME_TOLERANCE_MS: u64 = 60 * 1000;
 
 /// リポジトリ参照とタグを受け取り、記録を外してはならないかを返す。
 pub type TagGuard = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
@@ -92,10 +104,154 @@ impl Layout {
                 delta_ms = delta,
                 "時刻が大きく変わりました。タグの参照時刻を同じだけずらします"
             );
-            self.access.shift_tag_uses(delta, now);
+            self.access.note_alive(now, Some(delta));
         }
         // 基準は、ずれを打ち消した時だけでなく毎回進める（時刻の微調整を積み上げない）。
         *anchor = (now, monotonic);
+    }
+
+    /// 起動の時に、停止していた分（停止中の時刻の変更を含む）だけ参照の時刻を
+    /// ずらし、経過に数えない。
+    pub(super) fn resume_tag_clock(&self) {
+        let Some(last) = self.access.last_alive() else {
+            return;
+        };
+        let now = self.wall_now_ms();
+        if now.abs_diff(last) > DOWNTIME_TOLERANCE_MS {
+            let delta = i64::try_from(now.abs_diff(last)).unwrap_or(i64::MAX);
+            let delta = if now > last { delta } else { -delta };
+            self.access.note_alive(now, Some(delta));
+        }
+    }
+
+    /// 動いていた時刻を、次の書き出しに含める。
+    pub(super) fn note_alive(&self) {
+        self.access.note_alive(self.wall_now_ms(), None);
+    }
+
+    /// 期限切れの記録を、拒否の導出の起点にする。
+    pub(super) async fn expired_roots(
+        &self,
+        upstream_id: &str,
+    ) -> Result<Vec<(String, TagRoot)>, crate::cache::BlobFetchError> {
+        let entries = self
+            .expired_index(upstream_id)
+            .read()
+            .await
+            .map_err(crate::cache::BlobFetchError::Io)?;
+        let mut roots = Vec::new();
+        for entry in entries {
+            let root = |digest: String, recorded_blobs: Vec<String>| {
+                (
+                    entry.repository.clone(),
+                    TagRoot {
+                        upstream: upstream_id.to_string(),
+                        label: format!("{}:{}", entry.repository, entry.tag),
+                        digest,
+                        indexed: false,
+                        recorded_blobs,
+                    },
+                )
+            };
+            roots.extend(
+                entry
+                    .manifests
+                    .iter()
+                    .map(|digest| root(digest.clone(), Vec::new())),
+            );
+            if !entry.blobs.is_empty() {
+                roots.push(root(String::new(), entry.blobs.iter().cloned().collect()));
+            }
+        }
+        Ok(roots)
+    }
+
+    fn expired_index(&self, upstream_id: &str) -> ExpiredIndex {
+        ExpiredIndex::new(&self.root.join("upstreams").join(upstream_id))
+    }
+
+    /// 内容を保存しているか（取り直しを待つものを含む）。確かめられない時は `true`。
+    pub(super) fn is_held_content(&self, digest: &str) -> bool {
+        let Ok(path) = self.blobs.blob_path(digest) else {
+            return false;
+        };
+        path.try_exists().unwrap_or(true) || self.is_discarded(digest)
+    }
+
+    /// 解析できない期限切れの記録を退避し、タグの再検証状態から作り直す。呼び出し側は
+    /// タグ索引の排他を持つこと。
+    pub(super) async fn rebuild_broken_expired_index(
+        &self,
+        upstream_id: &str,
+        states: &[TagStateKey],
+    ) {
+        let index = self.expired_index(upstream_id);
+        match index.read().await {
+            Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
+                tracing::error!(upstream = %upstream_id, %err, "期限切れのタグの記録が壊れています。退避して作り直します");
+            }
+            _ => return,
+        }
+        let mut entries = Vec::new();
+        for state in states.iter().filter(|state| state.upstream == upstream_id) {
+            if !self.is_held_content(&state.digest) {
+                continue;
+            }
+            if let Some(entry) = self
+                .reach_of(&state.repository, &state.tag, &state.digest)
+                .await
+            {
+                entries.push(entry);
+            }
+        }
+        let rebuilt = match index.set_aside().await {
+            Ok(()) => index.add(entries).await,
+            Err(err) => Err(err),
+        };
+        if let Err(err) = rebuilt {
+            tracing::error!(upstream = %upstream_id, %err, "期限切れのタグの記録を作り直せません");
+        }
+    }
+
+    /// タグから辿れる内容。辿る先を確かめられなければ `None`。
+    async fn reach_of(&self, repository: &str, tag: &str, digest: &str) -> Option<ExpiredTag> {
+        let walked = self
+            .walk_detail(vec![TagRoot {
+                upstream: String::new(),
+                label: format!("{repository}:{tag}"),
+                digest: digest.to_string(),
+                indexed: true,
+                recorded_blobs: Vec::new(),
+            }])
+            .await;
+        (walked.unreadable.is_empty()
+            && walked.unusable.is_empty()
+            && walked.unreadable_files.is_empty())
+        .then(|| ExpiredTag {
+            repository: repository.to_string(),
+            tag: tag.to_string(),
+            manifests: walked.contents.manifests.into_iter().collect(),
+            blobs: walked.contents.blobs.into_iter().collect(),
+        })
+    }
+
+    /// 期限切れの記録から、保存されなくなった内容を落とす。呼び出し側はタグ索引の
+    /// 排他を持つこと。
+    async fn prune_expired_index(&self, upstream_id: &str) -> std::io::Result<()> {
+        let index = self.expired_index(upstream_id);
+        let entries = index.read().await?;
+        let mut kept = entries.clone();
+        for entry in &mut kept {
+            entry
+                .manifests
+                .retain(|digest| self.is_held_content(digest));
+            entry.blobs.retain(|digest| self.is_held_content(digest));
+        }
+        kept.retain(|entry| !entry.manifests.is_empty() || !entry.blobs.is_empty());
+        if kept != entries {
+            index.write(kept).await?;
+        }
+        Ok(())
     }
 
     pub(super) fn new_clock_anchor() -> std::sync::Mutex<(u64, Instant)> {
@@ -134,6 +290,9 @@ impl Layout {
         let mut all_readable = true;
         let mut removed = 0;
         for upstream_id in upstream_ids {
+            if let Err(err) = self.prune_expired_index(&upstream_id).await {
+                tracing::warn!(upstream = %upstream_id, %err, "期限切れのタグの記録を整理できません");
+            }
             let listed = match self.tag_index(&upstream_id) {
                 Ok(index) => index
                     .list()
@@ -151,7 +310,8 @@ impl Layout {
                 }
             };
             let mut expired = Vec::new();
-            for (repository, tag, _) in entries {
+            let mut targets = BTreeMap::new();
+            for (repository, tag, digest) in entries {
                 let key = tag_key(&upstream_id, &repository, &tag);
                 present.insert(key.clone());
                 // 拒否している間は参照と同じに扱い、解除の後から数え直す。
@@ -162,16 +322,33 @@ impl Layout {
                 match self.access.tag_use(&key) {
                     Some(used) if !guarded && used <= now => {
                         if now - used > retention {
+                            targets.insert((repository.clone(), tag.clone()), digest);
                             expired.push((repository, tag));
                         }
                     }
                     _ => self.access.record_tag_use(key, now),
                 }
             }
+            // 辿る先を確かめられないタグは残す。
+            let mut reached = Vec::new();
+            let mut removable = Vec::new();
+            for (repository, tag) in expired {
+                let digest = &targets[&(repository.clone(), tag.clone())];
+                if let Some(entry) = self.reach_of(&repository, &tag, digest).await {
+                    reached.push(entry);
+                    removable.push((repository, tag));
+                }
+            }
+            let expired = removable;
             if expired.is_empty() {
                 continue;
             }
             self.at_prune_stage(PruneStage::ExpiredTagsJudged).await;
+            // 記録を残してから索引を消す（間で停止しても、辿れる状態を保つ）。
+            if let Err(err) = self.expired_index(&upstream_id).add(reached).await {
+                tracing::warn!(upstream = %upstream_id, %err, "期限切れのタグの記録を残せません");
+                continue;
+            }
             if let Err(err) = index.remove_all(&expired).await {
                 tracing::warn!(upstream = %upstream_id, %err, "タグの記録を削除できません");
                 continue;

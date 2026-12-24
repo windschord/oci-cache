@@ -34,6 +34,8 @@ const ROUTING_TABLE: TableDefinition<&str, &str> = TableDefinition::new("routing
 /// ルーティングメモを記録した時の設定順序の指紋など、単独の値。
 const META_TABLE: TableDefinition<&str, &str> = TableDefinition::new("meta");
 const ROUTING_FINGERPRINT_KEY: &str = "routing_order_fingerprint";
+/// 動いていた最後の時刻（UNIX 時刻・ミリ秒。REQ-0094 の停止時間の判定に使う）。
+const LAST_ALIVE_KEY: &str = "last_alive_unix_ms";
 /// 作り直した索引で、マニフェストの記録がまだ揃っていない印（REQ-0105）。値は使わない。
 const RECORDS_PENDING_KEY: &str = "manifest_records_pending";
 /// タグの再検証状態（REQ-0107）。`上流 NUL リポジトリ NUL タグ` → (ダイジェスト, 最終再検証の UNIX 時刻（ミリ秒）)。
@@ -141,6 +143,9 @@ struct State {
     tag_uses: HashMap<String, u64>,
     /// 永続化されていない、参照時刻の変更。
     tag_use_ops: Pending<u64>,
+    /// 動いていた最後の時刻と、それが永続化されていないか。
+    last_alive: Option<u64>,
+    alive_dirty: bool,
     /// マニフェストとして保存したダイジェスト（REQ-0088）。
     manifests: HashSet<String>,
     /// 永続化されていない、マニフェストの記録の変更（`None` は削除）。
@@ -177,6 +182,16 @@ impl State {
             seq: old.seq,
             manifest,
         })
+    }
+}
+
+/// 動いていた時刻を書き直す間隔。
+const ALIVE_GRANULARITY_MS: u64 = 60 * 1000;
+
+fn shift(state: &mut State, delta_ms: i64, now_unix_ms: u64) {
+    for (key, used) in &mut state.tag_uses {
+        *used = used.saturating_add_signed(delta_ms).min(now_unix_ms);
+        state.tag_use_ops.ops.insert(key.clone(), Some(*used));
     }
 }
 
@@ -314,10 +329,12 @@ impl AccessIndex {
                 .insert(key.value().to_string(), value.value());
         }
         drop(tag_uses);
-        let records_pending = read_txn
-            .open_table(META_TABLE)?
-            .get(RECORDS_PENDING_KEY)?
-            .is_some();
+        let meta = read_txn.open_table(META_TABLE)?;
+        let records_pending = meta.get(RECORDS_PENDING_KEY)?.is_some();
+        state.last_alive = meta
+            .get(LAST_ALIVE_KEY)?
+            .and_then(|value| value.value().parse().ok());
+        drop(meta);
         drop(read_txn);
 
         Ok(Self {
@@ -653,14 +670,30 @@ impl AccessIndex {
         }
     }
 
-    /// 全ての参照時刻を `delta_ms` だけずらす（壁時計が飛んだ分を打ち消し、経過時間を
-    /// 保つ）。`now_unix_ms` より後にはしない。
+    /// 全ての参照時刻を `delta_ms` だけずらす（経過に数えない時間を打ち消す）。
+    /// `now_unix_ms` より後にはしない。
     pub(super) fn shift_tag_uses(&self, delta_ms: i64, now_unix_ms: u64) {
+        shift(&mut self.lock(), delta_ms, now_unix_ms);
+    }
+
+    pub(super) fn last_alive(&self) -> Option<u64> {
+        self.lock().last_alive
+    }
+
+    /// 動いていた時刻を記録する。`shift_ms` があれば、参照時刻も同じ排他の中で
+    /// ずらし、次の書き出しで両方を一緒に永続化する（片方だけ残ると、次の起動で
+    /// 二重にずれる）。短い間隔では書き直さない。
+    pub(super) fn note_alive(&self, now_unix_ms: u64, shift_ms: Option<i64>) {
         let mut state = self.lock();
-        let state = &mut *state;
-        for (key, used) in &mut state.tag_uses {
-            *used = used.saturating_add_signed(delta_ms).min(now_unix_ms);
-            state.tag_use_ops.ops.insert(key.clone(), Some(*used));
+        if let Some(delta) = shift_ms {
+            shift(&mut state, delta, now_unix_ms);
+        }
+        let stale = state
+            .last_alive
+            .is_none_or(|last| now_unix_ms.abs_diff(last) >= ALIVE_GRANULARITY_MS);
+        if stale || shift_ms.is_some() {
+            state.last_alive = Some(now_unix_ms);
+            state.alive_dirty = true;
         }
     }
 
@@ -673,6 +706,7 @@ impl AccessIndex {
             || state.routing_fingerprint.is_some()
             || !state.tags.is_empty()
             || !state.tag_use_ops.is_empty()
+            || state.alive_dirty
             || !state.manifest_ops.is_empty()
     }
 
@@ -708,7 +742,7 @@ impl AccessIndex {
             .flush_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (upserts, removals, routing, fingerprint, tags, tag_uses, manifest_ops) = {
+        let (upserts, removals, routing, fingerprint, tags, tag_uses, alive, manifest_ops) = {
             let mut state = self.lock();
             if state.dirty.is_empty()
                 && state.removed.is_empty()
@@ -716,6 +750,7 @@ impl AccessIndex {
                 && state.routing_fingerprint.is_none()
                 && state.tags.is_empty()
                 && state.tag_use_ops.is_empty()
+                && !state.alive_dirty
                 && state.manifest_ops.is_empty()
             {
                 return Ok(());
@@ -724,6 +759,9 @@ impl AccessIndex {
             let fingerprint = state.routing_fingerprint.take();
             let tags = std::mem::take(&mut state.tags);
             let tag_uses = std::mem::take(&mut state.tag_use_ops);
+            let alive = std::mem::take(&mut state.alive_dirty)
+                .then_some(state.last_alive)
+                .flatten();
             let manifest_ops = std::mem::take(&mut state.manifest_ops);
             let dirty = std::mem::take(&mut state.dirty);
             let removed = std::mem::take(&mut state.removed);
@@ -738,6 +776,7 @@ impl AccessIndex {
                 fingerprint,
                 tags,
                 tag_uses,
+                alive,
                 manifest_ops,
             )
         };
@@ -788,6 +827,10 @@ impl AccessIndex {
                         None => tag_table.remove(key.as_str())?,
                     };
                 }
+                if let Some(alive) = alive {
+                    let mut meta = write_txn.open_table(META_TABLE)?;
+                    meta.insert(LAST_ALIVE_KEY, alive.to_string().as_str())?;
+                }
                 let mut tag_use_table = write_txn.open_table(TAG_USE_TABLE)?;
                 for (key, value) in &tag_uses.ops {
                     match value {
@@ -827,6 +870,7 @@ impl AccessIndex {
             }
             state.tags.restore(tags);
             state.tag_use_ops.restore(tag_uses);
+            state.alive_dirty |= alive.is_some();
             // 書けなかった分を戻す。その間に変更されたものは、新しい状態を優先する。
             for (digest, value) in manifest_ops {
                 state.manifest_ops.entry(digest).or_insert(value);
