@@ -383,14 +383,20 @@ fn readable_by_others(path: &Path) -> bool {
     }
 }
 
-/// 設定ファイル自体（環境変数を除く）に、トークンや認証情報が書かれているか。
+/// 設定ファイル自体（環境変数を除く）に、トークンや認証情報が書かれているか。項目が
+/// あるかだけを見る。型が違う値や足りない項目は、環境変数が直したり補ったりするので、
+/// ファイルだけで全体を解釈できることを条件にしない。
 fn file_has_secrets(path: &Path) -> bool {
-    Figment::new()
-        .merge(Toml::file(path))
-        .extract::<RawConfig>()
-        .is_ok_and(|file| {
-            file.admin.token.is_some() || file.upstreams.values().any(|entry| entry.auth.is_some())
+    let file = Figment::from(Toml::file(path));
+    let has_token = file.find_value("admin.token").is_ok();
+    let has_auth = file.find_value("upstreams").is_ok_and(|upstreams| {
+        upstreams.as_dict().is_some_and(|entries| {
+            entries
+                .values()
+                .any(|entry| entry.as_dict().is_some_and(|e| e.contains_key("auth")))
         })
+    });
+    has_token || has_auth
 }
 
 /// `figment` がそのまま deserialize する構造体。TOML の文字列をそのまま

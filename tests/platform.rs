@@ -1730,3 +1730,61 @@ fn config_with_secrets_readable_by_others_is_reported() {
         assert_eq!(config.tls_key_exposed, expected, "{mode:o}");
     }
 }
+
+/// ファイルだけでは解釈できず、環境変数で直したり補ったりして読める設定でも、ファイルの
+/// 秘密を他の利用者が読めることを知らせる。
+#[test]
+#[cfg(unix)]
+fn exposed_secrets_are_reported_when_the_environment_completes_the_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let cases: [(&str, &str, &str); 3] = [
+        // トークンの型の誤りを、環境変数が直す
+        (
+            "[server]\nlisten = \"127.0.0.1:0\"\n[admin]\nlisten = \"127.0.0.1:0\"\ntoken = 7777300000000000001\n",
+            "OCI_CACHE_ADMIN__TOKEN",
+            "zqsecret-0123456789",
+        ),
+        // 認証情報に足りない項目を、環境変数が補う
+        (
+            "[server]\nlisten = \"127.0.0.1:0\"\n[upstreams.\"ghcr.io\".auth]\nusername = \"zqsecret-user\"\n",
+            "OCI_CACHE_UPSTREAMS",
+            "{\"ghcr.io\"={auth={password=\"zqsecret-password\"}}}",
+        ),
+        // 秘密でない項目の型の誤りを、環境変数が直す
+        (
+            "[server]\nlisten = \"127.0.0.1:0\"\nmax_connections = \"many\"\n[admin]\nlisten = \"127.0.0.1:0\"\ntoken = \"zqsecret-0123456789\"\n",
+            "OCI_CACHE_SERVER__MAX_CONNECTIONS",
+            "10",
+        ),
+    ];
+    for (body, name, value) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let config = write_config(dir.path(), body);
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let log = dir.path().join("log");
+        let mut child = KillOnDrop(
+            std::process::Command::new(env!("CARGO_BIN_EXE_oci-cache"))
+                .arg("--config")
+                .arg(&config)
+                .current_dir(dir.path())
+                .env(name, value)
+                .env_remove("RUST_LOG")
+                .stdout(std::fs::File::create(&log).unwrap())
+                .stderr(std::fs::File::options().append(true).open(&log).unwrap())
+                .spawn()
+                .unwrap(),
+        );
+        let warning = "トークンや認証情報を含む設定ファイルを、他の利用者も読めます";
+        let mut printed = String::new();
+        for _ in 0..200 {
+            printed = std::fs::read_to_string(&log).unwrap();
+            if printed.contains(warning) || child.0.try_wait().unwrap().is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(printed.contains(warning), "{name}: {printed}");
+        assert!(!printed.contains("zqsecret"), "値が出ている: {printed}");
+        assert!(!printed.contains("77773"), "値が出ている: {printed}");
+    }
+}
