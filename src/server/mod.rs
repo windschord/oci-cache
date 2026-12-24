@@ -38,6 +38,7 @@ pub mod admin_guard;
 pub mod fd_limit;
 mod repair;
 mod repository_denial;
+mod security_headers;
 mod tls;
 
 pub use admin::{build_admin_router, build_admin_router_with_sources};
@@ -561,9 +562,8 @@ pub fn build_router(state: AppState) -> AxumRouter {
 /// `build_router` と同じだが、管理用待ち受け（`build_admin_router`）と
 /// 状態を共有できるよう `Arc` で受け取る。
 pub fn build_router_shared(state: Arc<AppState>) -> AxumRouter {
-    AxumRouter::new()
-        .route("/v2/", get(handle_base_check))
-        .route("/v2/{*rest}", get(handle_v2_request))
+    // 画面と API（`/v2/` 以外）。応答にセキュリティ関係のヘッダを付ける。
+    let web = AxumRouter::new()
         // REQ-0040〜0047 / REQ-0017 / REQ-0044: Web UI と観測。
         // `crate::ui` が実装を持つ（`crate::server` は OCI のエンドポイント
         // に専念させる）。
@@ -574,6 +574,11 @@ pub fn build_router_shared(state: Arc<AppState>) -> AxumRouter {
         // REQ-0043: 埋め込んだ Web UI の静的資産。上記以外の経路すべてを
         // 受け、`/` は `index.html` に読み替える。
         .fallback(get(crate::ui::serve_asset))
+        .layer(axum::middleware::map_response(security_headers::add));
+    AxumRouter::new()
+        .route("/v2/", get(handle_base_check))
+        .route("/v2/{*rest}", get(handle_v2_request))
+        .merge(web)
         .with_state(state)
 }
 

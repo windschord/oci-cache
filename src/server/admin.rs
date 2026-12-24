@@ -78,6 +78,8 @@ pub fn build_admin_router_with_sources(
     // 効かせる（認証の失敗を数えるのは `/admin/api/*` だけ）。
     api.fallback(get(crate::ui::serve_admin_asset))
         .layer(middleware::from_fn_with_state(admin, admit_source))
+        // 一番外側に置き、拒否の応答（403 / 429）にも付ける。
+        .layer(middleware::map_response(super::security_headers::add))
 }
 
 /// REQ-0086 → REQ-0083: 認証より前に、送信元の許可範囲と締め出しを判定する。
