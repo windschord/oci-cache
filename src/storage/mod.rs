@@ -19,6 +19,7 @@
 
 mod access_index;
 mod deny_index;
+mod expire;
 mod integrity;
 mod maintenance;
 mod prune;
@@ -29,6 +30,7 @@ pub use access_index::{AccessIndex, AccessRecord, StoredRouting, StoredTagState,
 pub use deny_index::{
     canonical_repository, tag_ref, validate_value, DenyEntry, DenyError, DenyIndex, DenyKind,
 };
+pub use expire::{TagGuard, DEFAULT_TAG_RETENTION};
 pub use integrity::{IntegrityHook, IntegrityReport, IntegrityStage, INTEGRITY_SAMPLE_BYTES};
 pub use maintenance::{spawn_maintenance, MaintenanceSchedule};
 pub use prune::{PruneHook, PruneReport, PruneStage, RouteRecords, TagStateKey, TagStateRecords};
@@ -91,6 +93,14 @@ pub struct Layout {
     /// 整理（REQ-0082）の対象にする記録の置き場。組み立ての時に登録する。
     tag_state_records: Option<Arc<dyn TagStateRecords>>,
     route_records: Option<Arc<dyn RouteRecords>>,
+    /// タグの記録を保持する期間（REQ-0094）。
+    tag_retention: std::time::Duration,
+    /// 記録を外してはならないタグの判定。
+    tag_guard: Option<TagGuard>,
+    /// 時刻の飛びを見分ける基準（壁時計のミリ秒と単調時計）。
+    clock_anchor: std::sync::Mutex<(u64, std::time::Instant)>,
+    /// 壁時計のずれ（テスト用）。
+    clock_shift_ms: std::sync::atomic::AtomicI64,
     /// 整理の節目で呼ぶ関数（テスト用）。
     prune_hook: Option<PruneHook>,
     /// 参照を辿るために読み込むマニフェストの最大の大きさ（バイト。REQ-0087）。
@@ -157,6 +167,10 @@ impl Layout {
             tag_state_records: None,
             route_records: None,
             prune_hook: None,
+            tag_retention: DEFAULT_TAG_RETENTION,
+            tag_guard: None,
+            clock_anchor: Self::new_clock_anchor(),
+            clock_shift_ms: Default::default(),
             max_manifest_bytes: crate::cache::DEFAULT_MAX_MANIFEST_BYTES,
             known_missing: Default::default(),
             repair_pass: AsyncMutex::new(()),
@@ -369,6 +383,7 @@ impl Layout {
     /// 主記憶上のアクセス記録を永続化する（まとめて 1 回の書き込み）。
     /// redb の書き込みは fsync を伴いスレッドを塞ぐため、専用のスレッドで行う。
     pub async fn flush_access(&self) -> Result<(), BlobFetchError> {
+        self.correct_clock_jump();
         let access = Arc::clone(&self.access);
         tokio::task::spawn_blocking(move || access.flush())
             .await
@@ -395,6 +410,7 @@ impl Layout {
     /// 別の周期で、次を行う。
     /// - タグから外れたマニフェストと、それが参照していたものの回収（REQ-0025）
     /// - 取得途中の残骸（古い一時ファイル）の削除
+    /// - 長く参照されないタグの記録の削除（REQ-0094）
     /// - 保存内容が残っていないタグの再検証状態・ルーティングメモの削除（REQ-0082）
     /// - 索引ファイルの最適化
     ///
@@ -407,6 +423,11 @@ impl Layout {
         let temp_files_removed = self.remove_old_temp_files(STALE_TEMP_FILE_AGE).await;
         // 最適化の失敗は、回収・残骸の削除の結果を失わせない（ログに残して続ける）。
         let access = Arc::clone(&self.access);
+        // タグの記録の期限切れ（REQ-0094）。整理より前に行う。
+        let expired_tags = self.expire_tags().await;
+        if expired_tags > 0 {
+            tracing::info!(expired_tags, "長く参照されないタグの記録を外しました");
+        }
         // 記録の整理（REQ-0082）は索引の最適化より前に行う（減らした分を詰められる）。
         let pruned = self.prune_records().await;
         if pruned.tag_states > 0 || pruned.routes > 0 {
@@ -434,6 +455,7 @@ impl Layout {
             index_compacted: compacted,
             pruned_tag_states: pruned.tag_states,
             pruned_routes: pruned.routes,
+            expired_tags,
             ..Default::default()
         })
     }
@@ -776,6 +798,9 @@ impl Layout {
         if let Some(previous) = previous {
             self.defer_collection(previous);
         }
+        // REQ-0094: 要求のたびにここを通る。排他の中で記録するので、期限切れの判定と
+        // 競合しない。
+        self.record_tag_use(upstream_id, repository, tag);
         Ok(true)
     }
 
@@ -1573,6 +1598,8 @@ pub struct MaintenanceReport {
     pub temp_files_removed: usize,
     /// 索引ファイルの最適化で領域を詰めたか。
     pub index_compacted: bool,
+    /// 長く参照されず、タグ索引から外したタグの数（REQ-0094）。
+    pub expired_tags: usize,
     /// 整理で削除したタグの再検証状態の件数（REQ-0082）。
     pub pruned_tag_states: usize,
     /// 整理で削除したルーティングメモの件数（REQ-0082）。

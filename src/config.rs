@@ -123,6 +123,8 @@ pub struct Config {
     /// REQ-0027: 保存領域の上限（バイト）。`None` なら REQ-0026 の既定
     /// （保存先ファイルシステムの全容量の 50 パーセント）。
     pub storage_capacity: Option<u64>,
+    /// REQ-0094: 参照されないタグの記録を保持する期間（既定 30 日）。
+    pub tag_retention: Duration,
     /// REQ-0063 〜 0066: 管理用待ち受け。トークン未設定なら `None`
     /// （待ち受けを開始しない。REQ-0065）。
     pub admin: Option<AdminConfig>,
@@ -231,6 +233,7 @@ impl Config {
                 .as_deref()
                 .map(|value| parse_size("storage.capacity", value))
                 .transpose()?,
+            tag_retention: tag_retention("storage.tag_retention", &raw.storage.tag_retention)?,
             admin,
             listener: ListenerLimits {
                 header_read_timeout: positive_duration(
@@ -360,6 +363,8 @@ struct RawStorage {
     path: String,
     /// REQ-0027。省略すると REQ-0026 の既定。
     capacity: Option<String>,
+    /// REQ-0094。
+    tag_retention: String,
 }
 
 impl Default for RawStorage {
@@ -367,6 +372,7 @@ impl Default for RawStorage {
         Self {
             path: "./data".to_string(),
             capacity: None,
+            tag_retention: "30d".to_string(),
         }
     }
 }
@@ -520,6 +526,27 @@ fn max_connections(key: &'static str, value: i64) -> Result<usize, ConfigError> 
     } else {
         Err(ConfigError::InvalidMaxConnections { key, value })
     }
+}
+
+/// タグの記録の保持期間（REQ-0094）。日（`d`）でも指定できる。短すぎると使っている
+/// タグまで外れ、長すぎるのは書き誤りとみなして、1 日以上 3650 日以下に限る。
+fn tag_retention(key: &'static str, value: &str) -> Result<Duration, ConfigError> {
+    const DAY: u64 = 24 * 60 * 60;
+    let invalid = || ConfigError::InvalidDuration {
+        key,
+        value: value.to_string(),
+    };
+    let duration = match value.trim().strip_suffix('d') {
+        Some(days) => {
+            let days: u64 = days.parse().map_err(|_| invalid())?;
+            Duration::from_secs(days.checked_mul(DAY).ok_or_else(invalid)?)
+        }
+        None => parse_duration(key, value)?,
+    };
+    if !(DAY..=3650 * DAY).contains(&duration.as_secs()) {
+        return Err(invalid());
+    }
+    Ok(duration)
 }
 
 /// `"5s"` / `"30m"` / `"1h"` のような単位付きの時間表現を解釈する。単位を

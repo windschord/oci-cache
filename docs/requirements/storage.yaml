@@ -452,7 +452,7 @@ requirements:
     terms: [ルーティングメモ, マニフェスト]
     tags: [storage, routing]
     rationale:
-      why: 永続化した記録（REQ-0106 / REQ-0107）に削除の経路が無く、index.redb と起動時の読み込みが際限なく増えるため。保存内容の側（退避・回収・抜き取り検査）が減らす記録に連動させることで、期間や件数の新しい数値を持ち込まない。ただし現状はタグ索引の項目を消す経路が無く、退避もタグから辿れるマニフェストを消さないため、一度タグを記録したリポジトリの記録は残り続ける。この要求で実際に整理されるのは、タグを持たないリポジトリのメモと、抜き取り検査や回収で実体が消えたタグの状態であり、保存領域の上限（REQ-0027）が記録の上限になるのはタグ索引の整理を別に入れてからである。REQ-0106 は再起動をまたいで保持することの要求であり、整理の対象は保存内容が残っていないリポジトリの記録だけで、メモを消したリポジトリは次の要求で順序フォールバックから解決し直すだけなので矛盾しない。判定から削除までの間に再取得や解決し直しで記録が更新されていたら、新しい記録を消さない（削除は、判定した時の状態のままの時だけ行う）
+      why: 永続化した記録（REQ-0106 / REQ-0107）に削除の経路が無く、index.redb と起動時の読み込みが際限なく増えるため。保存内容の側（退避・回収・抜き取り検査）が減らす記録に連動させることで、期間や件数の新しい数値を持ち込まない。タグ索引の項目がある間は、そのマニフェストは退避されず記録も残るが、長く参照されないタグの項目は外れる（REQ-0094）ので、その内容が退避されると、タグの状態とリポジトリのメモもここで整理される。REQ-0106 は再起動をまたいで保持することの要求であり、整理の対象は保存内容が残っていないリポジトリの記録だけで、メモを消したリポジトリは次の要求で順序フォールバックから解決し直すだけなので矛盾しない。判定から削除までの間に再取得や解決し直しで記録が更新されていたら、新しい記録を消さない（削除は、判定した時の状態のままの時だけ行う）
       source: 2026-12-18 ユーザー決定（Issue #40）
       decided_at: 2026-12-18
       alternatives_rejected:
@@ -468,6 +468,60 @@ requirements:
         ref: tests/storage.rs::pruning_keeps_a_tag_state_whose_manifest_was_stored_again_after_the_judgement
       - kind: server-test
         ref: tests/storage.rs::pruning_keeps_a_routing_memo_recorded_again_after_the_judgement
+
+  - id: REQ-0094
+    title: 長く参照されないタグの記録の削除
+    statement: システムは定期メンテナンスにおいて、最後に参照されてから設定された期間（既定 30 日）を過ぎたタグの記録をタグ索引から外し、そのタグだけから辿れる内容を退避の対象にしなければならない。参照した時刻の記録が無いタグは、記録が無いと分かった時から数え始めなければならない。拒否リストに登録されたリポジトリ参照とタグの記録は外してはならない。タグの記録を外しても、拒否リストの登録と、それにより拒否されるダイジェストは変えてはならない
+    type: functional
+    status: active
+    priority: must
+    stories: [US-005]
+    depends_on: [REQ-0023, REQ-0074, REQ-0093, REQ-0104]
+    terms: [マニフェスト, 上流レジストリ]
+    tags: [storage]
+    rationale:
+      why: タグから辿れるマニフェストは退避しないので、タグ索引の項目を消す経路が無いと、使わなくなったタグの内容が残り続け、保存領域の上限（REQ-0027）が効かなくなる。参照は、クライアントへ応答できたタグ指定の要求（GET と HEAD、stale 応答を含む）と、利用者が指示した再取得とする。外すのはタグ索引の項目だけで、内容は削除せず回収の待ち行列にも積まない（ダイジェスト指定で使われ続けている内容を、容量に余裕があるのに失わないため。容量が足りなくなれば、参照の古い順に退避する REQ-0023 の扱いになる）。タグの再検証状態（REQ-0107）は内容が保存されている間は残すので、拒否の導出は引き続きそのタグから辿れ、上流に届かない時は stale で返せる。内容が退避された後は、記録の整理（REQ-0082）で状態が消え、上流に届かなければ取得は失敗する。拒否している対象の記録は、内容の取り直しと導出が終わっていないことがあるので外さず、解除の後から数え直す。経過は壁時計の時刻で測る。保存された時刻が現在より後の場合は、有効期間の扱い（REQ-0107）と同じく判定できないので、そこから数え直す。稼働中に壁時計が 1 時間を超えて飛んだ場合は、記録した時刻を同じだけずらして経過時間を保つ（停止中の飛びは停止していた時間と区別できない）。取り直しを待つ内容がある間や記録が揃っていない間は、回収（REQ-0025）と同じく何もしない。期間は 1 日以上 3650 日以下で設定する
+      source: 2026-12-24 運用者の承認（Issue #43、既定 30 日で設定可能）
+      decided_at: 2026-12-24
+      alternatives_rejected:
+        - 期限切れの内容をすぐに回収する（ダイジェスト指定で使われている内容まで失う）
+        - 容量の圧迫時だけタグの記録を外す
+    measures:
+      - subject: storage.tag.retention_default
+        op: "=="
+        value: 30
+        unit: d
+    design_refs:
+      - https://github.com/windschord/oci-cache/issues/43
+    verification:
+      - kind: server-test
+        ref: tests/storage.rs::an_expired_tag_leaves_the_index_and_its_content_becomes_evictable
+      - kind: server-test
+        ref: tests/storage.rs::an_expired_tag_works_again_on_the_next_request
+      - kind: server-test
+        ref: tests/storage.rs::head_and_stale_requests_count_as_references
+      - kind: server-test
+        ref: tests/storage.rs::tag_reference_times_survive_a_restart
+      - kind: server-test
+        ref: tests/storage.rs::a_tag_without_a_reference_time_is_counted_from_when_it_is_found
+      - kind: server-test
+        ref: tests/storage.rs::a_clock_jump_does_not_change_the_age_of_tags
+      - kind: server-test
+        ref: tests/storage.rs::a_reference_time_in_the_future_is_counted_again_from_now
+      - kind: server-test
+        ref: tests/storage.rs::a_tag_referenced_while_it_is_being_removed_stays_recorded
+      - kind: server-test
+        ref: tests/storage.rs::records_of_denied_tags_and_repositories_are_not_removed
+      - kind: server-test
+        ref: tests/storage.rs::expiry_does_not_lift_a_denial_across_restart_and_rebuild
+      - kind: server-test
+        ref: tests/storage.rs::a_denial_registered_after_expiry_still_covers_the_stored_content
+      - kind: server-test
+        ref: tests/storage.rs::tags_are_not_removed_while_content_is_waiting_for_repair
+      - kind: server-test
+        ref: tests/storage.rs::an_unreadable_tag_index_is_left_alone
+      - kind: test
+        ref: tests/storage.rs::tag_retention_is_read_from_the_config_file
 
   - id: REQ-0092
     title: 保存領域の空き容量の下限と中継のみの応答

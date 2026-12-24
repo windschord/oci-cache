@@ -43,6 +43,8 @@ const RECORDS_PENDING_KEY: &str = "manifest_records_pending";
 const TAG_TABLE: TableDefinition<&str, (&str, u64)> = TableDefinition::new("tag_state_ms");
 /// マニフェストとして取得し保存したダイジェスト（REQ-0088）。値は使わない。
 const MANIFEST_TABLE: TableDefinition<&str, u8> = TableDefinition::new("manifest_digests");
+/// タグが最後に参照された時刻（REQ-0094）。`上流 NUL リポジトリ NUL タグ` → UNIX 時刻（ミリ秒）。
+const TAG_USE_TABLE: TableDefinition<&str, u64> = TableDefinition::new("tag_last_used");
 /// 旧形式（秒）の表。起動時に捨てる（期限切れ扱いで再検証される）。
 const LEGACY_TAG_TABLE: TableDefinition<&str, (&str, u64)> = TableDefinition::new("tag_state");
 
@@ -135,6 +137,10 @@ struct State {
     /// 永続化されていない、設定順序の指紋の更新。
     routing_fingerprint: Option<String>,
     tags: Pending<(String, u64)>,
+    /// タグが最後に参照された時刻（REQ-0094）。全件を主記憶にも持つ。
+    tag_uses: HashMap<String, u64>,
+    /// 永続化されていない、参照時刻の変更。
+    tag_use_ops: Pending<u64>,
     /// マニフェストとして保存したダイジェスト（REQ-0088）。
     manifests: HashSet<String>,
     /// 永続化されていない、マニフェストの記録の変更（`None` は削除）。
@@ -174,7 +180,7 @@ impl State {
     }
 }
 
-fn tag_key(upstream: &str, repository: &str, tag: &str) -> String {
+pub(super) fn tag_key(upstream: &str, repository: &str, tag: &str) -> String {
     format!("{upstream}\0{repository}\0{tag}")
 }
 
@@ -275,6 +281,7 @@ impl AccessIndex {
             write_txn.open_table(META_TABLE)?;
             write_txn.open_table(TAG_TABLE)?;
             write_txn.open_table(MANIFEST_TABLE)?;
+            write_txn.open_table(TAG_USE_TABLE)?;
         }
         // 秒で保存していた旧形式の表は読み捨てる。
         write_txn.delete_table(LEGACY_TAG_TABLE)?;
@@ -299,6 +306,14 @@ impl AccessIndex {
             state.manifests.insert(key.value().to_string());
         }
         drop(manifests);
+        let tag_uses = read_txn.open_table(TAG_USE_TABLE)?;
+        for item in tag_uses.iter()? {
+            let (key, value) = item?;
+            state
+                .tag_uses
+                .insert(key.value().to_string(), value.value());
+        }
+        drop(tag_uses);
         let records_pending = read_txn
             .open_table(META_TABLE)?
             .get(RECORDS_PENDING_KEY)?
@@ -335,7 +350,7 @@ impl AccessIndex {
         if empty && has_stored_content(path.parent().unwrap_or(Path::new(".")))? {
             tracing::warn!(
                 path = %path.display(),
-                "索引（index.redb）がありません。保存内容があるため作り直します。最後に参照した順序、ルーティングメモ、タグの再検証の時刻は引き継げません"
+                "索引（index.redb）がありません。保存内容があるため作り直します。最後に参照した順序、ルーティングメモ、タグを参照した時刻、タグの再検証の時刻は引き継げません"
             );
             Self::create_pending(&new)?;
             std::fs::rename(&new, path)?;
@@ -359,7 +374,7 @@ impl AccessIndex {
         sync_parent(path);
         tracing::warn!(
             kept = %broken.display(),
-            "索引を作り直しました。使用量とマニフェストの記録は保存内容とタグの記録から作り直します。最後に参照した順序、ルーティングメモ、タグの再検証の時刻は失われました"
+            "索引を作り直しました。使用量とマニフェストの記録は保存内容とタグの記録から作り直します。最後に参照した順序、ルーティングメモ、タグを参照した時刻、タグの再検証の時刻は失われました"
         );
         Self::open(path)
     }
@@ -604,6 +619,51 @@ impl AccessIndex {
             .insert(tag_key(upstream, repository, tag), None);
     }
 
+    /// タグの参照時刻を記録する（REQ-0094）。`key` は [`tag_key`]。次の `flush` で
+    /// 永続化する。
+    pub(super) fn record_tag_use(&self, key: String, unix_ms: u64) {
+        let mut state = self.lock();
+        state.tag_uses.insert(key.clone(), unix_ms);
+        state.tag_use_ops.ops.insert(key, Some(unix_ms));
+    }
+
+    pub(super) fn tag_use(&self, key: &str) -> Option<u64> {
+        self.lock().tag_uses.get(key).copied()
+    }
+
+    pub(super) fn forget_tag_use(&self, key: &str) {
+        let mut state = self.lock();
+        if state.tag_uses.remove(key).is_some() {
+            state.tag_use_ops.ops.insert(key.to_string(), None);
+        }
+    }
+
+    /// `keep` に無いタグの参照時刻を捨てる。
+    pub(super) fn retain_tag_uses(&self, keep: &HashSet<String>) {
+        let mut state = self.lock();
+        let gone: Vec<String> = state
+            .tag_uses
+            .keys()
+            .filter(|key| !keep.contains(*key))
+            .cloned()
+            .collect();
+        for key in gone {
+            state.tag_uses.remove(&key);
+            state.tag_use_ops.ops.insert(key, None);
+        }
+    }
+
+    /// 全ての参照時刻を `delta_ms` だけずらす（壁時計が飛んだ分を打ち消し、経過時間を
+    /// 保つ）。`now_unix_ms` より後にはしない。
+    pub(super) fn shift_tag_uses(&self, delta_ms: i64, now_unix_ms: u64) {
+        let mut state = self.lock();
+        let state = &mut *state;
+        for (key, used) in &mut state.tag_uses {
+            *used = used.saturating_add_signed(delta_ms).min(now_unix_ms);
+            state.tag_use_ops.ops.insert(key.clone(), Some(*used));
+        }
+    }
+
     /// 永続化されていない変更があるか。
     pub fn has_unflushed_changes(&self) -> bool {
         let state = self.lock();
@@ -612,6 +672,7 @@ impl AccessIndex {
             || !state.routing.is_empty()
             || state.routing_fingerprint.is_some()
             || !state.tags.is_empty()
+            || !state.tag_use_ops.is_empty()
             || !state.manifest_ops.is_empty()
     }
 
@@ -647,13 +708,14 @@ impl AccessIndex {
             .flush_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (upserts, removals, routing, fingerprint, tags, manifest_ops) = {
+        let (upserts, removals, routing, fingerprint, tags, tag_uses, manifest_ops) = {
             let mut state = self.lock();
             if state.dirty.is_empty()
                 && state.removed.is_empty()
                 && state.routing.is_empty()
                 && state.routing_fingerprint.is_none()
                 && state.tags.is_empty()
+                && state.tag_use_ops.is_empty()
                 && state.manifest_ops.is_empty()
             {
                 return Ok(());
@@ -661,6 +723,7 @@ impl AccessIndex {
             let routing = std::mem::take(&mut state.routing);
             let fingerprint = state.routing_fingerprint.take();
             let tags = std::mem::take(&mut state.tags);
+            let tag_uses = std::mem::take(&mut state.tag_use_ops);
             let manifest_ops = std::mem::take(&mut state.manifest_ops);
             let dirty = std::mem::take(&mut state.dirty);
             let removed = std::mem::take(&mut state.removed);
@@ -668,7 +731,15 @@ impl AccessIndex {
                 .into_iter()
                 .filter_map(|digest| state.entries.get(&digest).map(|entry| (digest, *entry)))
                 .collect();
-            (upserts, removed, routing, fingerprint, tags, manifest_ops)
+            (
+                upserts,
+                removed,
+                routing,
+                fingerprint,
+                tags,
+                tag_uses,
+                manifest_ops,
+            )
         };
 
         let result = (|| -> Result<(), redb::Error> {
@@ -717,6 +788,13 @@ impl AccessIndex {
                         None => tag_table.remove(key.as_str())?,
                     };
                 }
+                let mut tag_use_table = write_txn.open_table(TAG_USE_TABLE)?;
+                for (key, value) in &tag_uses.ops {
+                    match value {
+                        Some(used) => tag_use_table.insert(key.as_str(), *used)?,
+                        None => tag_use_table.remove(key.as_str())?,
+                    };
+                }
                 let mut manifest_table = write_txn.open_table(MANIFEST_TABLE)?;
                 for (digest, value) in &manifest_ops {
                     match value {
@@ -748,6 +826,7 @@ impl AccessIndex {
                 state.routing_fingerprint = fingerprint;
             }
             state.tags.restore(tags);
+            state.tag_use_ops.restore(tag_uses);
             // 書けなかった分を戻す。その間に変更されたものは、新しい状態を優先する。
             for (digest, value) in manifest_ops {
                 state.manifest_ops.entry(digest).or_insert(value);

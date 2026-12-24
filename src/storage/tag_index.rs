@@ -154,6 +154,21 @@ impl TagIndex {
         Ok(removed)
     }
 
+    /// `entries`（リポジトリ参照・タグ）の記録を、1 回の書き込みで削除する。
+    pub(super) async fn remove_all(&self, entries: &[(String, String)]) -> std::io::Result<()> {
+        let names: std::collections::HashSet<String> = entries
+            .iter()
+            .map(|(repository, tag)| Self::ref_name(repository, tag))
+            .collect();
+        let mut index = self.read().await?;
+        index.manifests.retain(|m| {
+            m.annotations
+                .get(REF_NAME_ANNOTATION)
+                .is_none_or(|name| !names.contains(name))
+        });
+        self.write(&index).await
+    }
+
     /// 記録済みのすべてのマニフェストダイジェスト（GC の到達判定の起点）。
     pub async fn all_digests(&self) -> std::io::Result<Vec<String>> {
         Ok(self

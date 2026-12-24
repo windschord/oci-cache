@@ -3036,3 +3036,498 @@ fn files_written_by_redb_4_6_are_read_and_stay_writable() {
     assert!(index.contains(&digest(8)));
     assert!(deny.is_digest_denied(&digest(9)));
 }
+
+// --- REQ-0094: 長く参照されないタグの記録の削除 ---
+
+mod expire {
+    use super::prune::{get, manifest, serve, state, StatusCode};
+    use super::{digest_of, spawn_upstream};
+    use axum::body::Body;
+    use axum::http::Request as HttpRequest;
+    use oci_cache::config::Config;
+    use oci_cache::routing::{RoutingConfig, Upstream};
+    use oci_cache::server::{build_admin_router, build_router_shared, AppState};
+    use oci_cache::storage::{PruneStage, TagIndex};
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tempfile::tempdir;
+    use tower::ServiceExt;
+    use wiremock::MockServer;
+
+    const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+    const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+    const TOKEN: &str = "correct-horse-battery-staple";
+    const REPO: &str = "library/nginx";
+
+    fn days(count: u32) -> Duration {
+        DAY * count
+    }
+
+    /// タグの有効期間は 0 にして、要求のたびに上流へ再検証させる。
+    fn start(upstream: &Upstream, root: &Path) -> (Arc<AppState>, axum::Router) {
+        let state = state(vec![upstream.clone()], root, Some(Duration::ZERO), None);
+        let app = build_router_shared(state.clone());
+        (state, app)
+    }
+
+    fn routing(upstream: &Upstream) -> RoutingConfig {
+        RoutingConfig {
+            upstreams: vec![upstream.clone()],
+            probe_timeout: Duration::from_secs(2),
+            ..Default::default()
+        }
+    }
+
+    async fn upstream_with(tags: &[&str]) -> (Upstream, MockServer) {
+        let (upstream, server) = spawn_upstream("docker.io").await;
+        let contents: Vec<(&str, Vec<u8>)> = tags.iter().map(|tag| (*tag, manifest(tag))).collect();
+        serve(&server, REPO, &contents).await;
+        (upstream, server)
+    }
+
+    /// 上流を一時的な障害にする。
+    async fn take_down(server: &MockServer) {
+        server.reset().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(503))
+            .mount(server)
+            .await;
+    }
+
+    async fn expire(state: &AppState) -> usize {
+        state
+            .layout()
+            .run_housekeeping_once()
+            .await
+            .unwrap()
+            .expired_tags
+    }
+
+    async fn request(app: &axum::Router, method: &str, uri: &str) -> (StatusCode, Vec<u8>) {
+        let request = HttpRequest::builder()
+            .method(method)
+            .uri(uri)
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .header("Content-Type", "application/json")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec();
+        (status, body)
+    }
+
+    async fn post(app: &axum::Router, uri: &str, body: serde_json::Value) -> StatusCode {
+        let request = HttpRequest::builder()
+            .method("POST")
+            .uri(uri)
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .header("Content-Type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        app.clone().oneshot(request).await.unwrap().status()
+    }
+
+    /// `/api/catalog` に載っているタグ（並べ替え済み）。
+    async fn catalog_tags(app: &axum::Router) -> Vec<String> {
+        let (_, body) = request(app, "GET", "/api/catalog").await;
+        let entries: Vec<serde_json::Value> = serde_json::from_slice(&body).unwrap();
+        let mut tags: Vec<String> = entries
+            .iter()
+            .map(|e| e["tag"].as_str().unwrap().to_string())
+            .collect();
+        tags.sort();
+        tags
+    }
+
+    fn stored(state: &AppState, content: &[u8]) -> bool {
+        state
+            .layout()
+            .blob_path(&digest_of(content))
+            .unwrap()
+            .exists()
+    }
+
+    /// 期限を過ぎたタグは一覧から消え、内容はすぐには削除せず、容量による退避の対象に
+    /// なる。退避されるまでは上流に届かなくても stale で返し、退避の後は返せない。
+    #[tokio::test]
+    async fn an_expired_tag_leaves_the_index_and_its_content_becomes_evictable() {
+        let (upstream, server) = upstream_with(&["a", "b"]).await;
+        let root = tempdir().unwrap();
+        let (state, app) = start(&upstream, root.path());
+        assert_eq!(get(&app, REPO, "a").await.0, StatusCode::OK);
+        assert_eq!(get(&app, REPO, "b").await.0, StatusCode::OK);
+        state.layout().age_tags_for_test(days(31));
+        assert_eq!(get(&app, REPO, "b").await.0, StatusCode::OK);
+
+        assert_eq!(expire(&state).await, 1);
+        assert_eq!(catalog_tags(&app).await, ["b"]);
+        assert!(stored(&state, &manifest("a")), "期限切れだけで内容を消した");
+        take_down(&server).await;
+        assert_eq!(get(&app, REPO, "a").await.0, StatusCode::OK, "stale");
+
+        // stale の参照で記録が戻る。もう一度期限切れにして、容量を絞って退避させる。
+        state.layout().age_tags_for_test(days(31));
+        assert_eq!(expire(&state).await, 2);
+        drop((state, app));
+        let state = Arc::new(
+            AppState::new(routing(&upstream), root.path())
+                .with_tag_manifest_ttl(Duration::ZERO)
+                .with_storage_capacity(1),
+        );
+        let app = build_router_shared(state.clone());
+        state.layout().run_maintenance_once().await.unwrap();
+        // 最も新しく参照された 1 件は退避しないので、残りは消える。
+        assert!(
+            !stored(&state, &manifest("a")) || !stored(&state, &manifest("b")),
+            "期限切れのタグの内容が退避されない"
+        );
+        let gone = if stored(&state, &manifest("a")) {
+            "b"
+        } else {
+            "a"
+        };
+        assert_ne!(get(&app, REPO, gone).await.0, StatusCode::OK);
+    }
+
+    /// 期限を過ぎて外れたタグは、次の要求で上流から取得して記録し直す。
+    #[tokio::test]
+    async fn an_expired_tag_works_again_on_the_next_request() {
+        let (upstream, server) = upstream_with(&["a"]).await;
+        let root = tempdir().unwrap();
+        let (state, app) = start(&upstream, root.path());
+        assert_eq!(get(&app, REPO, "a").await.0, StatusCode::OK);
+        state.layout().age_tags_for_test(days(31));
+        assert_eq!(expire(&state).await, 1);
+
+        let before = super::prune::requests_to(&server, &format!("/v2/{REPO}/manifests/a")).await;
+        let (status, body) = get(&app, REPO, "a").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, manifest("a"));
+        assert!(
+            super::prune::requests_to(&server, &format!("/v2/{REPO}/manifests/a")).await > before,
+            "上流に確かめていない"
+        );
+        assert_eq!(catalog_tags(&app).await, ["a"]);
+    }
+
+    /// GET だけでなく HEAD、上流に届かない時の stale 応答も参照に数える。期限内の
+    /// タグは残り、期限を過ぎた分だけが外れる。
+    #[tokio::test]
+    async fn head_and_stale_requests_count_as_references() {
+        let (upstream, server) = upstream_with(&["get", "head", "stale", "idle"]).await;
+        let root = tempdir().unwrap();
+        let (state, app) = start(&upstream, root.path());
+        for tag in ["get", "head", "stale", "idle"] {
+            assert_eq!(get(&app, REPO, tag).await.0, StatusCode::OK);
+        }
+        state.layout().age_tags_for_test(days(29));
+        assert_eq!(expire(&state).await, 0, "期限内のタグを外した");
+
+        assert_eq!(get(&app, REPO, "get").await.0, StatusCode::OK);
+        let head = format!("/v2/{REPO}/manifests/head");
+        assert_eq!(request(&app, "HEAD", &head).await.0, StatusCode::OK);
+        take_down(&server).await;
+        assert_eq!(get(&app, REPO, "stale").await.0, StatusCode::OK);
+        state.layout().age_tags_for_test(days(2));
+
+        assert_eq!(expire(&state).await, 1);
+        assert_eq!(catalog_tags(&app).await, ["get", "head", "stale"]);
+    }
+
+    /// 参照の時刻は再起動後も引き継ぐ。
+    #[tokio::test]
+    async fn tag_reference_times_survive_a_restart() {
+        let (upstream, _server) = upstream_with(&["a"]).await;
+        let root = tempdir().unwrap();
+        {
+            let (state, app) = start(&upstream, root.path());
+            assert_eq!(get(&app, REPO, "a").await.0, StatusCode::OK);
+            state.layout().age_tags_for_test(days(29));
+            state.layout().flush_access().await.unwrap();
+        }
+        let (state, app) = start(&upstream, root.path());
+        assert_eq!(expire(&state).await, 0);
+        state.layout().age_tags_for_test(days(2));
+        assert_eq!(expire(&state).await, 1);
+        assert_eq!(catalog_tags(&app).await, Vec::<String>::new());
+    }
+
+    /// 参照の時刻が無いタグ（以前の版の保存内容や作り直した索引）は、すぐには外さず、
+    /// 無いと分かった時から数える。
+    #[tokio::test]
+    async fn a_tag_without_a_reference_time_is_counted_from_when_it_is_found() {
+        let (upstream, _server) = upstream_with(&["a"]).await;
+        let root = tempdir().unwrap();
+        {
+            let (_state, app) = start(&upstream, root.path());
+            assert_eq!(get(&app, REPO, "a").await.0, StatusCode::OK);
+        }
+        std::fs::remove_file(root.path().join("index.redb")).unwrap();
+        let (state, app) = start(&upstream, root.path());
+        state.backfill_manifest_records().await.unwrap();
+        state.layout().age_tags_for_test(days(400));
+        assert_eq!(expire(&state).await, 0, "記録の無いタグをすぐに外した");
+        state.layout().age_tags_for_test(days(29));
+        assert_eq!(expire(&state).await, 0);
+        state.layout().age_tags_for_test(days(2));
+        assert_eq!(expire(&state).await, 1);
+        assert_eq!(catalog_tags(&app).await, Vec::<String>::new());
+    }
+
+    /// 稼働中に時計が大きく進んでも戻っても、経過時間は変わらない。
+    #[tokio::test]
+    async fn a_clock_jump_does_not_change_the_age_of_tags() {
+        let (upstream, _server) = upstream_with(&["a"]).await;
+        let root = tempdir().unwrap();
+        let (state, app) = start(&upstream, root.path());
+        assert_eq!(get(&app, REPO, "a").await.0, StatusCode::OK);
+        state.layout().age_tags_for_test(days(29));
+
+        state.layout().shift_clock_for_test(400 * DAY_MS);
+        assert_eq!(expire(&state).await, 0, "時計が進んで外した");
+        state.layout().shift_clock_for_test(-800 * DAY_MS);
+        assert_eq!(expire(&state).await, 0);
+        assert_eq!(catalog_tags(&app).await, ["a"]);
+
+        state.layout().age_tags_for_test(days(2));
+        assert_eq!(expire(&state).await, 1, "経過時間が失われた");
+    }
+
+    /// 保存された参照の時刻が現在より後（停止中に時計が戻った）の時は、そこから
+    /// 数え直す。
+    #[tokio::test]
+    async fn a_reference_time_in_the_future_is_counted_again_from_now() {
+        let (upstream, _server) = upstream_with(&["a"]).await;
+        let root = tempdir().unwrap();
+        {
+            let (state, app) = start(&upstream, root.path());
+            state.layout().shift_clock_for_test(100 * DAY_MS);
+            assert_eq!(get(&app, REPO, "a").await.0, StatusCode::OK);
+            state.layout().flush_access().await.unwrap();
+        }
+        let (state, _app) = start(&upstream, root.path());
+        assert_eq!(expire(&state).await, 0);
+        state.layout().age_tags_for_test(days(31));
+        assert_eq!(expire(&state).await, 1, "未来の時刻のまま残った");
+    }
+
+    /// 期限切れと判定してから削除するまでの間に参照されたタグは、記録に残る。
+    #[tokio::test]
+    async fn a_tag_referenced_while_it_is_being_removed_stays_recorded() {
+        let (upstream, _server) = upstream_with(&["a"]).await;
+        let root = tempdir().unwrap();
+        let app_slot: Arc<std::sync::OnceLock<axum::Router>> = Default::default();
+        let pending: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<StatusCode>>>> =
+            Default::default();
+        let (slot, task) = (app_slot.clone(), pending.clone());
+        let hook = super::prune::hook_at(PruneStage::ExpiredTagsJudged, move || {
+            let app = slot.get().unwrap().clone();
+            let task = task.clone();
+            async move {
+                let request = tokio::spawn(async move { get(&app, REPO, "a").await.0 });
+                *task.lock().unwrap() = Some(request);
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        });
+        let state = state(vec![upstream], root.path(), None, Some(hook));
+        let app = build_router_shared(state.clone());
+        app_slot.set(app.clone()).unwrap();
+        assert_eq!(get(&app, REPO, "a").await.0, StatusCode::OK);
+        state.layout().age_tags_for_test(days(31));
+
+        assert_eq!(expire(&state).await, 1);
+        let request = pending.lock().unwrap().take().expect("節目を通っていない");
+        assert_eq!(request.await.unwrap(), StatusCode::OK);
+        assert_eq!(catalog_tags(&app).await, ["a"]);
+    }
+
+    /// 拒否したリポジトリ参照とタグの記録は外さない。解除の後は、そこから数える。
+    #[tokio::test]
+    async fn records_of_denied_tags_and_repositories_are_not_removed() {
+        for (kind, value) in [("tag", "library/nginx:a"), ("repository", REPO)] {
+            let (upstream, _server) = upstream_with(&["a"]).await;
+            let root = tempdir().unwrap();
+            let (state, app) = start(&upstream, root.path());
+            let admin = build_admin_router(state.clone(), TOKEN);
+            assert_eq!(get(&app, REPO, "a").await.0, StatusCode::OK);
+            let entry = serde_json::json!({"kind": kind, "value": value, "reason": "テスト"});
+            assert_eq!(
+                post(&admin, "/admin/api/denylist", entry).await,
+                StatusCode::OK
+            );
+            state.layout().age_tags_for_test(days(400));
+            assert_eq!(expire(&state).await, 0, "{kind}");
+            assert_eq!(catalog_tags(&app).await, ["a"], "{kind}");
+            let by_digest = digest_of(&manifest("a"));
+            assert_eq!(
+                get(&app, "library/other", &by_digest).await.0,
+                StatusCode::FORBIDDEN,
+                "{kind}"
+            );
+
+            let uri = format!("/admin/api/denylist?kind={kind}&value={value}");
+            assert_eq!(
+                request(&admin, "DELETE", &uri).await.0,
+                StatusCode::NO_CONTENT
+            );
+            assert_eq!(expire(&state).await, 0, "解除の直後に外した（{kind}）");
+            state.layout().age_tags_for_test(days(31));
+            assert_eq!(expire(&state).await, 1, "{kind}");
+        }
+    }
+
+    /// 同じ内容を指す別のリポジトリのタグが期限切れになっても、拒否は続く。再起動と
+    /// 索引の作り直しの後も同じ。
+    #[tokio::test]
+    async fn expiry_does_not_lift_a_denial_across_restart_and_rebuild() {
+        let (upstream, server) = upstream_with(&["a"]).await;
+        serve(&server, "library/other", &[("a", manifest("a"))]).await;
+        let root = tempdir().unwrap();
+        let by_digest = digest_of(&manifest("a"));
+        {
+            let (state, app) = start(&upstream, root.path());
+            let admin = build_admin_router(state.clone(), TOKEN);
+            assert_eq!(get(&app, REPO, "a").await.0, StatusCode::OK);
+            assert_eq!(get(&app, "library/other", "a").await.0, StatusCode::OK);
+            let entry =
+                serde_json::json!({"kind": "repository", "value": REPO, "reason": "テスト"});
+            assert_eq!(
+                post(&admin, "/admin/api/denylist", entry).await,
+                StatusCode::OK
+            );
+            state.layout().age_tags_for_test(days(31));
+            assert_eq!(expire(&state).await, 1);
+            state.layout().flush_access().await.unwrap();
+        }
+        for rebuild in [false, true] {
+            if rebuild {
+                std::fs::remove_file(root.path().join("index.redb")).unwrap();
+            }
+            let (state, app) = start(&upstream, root.path());
+            state.repair_storage().await;
+            state.backfill_manifest_records().await.unwrap();
+            state.derive_denials().await.unwrap();
+            for repository in [REPO, "library/other", "library/third"] {
+                assert_eq!(
+                    get(&app, repository, &by_digest).await.0,
+                    StatusCode::FORBIDDEN,
+                    "{repository} rebuild={rebuild}"
+                );
+            }
+            assert_ne!(get(&app, "library/other", "a").await.0, StatusCode::OK);
+        }
+    }
+
+    /// 期限切れで索引から外した後に登録した拒否も、内容が保存されている間は、その
+    /// タグから辿って止める。
+    #[tokio::test]
+    async fn a_denial_registered_after_expiry_still_covers_the_stored_content() {
+        for (kind, value) in [("tag", "library/nginx:a"), ("repository", REPO)] {
+            let (upstream, _server) = upstream_with(&["a"]).await;
+            let root = tempdir().unwrap();
+            let (state, app) = start(&upstream, root.path());
+            let admin = build_admin_router(state.clone(), TOKEN);
+            assert_eq!(get(&app, REPO, "a").await.0, StatusCode::OK);
+            state.layout().age_tags_for_test(days(31));
+            assert_eq!(expire(&state).await, 1);
+
+            let entry = serde_json::json!({"kind": kind, "value": value, "reason": "テスト"});
+            assert_eq!(
+                post(&admin, "/admin/api/denylist", entry).await,
+                StatusCode::OK,
+                "{kind}"
+            );
+            let by_digest = digest_of(&manifest("a"));
+            assert_eq!(
+                get(&app, "library/other", &by_digest).await.0,
+                StatusCode::FORBIDDEN,
+                "{kind}"
+            );
+        }
+    }
+
+    /// 取り直しを待つ内容がある間は、回収と同じく外さない。
+    #[tokio::test]
+    async fn tags_are_not_removed_while_content_is_waiting_for_repair() {
+        let (upstream, _server) = upstream_with(&["a"]).await;
+        let root = tempdir().unwrap();
+        let (state, app) = start(&upstream, root.path());
+        assert_eq!(get(&app, REPO, "a").await.0, StatusCode::OK);
+        state.layout().age_tags_for_test(days(31));
+        let marker = root
+            .path()
+            .join("blobs/sha256")
+            .join(format!("{}.damaged", "1".repeat(64)));
+        std::fs::write(&marker, b"x").unwrap();
+        assert_eq!(expire(&state).await, 0);
+        std::fs::remove_file(marker).unwrap();
+        assert_eq!(expire(&state).await, 1);
+    }
+
+    /// 別の経路で索引に入ったタグも、同じ基準で外す（読めない索引は変えない）。
+    #[tokio::test]
+    async fn an_unreadable_tag_index_is_left_alone() {
+        let (upstream, _server) = upstream_with(&["a"]).await;
+        let root = tempdir().unwrap();
+        let (state, app) = start(&upstream, root.path());
+        assert_eq!(get(&app, REPO, "a").await.0, StatusCode::OK);
+        let broken = root.path().join("upstreams/ghcr.io");
+        std::fs::create_dir_all(&broken).unwrap();
+        std::fs::write(broken.join("index.json"), b"{broken").unwrap();
+        TagIndex::new(root.path().join("upstreams/docker.io"))
+            .put(REPO, "b", &digest_of(&manifest("a")))
+            .await
+            .unwrap();
+        state.layout().age_tags_for_test(days(31));
+        assert_eq!(expire(&state).await, 1, "記録の無い b は数え始め");
+        assert_eq!(
+            std::fs::read(broken.join("index.json")).unwrap(),
+            b"{broken"
+        );
+    }
+
+    /// REQ-0094: 保持期間は既定で 30 日。設定ファイルの値が配備に反映される。
+    #[tokio::test]
+    async fn tag_retention_is_read_from_the_config_file() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let data = dir.path().join("data");
+        let load = |extra: &str| {
+            std::fs::write(
+                &path,
+                format!("[storage]\npath = \"{}\"\n{extra}", data.display()),
+            )
+            .unwrap();
+            Config::load(&path)
+        };
+        assert_eq!(load("").unwrap().tag_retention, days(30));
+        let config = load("tag_retention = \"7d\"\n").unwrap();
+        assert_eq!(config.tag_retention, days(7));
+        assert_eq!(
+            AppState::from_config(&config)
+                .unwrap()
+                .layout()
+                .tag_retention(),
+            days(7)
+        );
+        assert_eq!(
+            load("tag_retention = \"24h\"\n").unwrap().tag_retention,
+            days(1)
+        );
+        assert_eq!(
+            load("tag_retention = \"3650d\"\n").unwrap().tag_retention,
+            days(3650)
+        );
+        for bad in ["0", "0d", "23h", "3651d", "-1d", "d", "30x"] {
+            assert!(
+                load(&format!("tag_retention = \"{bad}\"\n")).is_err(),
+                "{bad}"
+            );
+        }
+    }
+}

@@ -88,7 +88,7 @@ pub struct AppState {
     manifest_cache: ManifestCache,
     layout: Arc<Layout>,
     /// REQ-0093 / 0061 / 0062: 運用者が登録した拒否リスト。
-    deny: DenyIndex,
+    deny: Arc<DenyIndex>,
     stats: CacheStats,
     refresh_gate: RefreshGate,
     prometheus_handle: PrometheusHandle,
@@ -186,6 +186,12 @@ impl AppState {
         let manifest_cache = ManifestCache::new(root.clone(), source).with_persistence(index);
         // REQ-0082: 定期メンテナンスが、保存内容の残っていない記録を整理できるようにする。
         layout.set_record_stores(manifest_cache.tag_state_records(), memo);
+        // REQ-0094: 拒否しているリポジトリ参照・タグの記録は、期限が過ぎても外さない。
+        let deny = Arc::new(deny);
+        let guarded = Arc::clone(&deny);
+        layout.set_tag_guard(Arc::new(move |repository, tag| {
+            guarded.is_repository_denied(repository) || guarded.is_tag_denied(repository, tag)
+        }));
         Ok(Self {
             router,
             upstreams: config,
@@ -217,6 +223,7 @@ impl AppState {
         )?
         .with_tag_manifest_ttl(config.tag_manifest_ttl)
         .with_refresh_cooldown(config.force_refresh_cooldown)
+        .with_tag_retention(config.tag_retention)
         .with_max_manifest_size(config.max_manifest_size);
         if let Some(capacity) = config.storage_capacity {
             state = state.with_storage_capacity(capacity);
@@ -236,6 +243,15 @@ impl AppState {
     /// （作り直すと取得元の認証状態を共有できなくなる）。
     pub fn with_tag_manifest_ttl(mut self, ttl: std::time::Duration) -> Self {
         self.manifest_cache.set_tag_ttl(ttl);
+        self
+    }
+
+    /// REQ-0094: 既定値（30 日）ではなく、運用者が設定した、タグの記録を保持する期間を
+    /// 使う。組み立ての途中で呼ぶこと。
+    pub fn with_tag_retention(mut self, retention: std::time::Duration) -> Self {
+        Arc::get_mut(&mut self.layout)
+            .expect("組み立ての途中で保存領域が共有されている")
+            .set_tag_retention(retention);
         self
     }
 
