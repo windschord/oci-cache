@@ -3931,6 +3931,29 @@ mod expire {
         }
     }
 
+    /// 期限切れの控えは回収の保護に使わない。外した後に直接移ったタグの以前の内容は
+    /// 回収せず、記録し直した後で置き換えた内容は通常どおり回収する。
+    #[tokio::test]
+    async fn collection_after_expiry_follows_the_tags_that_are_recorded() {
+        for recorded_again in [false, true] {
+            let (upstream, server) = upstream_with(&["a"]).await;
+            let root = tempdir().unwrap();
+            let (state, app) = start(&upstream, root.path());
+            assert_eq!(get(&app, REPO, "a").await.0, StatusCode::OK);
+            state.layout().age_tags_for_test(days(31));
+            assert_eq!(expire(&state).await, 1);
+            if recorded_again {
+                assert_eq!(get(&app, REPO, "a").await.0, StatusCode::OK);
+            }
+            server.reset().await;
+            serve(&server, REPO, &[("a", manifest("new"))]).await;
+            assert_eq!(get(&app, REPO, "a").await.1, manifest("new"));
+
+            state.layout().collect_pending_garbage().await.unwrap();
+            assert_eq!(stored(&state, &manifest("a")), !recorded_again);
+        }
+    }
+
     /// REQ-0094: 保持期間は既定で 30 日。設定ファイルの値が配備に反映される。
     #[tokio::test]
     async fn tag_retention_is_read_from_the_config_file() {
