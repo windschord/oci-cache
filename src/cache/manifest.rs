@@ -523,10 +523,12 @@ impl ManifestCache {
                 // 使用量の表示（REQ-0042）は索引の合計を使うので、保存した内容を
                 // 配信しない場合もサイズを記録する。保存したばかりの内容は、最も
                 // 新しい参照として扱う（REQ-0023）。
-                // 印を先に付ける。取り消し（実体が既に無い場合）は印ごと外す。
-                index.record_manifest(digest);
-                if let Ok(path) = self.digest_store.blob_path(digest) {
-                    index.touch_stored(digest, size as u64, &path);
+                // 印と合わせて 1 回で記録し、実体が既に無ければ両方を外す。
+                match self.digest_store.blob_path(digest) {
+                    Ok(path) => {
+                        index.record_stored_manifest(digest, size as u64, &path);
+                    }
+                    Err(_) => index.record_manifest(digest),
                 }
             }
             None => {

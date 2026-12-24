@@ -660,8 +660,13 @@ impl Layout {
 
     /// 手元で読めることを確かめたマニフェストを、保存の記録へ戻す。
     pub(crate) async fn record_restored(&self, digest: &str, size: u64) {
-        self.record_hit(digest, size).await;
-        self.access.record_manifest(digest);
+        match self.blobs.blob_path(digest) {
+            Ok(path) => {
+                self.access.record_stored_manifest(digest, size, &path);
+            }
+            Err(_) => self.record_hit(digest, size).await,
+        }
+        self.request_maintenance_if_over_capacity();
     }
 
     /// 保存先の空きが下限（REQ-0092）以上あるか。調べられない時は `true`。

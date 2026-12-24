@@ -468,6 +468,28 @@ impl AccessIndex {
         true
     }
 
+    /// マニフェストの印（REQ-0088）とサイズの記録を、1 回の操作で付ける。実体が既に
+    /// 無ければ両方を取り消して `false` を返す（[`AccessIndex::touch_stored`]）。
+    ///
+    /// 別々に付けると、間に入った削除が片方だけを外し、実体があるのに印の無い記録が
+    /// 残る。連番を進めるのと同じ排他で付けるので、削除の側の確認の後に保存し直した
+    /// 内容は、印ごと残る。
+    pub(crate) fn record_stored_manifest(&self, digest: &str, size: u64, path: &Path) -> bool {
+        {
+            let mut state = self.lock();
+            if state.manifests.insert(digest.to_string()) {
+                state.manifest_ops.insert(digest.to_string(), Some(1));
+            }
+            let seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
+            state.insert(digest, Entry { size, seq });
+        }
+        if matches!(path.try_exists(), Ok(false)) {
+            self.forget_if_absent(digest, path);
+            return false;
+        }
+        true
+    }
+
     /// 実体（`path`）を消した後に呼び、消している間に作られた記録を取り消す。
     pub(crate) fn forget_if_absent(&self, digest: &str, path: &Path) {
         self.forget_while_absent(digest, || path.try_exists());
@@ -959,7 +981,11 @@ impl AccessIndex {
 
 #[cfg(test)]
 mod tests {
+    /// 重なりを起こすために繰り返す回数。
+    const ROUNDS: usize = 20_000;
+
     use std::io::{Error as IoError, ErrorKind};
+    use std::sync::atomic::Ordering;
 
     use super::{preserve, proves_corruption, AccessIndex, ALIVE_WRITE_INTERVAL_MS};
 
@@ -1032,6 +1058,55 @@ mod tests {
             Ok(false)
         });
         assert_eq!(index.total_size(), 10);
+    }
+
+    /// REQ-0088: 印とサイズの記録は、削除と重なっても、片方だけにはならない。
+    #[test]
+    fn a_manifest_mark_is_never_separated_from_its_record_by_a_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = AccessIndex::open(dir.path().join("index.redb")).unwrap();
+        let path = dir.path().join("content");
+        std::fs::write(&path, b"manifest").unwrap();
+        let finished = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            // 記録がある限り、外し続ける。外れる記録には、必ず印が付いている。
+            let remover = scope.spawn(|| {
+                let mut unmarked = 0;
+                while !finished.load(Ordering::SeqCst) {
+                    if let Some(record) = index.take("sha256:aa") {
+                        unmarked += usize::from(!record.manifest);
+                    }
+                    std::hint::spin_loop();
+                }
+                unmarked
+            });
+            for _ in 0..ROUNDS {
+                index.record_stored_manifest("sha256:aa", 8, &path);
+            }
+            finished.store(true, Ordering::SeqCst);
+            assert_eq!(remover.join().unwrap(), 0, "印の無い記録が残りました");
+        });
+    }
+
+    /// REQ-0088: 削除の側が「無い」と確かめた後に保存し直した内容は、印ごと残る。
+    #[test]
+    fn a_manifest_stored_again_during_removal_keeps_its_mark() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = AccessIndex::open(dir.path().join("index.redb")).unwrap();
+        let path = dir.path().join("content");
+        std::fs::write(&path, b"manifest").unwrap();
+        assert!(index.record_stored_manifest("sha256:aa", 8, &path));
+        let mut stored_again = false;
+        index.forget_while_absent("sha256:aa", || {
+            if stored_again {
+                return Ok(true);
+            }
+            stored_again = true;
+            index.record_stored_manifest("sha256:aa", 8, &path);
+            Ok(false)
+        });
+        assert!(index.is_manifest("sha256:aa"));
+        assert_eq!(index.total_size(), 8);
     }
 
     /// REQ-0105: 作り直すのは、壊れていると言える誤りだけ。

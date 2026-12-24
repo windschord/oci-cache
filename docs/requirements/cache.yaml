@@ -363,6 +363,10 @@ requirements:
         ref: tests/storage.rs::restoring_a_taken_record_keeps_the_manifest_record
       - kind: test
         ref: tests/storage.rs::integrity_restore_keeps_the_manifest_record_when_removal_fails
+      - kind: test
+        ref: src/storage/access_index.rs::a_manifest_mark_is_never_separated_from_its_record_by_a_removal
+      - kind: test
+        ref: src/storage/access_index.rs::a_manifest_stored_again_during_removal_keeps_its_mark
 
   - id: REQ-0091
     title: 上流から同時に取得する blob の数の上限
