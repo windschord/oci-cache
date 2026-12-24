@@ -162,6 +162,8 @@ pub struct Config {
     pub upstream_timeouts: UpstreamTimeouts,
     /// 秘密を書いた設定ファイルを、所有者とグループ以外も読める（起動時に警告する）。
     pub secrets_exposed: bool,
+    /// TLS の秘密鍵のファイルを、所有者とグループ以外も読める（同じく警告する）。
+    pub tls_key_exposed: bool,
 }
 
 impl Config {
@@ -245,6 +247,7 @@ impl Config {
 
         Ok(Self {
             secrets_exposed: readable_by_others(path) && file_has_secrets(path),
+            tls_key_exposed: tls.as_ref().is_some_and(|(_, key)| readable_by_others(key)),
             listen: raw.server.listen.clone(),
             tls,
             routing: raw.routing_config()?,

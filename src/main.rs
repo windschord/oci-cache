@@ -76,6 +76,12 @@ async fn main() -> ExitCode {
         );
     }
 
+    if config.tls_key_exposed {
+        tracing::warn!(
+            "TLS の秘密鍵のファイルを、他の利用者も読めます。権限を 0600 か 0640 にしてください"
+        );
+    }
+
     match run(config).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {

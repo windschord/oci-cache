@@ -1641,4 +1641,17 @@ fn config_with_secrets_readable_by_others_is_reported() {
     assert!(exposed(auth, 0o604));
     assert!(!exposed(token, 0o640));
     assert!(!exposed("[cache]\n", 0o644));
+
+    // TLS の秘密鍵も同じ基準で知らせる（証明書は公開の情報なので見ない）
+    let key = dir.path().join("key.pem");
+    let body = format!(
+        "[server]\ntls_cert = \"cert.pem\"\ntls_key = \"{}\"\n",
+        key.display()
+    );
+    std::fs::write(&key, "key").unwrap();
+    for (mode, expected) in [(0o644, true), (0o640, false)] {
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(mode)).unwrap();
+        let config = Config::load(&write_config(dir.path(), &body)).unwrap();
+        assert_eq!(config.tls_key_exposed, expected, "{mode:o}");
+    }
 }
