@@ -128,7 +128,7 @@ python3 scripts/reqctl.py stats               # 件数サマリ
 
 PR では `.github/workflows/req-lint.yml` が同じ検査（`validate --strict` と `generated/` の再生成漏れ）を実行する。
 
-現状: 要求 101 件（active 95 / superseded 6）、ストーリー 10 件、用語 19 件。
+現状: 要求 103 件（active 97 / superseded 6）、ストーリー 10 件、用語 19 件。
 
 ### 配信の即時停止（拒否リスト）
 
