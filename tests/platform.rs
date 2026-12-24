@@ -197,6 +197,81 @@ fn version_flag_prints_package_version() {
     );
 }
 
+/// 設定の誤りの表示は、場所と項目と種類だけで、該当の行や値を含まない（トークンや
+/// パスワードでありうる）。
+#[test]
+fn config_load_errors_do_not_print_values() {
+    // 値には、どの表示にも現れないはずの印を含める
+    let auth = "[upstreams.\"docker.io\".auth]\nusername = \"u\"\n";
+    let cases: [(String, &[(&str, &str)], &str); 8] = [
+        (
+            "[storage]\nfoo = 7777300000000000001\n".to_string(),
+            &[],
+            "項目 storage.foo: 知らない項目",
+        ),
+        (
+            "[admin]\ntoken = \"zqsecret0123456789\n".to_string(),
+            &[],
+            "line 2, column",
+        ),
+        (
+            "[admin]\ntoken = 7777300000000000001\n".to_string(),
+            &[],
+            "項目 admin.token: 型の誤り",
+        ),
+        (
+            format!("{auth}password = \"zqsecret0123456789\n"),
+            &[],
+            "line 3, column",
+        ),
+        (
+            format!("{auth}password = 7777300000000000001\n"),
+            &[],
+            "password: 型の誤り",
+        ),
+        (
+            "[upstreams.\"docker.io\"]\nauth = \"zqsecret0123456789\"\n".to_string(),
+            &[],
+            "auth: 型の誤り",
+        ),
+        (
+            String::new(),
+            &[("OCI_CACHE_ADMIN__TOKEN", "7777300000000000001")],
+            "項目 admin.token: 型の誤り",
+        ),
+        (
+            String::new(),
+            &[(
+                "OCI_CACHE_UPSTREAMS",
+                "{ghcr={auth={username=\"u\",password=7777300000000000001}}}",
+            )],
+            "password: 型の誤り",
+        ),
+    ];
+    for (body, envs, expected) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        std::fs::write(&config, &body).unwrap();
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_oci-cache"))
+            .arg("--config")
+            .arg(&config)
+            .envs(envs.iter().copied())
+            .current_dir(dir.path())
+            .output()
+            .expect("実行ファイルを起動できること");
+        let printed = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!output.status.success(), "{printed}");
+        assert!(printed.contains(expected), "{expected}: {printed}");
+        for secret in ["zqsecret", "77773"] {
+            assert!(!printed.contains(secret), "値が出ている: {printed}");
+        }
+    }
+}
+
 /// 短縮形 `-V` も `--version` と同じ表示になる（REQ-0053）。
 #[test]
 fn short_version_flag_prints_package_version() {

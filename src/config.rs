@@ -21,16 +21,12 @@ use crate::server::ListenerLimits;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
-    #[error("設定ファイル '{path}' を読み込めません{}", load_hint(source))]
+    #[error("設定ファイル '{path}' を読み込めません{hint}")]
     Load {
         path: PathBuf,
-        // `figment::Error` は内部に複数の提供元分のエラーを蓄えられる構造
-        // で、`ConfigError` 自体のサイズを不必要に膨らませる（clippy
-        // `result_large_err`）。この enum は `Result` の戻り値として頻繁に
-        // 運ばれるため、ここだけ Box で包んで他の変種のサイズに影響しない
-        // ようにする。
+        hint: &'static str,
         #[source]
-        source: Box<figment::Error>,
+        source: LoadCause,
     },
     #[error(
         "上流レジストリ '{0}' には対応していません（docker.io / ghcr.io / quay.io のいずれかを指定してください、REQ-0008）"
@@ -54,6 +50,73 @@ pub enum ConfigError {
     InvalidNegativeCacheEntries(i64),
     #[error("[admin] ipv6_prefix は {MIN_IPV6_PREFIX} 以上 {MAX_IPV6_PREFIX} 以下の整数にしてください（指定: {0}。REQ-0083 / 0084）")]
     InvalidIpv6Prefix(i64),
+}
+
+/// 設定の読み込みの誤りの内容。`figment::Error` は、表示にも内部にも、該当する行や
+/// 値（トークンやパスワードでありうる）を持つ。そのため保持せず、場所・項目・種類
+/// だけを組み立てて持つ。
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct LoadCause(String);
+
+impl From<figment::Error> for LoadCause {
+    fn from(err: figment::Error) -> Self {
+        let lines: Vec<String> = err.into_iter().map(describe_load_error).collect();
+        Self(lines.join(" / "))
+    }
+}
+
+/// 項目名を末尾に足す。`figment` の経路が既にその名前で終わる時は足さない。
+fn push_key(keys: &mut Vec<String>, name: &str) {
+    if keys.last().map(String::as_str) != Some(name) {
+        keys.push(name.to_string());
+    }
+}
+
+/// 1件の誤りを、値を含めずに説明する。
+fn describe_load_error(err: figment::Error) -> String {
+    use figment::error::Kind;
+
+    let mut keys = err.path.clone();
+    let kind = match &err.kind {
+        // 書式の誤りの文は該当の行を引用するので、先頭の行の位置だけを使う
+        Kind::Message(message) => match message
+            .lines()
+            .next()
+            .and_then(|line| line.strip_prefix("TOML parse error at "))
+        {
+            Some(position) => format!("TOML の書式の誤り（{position}）"),
+            None => "値の誤り".to_string(),
+        },
+        Kind::InvalidType(_, expected) => format!("型の誤り（必要な型: {expected}）"),
+        Kind::InvalidValue(_, expected) => format!("値の誤り（必要な値: {expected}）"),
+        Kind::InvalidLength(_, expected) => format!("要素の数の誤り（必要な数: {expected}）"),
+        Kind::UnknownVariant(_, expected) => {
+            format!("選べない値（選べる値: {}）", expected.join(", "))
+        }
+        Kind::UnknownField(name, _) => {
+            push_key(&mut keys, name);
+            "知らない項目".to_string()
+        }
+        Kind::MissingField(name) => {
+            push_key(&mut keys, name);
+            "項目が無い".to_string()
+        }
+        Kind::DuplicateField(name) => {
+            push_key(&mut keys, name);
+            "項目の重複".to_string()
+        }
+        Kind::ISizeOutOfRange(_) | Kind::USizeOutOfRange(_) => "整数が範囲外".to_string(),
+        Kind::Unsupported(_) | Kind::UnsupportedKey(..) => "扱えない型".to_string(),
+    };
+    let mut text = kind;
+    if !keys.is_empty() {
+        text = format!("項目 {}: {text}", keys.join("."));
+    }
+    if let Some(metadata) = &err.metadata {
+        text = format!("{text}（指定元: {}）", metadata.name);
+    }
+    text
 }
 
 /// 読み込みの失敗が「文字列のはずの値が数値だった」なら、時間の単位を省いた
@@ -185,7 +248,8 @@ impl Config {
             .extract()
             .map_err(|source| ConfigError::Load {
                 path: path.to_path_buf(),
-                source: Box::new(source),
+                hint: load_hint(&source),
+                source: source.into(),
             })?;
 
         let tls = match (&raw.server.tls_cert, &raw.server.tls_key) {
