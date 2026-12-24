@@ -501,8 +501,15 @@ pub(crate) async fn derive_denials(state: &Arc<AppState>) -> Derivation {
     if !unreadable_records.is_empty() {
         state.repairs.set_unreadable_records(read, true);
     }
+    // 読めるようになった後に、また読めなくなったら改めて知らせる。
+    if unreadable_records.is_empty() {
+        state.repairs.forget_reports_under(RECORD_REPORT);
+    }
     for record in &unreadable_records {
-        if state.repairs.first_time(record.label()) {
+        if state
+            .repairs
+            .first_time(format!("{RECORD_REPORT}{}", record.label()))
+        {
             tracing::error!(record = %record.label(), error = %record.error, "タグの記録を読めません。拒否した内容は、別の名前での取得を止め切れていない可能性があります");
         }
     }
@@ -843,6 +850,9 @@ fn deferred(state: &AppState) -> HashSet<String> {
         .map(|(digest, _)| digest.clone())
         .collect()
 }
+
+/// 読めないタグの記録を知らせた印の接頭辞。
+const RECORD_REPORT: &str = "record:";
 
 /// 読めなかったタグの記録が読めるようになっていれば、起動時の検査をやり直す。
 /// 使えない記録がまだあれば `false`。
@@ -1429,6 +1439,28 @@ mod tests {
             BTreeMap::from([(digest.clone(), vec![source("b"), source("c")])]),
         );
         assert_eq!(targets[&digest], ["a", "b", "c"].map(source));
+    }
+
+    /// REQ-0100: 読めないタグの記録は、直った後にまた起きれば改めて知らせる。
+    #[tokio::test]
+    async fn a_record_that_becomes_unreadable_again_is_reported_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::new(Default::default(), dir.path()));
+        state
+            .deny()
+            .add_repository("library/a", &[], &[], false, "")
+            .unwrap();
+        let upstream = dir.path().join("upstreams/docker.io");
+        std::fs::create_dir_all(&upstream).unwrap();
+        let record = upstream.join("index.json");
+        let key = format!("{RECORD_REPORT}上流 docker.io のタグの記録");
+
+        std::os::unix::fs::symlink(&record, &record).unwrap();
+        derive_denials(&state).await;
+        assert!(!state.repairs.first_time(key.clone()));
+        std::fs::remove_file(&record).unwrap();
+        derive_denials(&state).await;
+        assert!(state.repairs.first_time(key));
     }
 
     /// REQ-0101: 取り直した後の最後の導出が成功したら、次の失敗は改めて知らせる。

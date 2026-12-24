@@ -1374,15 +1374,20 @@ impl Layout {
         for upstream_id in self.list_upstream_ids().await? {
             match self.expired_roots(&upstream_id).await {
                 // 不完全な記録でも、ある分は記録し直す（回収は止めない）。
-                Ok((expired, _)) => roots.extend(
-                    expired
-                        .into_iter()
-                        .map(|(_, root)| root.digest)
-                        .filter(|digest| !digest.is_empty()),
-                ),
+                Ok((expired, _)) => {
+                    self.clear_index_report(&upstream_id, "expired-backfill");
+                    roots.extend(
+                        expired
+                            .into_iter()
+                            .map(|(_, root)| root.digest)
+                            .filter(|digest| !digest.is_empty()),
+                    );
+                }
                 Err(err) => {
                     complete = false;
-                    tracing::warn!(upstream = %upstream_id, %err, "期限切れのタグの記録を読めません");
+                    if self.first_index_report(&upstream_id, "expired-backfill") {
+                        tracing::warn!(upstream = %upstream_id, %err, "期限切れのタグの記録を読めません");
+                    }
                 }
             }
         }

@@ -41,11 +41,12 @@ pub const DEFAULT_TAG_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 6
 const CLOCK_JUMP_TOLERANCE_MS: u64 = 60 * 60 * 1000;
 
 /// 期限切れの記録の状態の知らせ（同じ状態は、戻るまで繰り返さない）。
-pub(super) const EXPIRED_REPORTS: [&str; 4] = [
+pub(super) const EXPIRED_REPORTS: [&str; 5] = [
     "expired-broken",
     "expired-write",
     "expired-unreadable",
     "expired-incomplete",
+    "expired-backfill",
 ];
 
 /// これより短い停止は、数え方を直さない。
