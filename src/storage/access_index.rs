@@ -454,24 +454,35 @@ impl AccessIndex {
     }
 
     /// 保存内容の `digest` を参照済みとして記録し、実体（`path`）が既に無ければ記録を
-    /// 取り消す（実体の無い記録は、使用量を実際より大きくする）。
+    /// 取り消して `false` を返す（実体の無い記録は、使用量を実際より大きくする）。
+    /// 有無を確かめられない（I/O の誤り）時は、あるとみなして記録を残す。
     ///
     /// 削除の側は実体を消した後に [`AccessIndex::forget_if_absent`] を呼ぶ。記録して
     /// から確かめ、消してから確かめるので、どちらが先でも記録は残らず、排他は要らない。
-    /// 確かめた後に別の処理が記録し直したものは、連番が変わるので取り消さない。
-    pub(crate) fn touch_stored(&self, digest: &str, size: u64, path: &Path) {
-        let seq = self.touch(digest, size);
+    pub(crate) fn touch_stored(&self, digest: &str, size: u64, path: &Path) -> bool {
+        self.touch(digest, size);
         if matches!(path.try_exists(), Ok(false)) {
-            self.remove_if_unchanged(digest, seq);
+            self.forget_if_absent(digest, path);
+            return false;
         }
+        true
     }
 
     /// 実体（`path`）を消した後に呼び、消している間に作られた記録を取り消す。
     pub(crate) fn forget_if_absent(&self, digest: &str, path: &Path) {
-        let seq = self.lock().entries.get(digest).map(|entry| entry.seq);
-        if let Some(seq) = seq {
-            if matches!(path.try_exists(), Ok(false)) {
-                self.remove_if_unchanged(digest, seq);
+        self.forget_while_absent(digest, || path.try_exists());
+    }
+
+    /// 連番を読んでから実体を確かめ、無ければ、連番が同じ間に取り消す。連番が
+    /// 変わっていたら読み直す。保存し直された内容は、連番を読んだ後の確認で「ある」に
+    /// なるので、記録が残る。繰り返すのは確認と取り消しの間に参照が入った時だけで、
+    /// 実体の無い内容への参照は、消える前に開いた処理の分しか無いので終わる。
+    fn forget_while_absent(&self, digest: &str, mut exists: impl FnMut() -> std::io::Result<bool>) {
+        loop {
+            let seq = self.lock().entries.get(digest).map(|entry| entry.seq);
+            let Some(seq) = seq else { return };
+            if !matches!(exists(), Ok(false)) || self.remove_if_unchanged(digest, seq) {
+                return;
             }
         }
     }
@@ -493,11 +504,14 @@ impl AccessIndex {
 
     /// 記録が無い `digest` を、最も古い参照として登録する（起動時に実体から
     /// 索引を再構成する時に使う）。記録があれば何もしない。
-    pub fn register_untracked(&self, digest: &str, size: u64) {
+    /// 登録したかを返す。
+    pub fn register_untracked(&self, digest: &str, size: u64) -> bool {
         let mut state = self.lock();
-        if !state.entries.contains_key(digest) {
+        let new = !state.entries.contains_key(digest);
+        if new {
             state.insert(digest, Entry { size, seq: 0 });
         }
+        new
     }
 
     /// 記録が無い `digest` を、元の連番のまま登録し直す。退避で消せなかった候補を、
@@ -982,6 +996,42 @@ mod tests {
             Some(start + 2 * ALIVE_WRITE_INTERVAL_MS + 5),
             "通常の停止では書く"
         );
+    }
+
+    /// REQ-0042: 取り消す間に参照されても、実体の無い記録は残らない。
+    #[test]
+    fn a_reference_during_removal_does_not_keep_a_record_without_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = AccessIndex::open(dir.path().join("index.redb")).unwrap();
+        index.touch("sha256:aa", 10);
+        let mut referenced = false;
+        index.forget_while_absent("sha256:aa", || {
+            if !referenced {
+                referenced = index.touch_known("sha256:aa");
+            }
+            Ok(false)
+        });
+        assert!(referenced);
+        assert_eq!(index.total_size(), 0);
+    }
+
+    /// REQ-0042: 取り消す間に保存し直された内容の記録は残る。
+    #[test]
+    fn a_record_of_content_stored_again_during_removal_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = AccessIndex::open(dir.path().join("index.redb")).unwrap();
+        index.touch("sha256:aa", 10);
+        let mut stored_again = false;
+        index.forget_while_absent("sha256:aa", || {
+            if stored_again {
+                return Ok(true);
+            }
+            // 「無い」と確かめた直後に、保存と記録が入る。
+            stored_again = true;
+            index.touch("sha256:aa", 10);
+            Ok(false)
+        });
+        assert_eq!(index.total_size(), 10);
     }
 
     /// REQ-0105: 作り直すのは、壊れていると言える誤りだけ。

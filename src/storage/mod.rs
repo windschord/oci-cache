@@ -319,7 +319,14 @@ impl Layout {
                 .await
                 .map_err(BlobFetchError::Io)?
                 .len();
-            self.access.touch(digest, size);
+            // 大きさを調べた後に消えた内容は記録しない。呼び出し側は、大きさを
+            // 調べる前に消えた時と同じく取り直す。
+            if !self
+                .access
+                .touch_stored(digest, size, &self.blobs.blob_path(digest)?)
+            {
+                return Err(BlobFetchError::Io(std::io::ErrorKind::NotFound.into()));
+            }
         }
         self.request_maintenance_if_over_capacity();
         Ok(())
@@ -627,7 +634,12 @@ impl Layout {
             }
         }
         for (digest, size) in &on_disk {
-            self.access.register_untracked(digest, *size);
+            // 一覧を作った後に消えたものは、記録に残さない。
+            if self.access.register_untracked(digest, *size) {
+                if let Ok(path) = self.blobs.blob_path(digest) {
+                    self.access.forget_if_absent(digest, &path);
+                }
+            }
         }
         Ok(())
     }
@@ -1850,6 +1862,25 @@ mod removal_tests {
 
         layout.unlink_blob(&digest).await.unwrap();
 
+        assert_eq!(layout.stored_bytes(), 0);
+    }
+
+    /// REQ-0042: 大きさを調べた後に消えた内容は、記録せず取り直しに回す。
+    #[tokio::test]
+    async fn content_removed_after_it_is_measured_is_not_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = super::Layout::new(dir.path(), None).unwrap();
+        let digest = format!("sha256:{}", "a".repeat(64));
+        // 大きさは調べられたが、記録する時には保存先に無い状態。
+        let measured = dir.path().join("measured");
+        std::fs::write(&measured, b"x").unwrap();
+
+        let result = layout.record_access(&digest, &measured).await;
+
+        assert!(matches!(
+            result,
+            Err(super::BlobFetchError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound
+        ));
         assert_eq!(layout.stored_bytes(), 0);
     }
 }
