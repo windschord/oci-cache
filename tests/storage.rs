@@ -3914,6 +3914,23 @@ mod expire {
         assert!(stored(&state, &manifest("a")));
     }
 
+    /// 時刻が変わった後の参照は、その後の補正でずらさない。
+    #[tokio::test]
+    async fn a_reference_made_after_a_clock_change_keeps_its_time() {
+        for jump in [-40 * DAY_MS, 40 * DAY_MS] {
+            let (upstream, _server) = upstream_with(&["a"]).await;
+            let root = tempdir().unwrap();
+            let (state, app) = start(&upstream, root.path());
+            assert_eq!(get(&app, REPO, "a").await.0, StatusCode::OK);
+            // 次の定期の書き出しより前に、時刻が変わって参照が来る。
+            state.layout().shift_clock_for_test(jump);
+            assert_eq!(get(&app, REPO, "a").await.0, StatusCode::OK);
+            state.layout().flush_access().await.unwrap();
+            assert_eq!(expire(&state).await, 0, "{jump}");
+            assert_eq!(catalog_tags(&app).await, ["a"], "{jump}");
+        }
+    }
+
     /// REQ-0094: 保持期間は既定で 30 日。設定ファイルの値が配備に反映される。
     #[tokio::test]
     async fn tag_retention_is_read_from_the_config_file() {

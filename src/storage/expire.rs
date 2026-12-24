@@ -80,19 +80,32 @@ impl Layout {
     }
 
     /// タグが参照されたことを記録する。呼び出し側はタグ索引の排他を持つこと。
+    ///
+    /// 時刻の変化を先に反映してから、同じ排他の中で記録する。記録した時刻は、後の
+    /// 補正でずらさない（REQ-0094）。
     pub(super) fn record_tag_use(&self, upstream_id: &str, repository: &str, tag: &str) {
+        let mut anchor = self.lock_clock_anchor();
+        let now = self.correct_locked(&mut anchor);
         self.access
-            .record_tag_use(tag_key(upstream_id, repository, tag), self.wall_now_ms());
+            .record_tag_use(tag_key(upstream_id, repository, tag), now);
     }
 
     /// 稼働中に壁時計が飛んだ（時刻合わせなど）時は、記録した参照時刻を同じだけ
     /// ずらし、経過時間を保つ。停止中の飛びは、停止していた時間と区別できないので
     /// 扱わない。
     pub(super) fn correct_clock_jump(&self) {
-        let mut anchor = self
-            .clock_anchor
+        let mut anchor = self.lock_clock_anchor();
+        self.correct_locked(&mut anchor);
+    }
+
+    fn lock_clock_anchor(&self) -> std::sync::MutexGuard<'_, (u64, Instant)> {
+        self.clock_anchor
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// 基準からの飛びを打ち消し、基準を進めて、現在時刻を返す。
+    fn correct_locked(&self, anchor: &mut (u64, Instant)) -> u64 {
         let (now, monotonic) = (self.wall_now_ms(), Instant::now());
         let elapsed = monotonic.saturating_duration_since(anchor.1).as_millis();
         let expected = anchor
@@ -109,6 +122,7 @@ impl Layout {
         }
         // 基準は、ずれを打ち消した時だけでなく毎回進める（時刻の微調整を積み上げない）。
         *anchor = (now, monotonic);
+        now
     }
 
     /// 起動の時に、停止していた分（停止中の時刻の変更を含む）だけ参照の時刻を

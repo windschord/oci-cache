@@ -542,6 +542,8 @@ requirements:
         ref: tests/storage.rs::a_broken_record_of_expired_tags_is_rebuilt
       - kind: test
         ref: src/storage/access_index.rs::the_last_alive_time_does_not_cause_frequent_writes
+      - kind: server-test
+        ref: tests/storage.rs::a_reference_made_after_a_clock_change_keeps_its_time
 
   - id: REQ-0092
     title: 保存領域の空き容量の下限と中継のみの応答
