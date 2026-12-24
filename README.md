@@ -167,6 +167,7 @@ PR では `.github/workflows/req-lint.yml` が同じ検査（`validate --strict`
 |---|---|---|
 | タグ参照マニフェストの有効期間 | 30分 | REQ-0015 |
 | ネガティブキャッシュの有効期間 | 30分 | REQ-0005 |
+| ネガティブキャッシュの件数の上限（`[routing] negative_cache_max_entries`） | 10,000 件 | REQ-0095 |
 | 保存領域の上限 | ファイルシステム全容量の 50% | REQ-0026 |
 | 参照されないタグを記録に残す期間 | 30日（`[storage] tag_retention`） | REQ-0094 |
 | 常駐メモリの上限 | 設けない（OS / コンテナに委ねる） | REQ-0055 |

@@ -13,7 +13,7 @@ use figment::Figment;
 use serde::Deserialize;
 
 use crate::registry_auth::UpstreamTimeouts;
-use crate::routing::{RoutingConfig, UpstreamCredentials};
+use crate::routing::{RoutingConfig, UpstreamCredentials, DEFAULT_NEGATIVE_CACHE_MAX_ENTRIES};
 use crate::server::admin_guard::{
     Cidr, InvalidCidr, DEFAULT_IPV6_PREFIX, MAX_IPV6_PREFIX, MIN_IPV6_PREFIX,
 };
@@ -50,6 +50,8 @@ pub enum ConfigError {
     InvalidAllowedSource(InvalidCidr),
     #[error("'{key}' は 1 以上 {MAX_CONNECTIONS_LIMIT} 以下の整数にしてください（指定: {value}。REQ-0089 / 0097）")]
     InvalidMaxConnections { key: &'static str, value: i64 },
+    #[error("[routing] negative_cache_max_entries は 1 以上 {MAX_NEGATIVE_CACHE_ENTRIES} 以下の整数にしてください（指定: {0}。REQ-0095）")]
+    InvalidNegativeCacheEntries(i64),
     #[error("[admin] ipv6_prefix は {MIN_IPV6_PREFIX} 以上 {MAX_IPV6_PREFIX} 以下の整数にしてください（指定: {0}。REQ-0083 / 0084）")]
     InvalidIpv6Prefix(i64),
 }
@@ -87,6 +89,9 @@ pub const DEFAULT_IO_STALL_TIMEOUT_SECS: u64 = 60;
 /// 範囲に収めるのと、桁を間違えた設定（実質無制限）を弾くための上限。
 pub const MAX_CONNECTIONS_LIMIT: i64 = 1_000_000;
 
+/// REQ-0095: ネガティブキャッシュの件数の上限として指定できる最大値。
+pub const MAX_NEGATIVE_CACHE_ENTRIES: i64 = 1_000_000;
+
 /// REQ-0066: 管理用待ち受けの既定の宛先（ループバック）。
 pub const DEFAULT_ADMIN_LISTEN: &str = "127.0.0.1:5001";
 
@@ -112,6 +117,8 @@ pub struct Config {
     /// `Some((cert, key))` なら TLS で待ち受ける（REQ-0054）。
     pub tls: Option<(PathBuf, PathBuf)>,
     pub routing: RoutingConfig,
+    /// REQ-0095: ネガティブキャッシュに保持する件数の上限（既定 10,000）。
+    pub negative_cache_max_entries: usize,
     /// REQ-0018: タグ参照マニフェストの有効期間（既定は REQ-0015 の 30 分）。
     pub tag_manifest_ttl: Duration,
     /// REQ-0087: 上流から受け取るマニフェストの大きさの上限（バイト。既定 4 MiB）。
@@ -217,6 +224,12 @@ impl Config {
             listen: raw.server.listen.clone(),
             tls,
             routing: raw.routing_config()?,
+            negative_cache_max_entries: usize::try_from(raw.routing.negative_cache_max_entries)
+                .ok()
+                .filter(|n| (1..=MAX_NEGATIVE_CACHE_ENTRIES as usize).contains(n))
+                .ok_or(ConfigError::InvalidNegativeCacheEntries(
+                    raw.routing.negative_cache_max_entries,
+                ))?,
             tag_manifest_ttl: parse_duration(
                 "cache.tag_manifest_ttl",
                 &raw.cache.tag_manifest_ttl,
@@ -323,6 +336,8 @@ struct RawRouting {
     upstreams: Vec<String>,
     probe_timeout: String,
     negative_cache_ttl: String,
+    /// REQ-0095。
+    negative_cache_max_entries: i64,
 }
 
 impl Default for RawRouting {
@@ -336,6 +351,7 @@ impl Default for RawRouting {
             ],
             probe_timeout: "5s".to_string(),
             negative_cache_ttl: "30m".to_string(),
+            negative_cache_max_entries: DEFAULT_NEGATIVE_CACHE_MAX_ENTRIES as i64,
         }
     }
 }

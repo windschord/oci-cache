@@ -1,7 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
 use crate::storage::{AccessIndex, RouteRecords};
+
+/// REQ-0095: ネガティブキャッシュに保持する件数の既定の上限。
+pub const DEFAULT_NEGATIVE_CACHE_MAX_ENTRIES: usize = 10_000;
 
 /// リポジトリ参照と、その参照を解決した上流レジストリの対応の記録。
 ///
@@ -52,13 +55,74 @@ struct Recorded {
     version: u64,
 }
 
+/// 不存在の記録（REQ-0004）。件数を `limit` 以下に保ち、超える時は記録の古いものから
+/// 捨てる（REQ-0095）。順序は記録の連番で引くので、上限に達していても、追加と削除は
+/// 件数の対数の時間で済む。
+struct NegativeCache {
+    limit: usize,
+    next: u64,
+    /// リポジトリ参照 → 有効期限と連番。
+    entries: HashMap<String, (tokio::time::Instant, u64)>,
+    /// 連番 → リポジトリ参照（`entries` と同じ件数）。
+    order: BTreeMap<u64, String>,
+}
+
+impl Default for NegativeCache {
+    fn default() -> Self {
+        Self {
+            limit: DEFAULT_NEGATIVE_CACHE_MAX_ENTRIES,
+            next: 0,
+            entries: HashMap::new(),
+            order: BTreeMap::new(),
+        }
+    }
+}
+
+impl NegativeCache {
+    fn insert(&mut self, repository: String, expires_at: tokio::time::Instant) {
+        let seq = self.next;
+        self.next += 1;
+        if let Some((_, old)) = self.entries.insert(repository.clone(), (expires_at, seq)) {
+            self.order.remove(&old);
+        }
+        self.order.insert(seq, repository);
+        self.trim();
+    }
+
+    fn trim(&mut self) {
+        while self.entries.len() > self.limit {
+            let Some((_, oldest)) = self.order.pop_first() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+    }
+
+    fn contains(&mut self, repository: &str, now: tokio::time::Instant) -> bool {
+        match self.entries.get(repository) {
+            Some((expires_at, _)) if *expires_at > now => true,
+            Some(&(_, seq)) => {
+                self.entries.remove(repository);
+                self.order.remove(&seq);
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+}
+
 #[derive(Default)]
 struct Inner {
     entries: HashMap<String, Recorded>,
     /// 記録の版を採る連番。設定順序の変更で記録を消しても戻さない（消した記録と
     /// 同じ版が、後から記録し直した別の記録に付かないように）。
     next_version: u64,
-    negative_entries: HashMap<String, tokio::time::Instant>,
+    negative: NegativeCache,
     order_fingerprint: Option<String>,
     generation: u64,
 }
@@ -104,6 +168,15 @@ impl InMemoryRoutingMemo {
             inner: Mutex::new(inner),
             persist: Some(index),
         }
+    }
+}
+
+impl InMemoryRoutingMemo {
+    /// REQ-0095: ネガティブキャッシュの件数の上限を変える。
+    pub fn set_negative_limit(&self, limit: usize) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.negative.limit = limit;
+        inner.negative.trim();
     }
 }
 
@@ -184,7 +257,7 @@ impl RoutingMemoStore for InMemoryRoutingMemo {
             // 成り立つとは限らない。ここで消さないと、設定変更後に新しい
             // 上流を追加しても、既に不存在として記録済みのリポジトリは
             // 有効期限（既定30分）が切れるまで再探索されない
-            inner.negative_entries.clear();
+            inner.negative.clear();
             inner.generation += 1;
             inner.order_fingerprint = Some(fingerprint.to_string());
             if let Some(index) = &self.persist {
@@ -204,21 +277,15 @@ impl RoutingMemoStore for InMemoryRoutingMemo {
             // 古い世代からの書き込みは無視する（`put` と同じレース対策）
             return;
         }
-        inner
-            .negative_entries
-            .insert(repository.to_string(), expires_at);
+        inner.negative.insert(repository.to_string(), expires_at);
     }
 
     fn is_negative_cached(&self, repository: &str, now: tokio::time::Instant) -> bool {
-        let mut inner = self.inner.lock().unwrap();
-        match inner.negative_entries.get(repository) {
-            Some(expires_at) if *expires_at > now => true,
-            Some(_) => {
-                inner.negative_entries.remove(repository);
-                false
-            }
-            None => false,
-        }
+        self.inner
+            .lock()
+            .unwrap()
+            .negative
+            .contains(repository, now)
     }
 }
 
@@ -246,5 +313,34 @@ impl<T: RoutingMemoStore + ?Sized> RoutingMemoStore for Arc<T> {
 
     fn is_negative_cached(&self, repository: &str, now: tokio::time::Instant) -> bool {
         (**self).is_negative_cached(repository, now)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::time::Instant;
+
+    /// REQ-0095: 上限に達した後も、記録と順序の索引はどちらも増えない。
+    /// 記録し直したものは新しい扱いになり、期限切れの破棄は両方から消える。
+    #[tokio::test]
+    async fn negative_records_stay_within_the_limit() {
+        let mut cache = NegativeCache::default();
+        cache.limit = 3;
+        let later = Instant::now() + Duration::from_secs(60);
+        for i in 0..100 {
+            cache.insert(format!("repo{i}"), later);
+        }
+        assert_eq!((cache.entries.len(), cache.order.len()), (3, 3));
+
+        cache.insert("repo97".to_string(), later);
+        cache.insert("new".to_string(), later);
+        let now = Instant::now();
+        assert!(cache.contains("repo97", now), "記録し直した分は残る");
+        assert!(!cache.contains("repo98", now));
+
+        assert!(!cache.contains("new", later));
+        assert_eq!((cache.entries.len(), cache.order.len()), (2, 2));
     }
 }

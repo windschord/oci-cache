@@ -1043,3 +1043,77 @@ async fn probe_does_not_follow_redirects() {
     assert_eq!(outcome, ProbeOutcome::Denied);
     assert!(elsewhere.received_requests().await.unwrap().is_empty());
 }
+
+/// REQ-0095: ネガティブキャッシュは設定された件数を超えると古い記録から捨てる。
+/// 設定ファイルの値が、組み立てたサーバの探索の回数に効くことで確かめる。
+#[tokio::test]
+async fn negative_cache_drops_the_oldest_record_beyond_the_configured_limit() {
+    let (docker, docker_server) = spawn_upstream("docker.io").await;
+    for repo in ["library/a", "library/b", "library/c"] {
+        register_not_found(&docker_server, repo).await;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("config.toml");
+    std::fs::write(
+        &file,
+        format!(
+            "[storage]\npath = \"{}\"\n[routing]\nnegative_cache_max_entries = 2\n",
+            dir.path().join("data").display()
+        ),
+    )
+    .unwrap();
+    let mut config = oci_cache::config::Config::load(&file).unwrap();
+    config.routing = RoutingConfig {
+        upstreams: vec![docker],
+        ..Default::default()
+    };
+    let app =
+        oci_cache::server::build_router(oci_cache::server::AppState::from_config(&config).unwrap());
+
+    // a, b を記録し、c の記録で最も古い a が捨てられる。b と c は残る
+    for repo in [
+        "library/a",
+        "library/b",
+        "library/c",
+        "library/b",
+        "library/c",
+    ] {
+        assert_eq!(
+            get_manifest(&app, repo, "latest").await,
+            StatusCode::NOT_FOUND
+        );
+    }
+    let probes = |repo: &'static str| {
+        let server = &docker_server;
+        async move {
+            let wanted = format!("/v2/{repo}/tags/list");
+            let requests = server.received_requests().await.unwrap();
+            requests.iter().filter(|r| r.url.path() == wanted).count()
+        }
+    };
+    assert_eq!(probes("library/b").await, 1);
+    assert_eq!(probes("library/c").await, 1);
+
+    assert_eq!(
+        get_manifest(&app, "library/a", "latest").await,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(probes("library/a").await, 2, "捨てた記録は再び探索する");
+}
+
+/// REQ-0095: 件数の上限の既定は 10,000 件で、1 以上の整数だけを受け付ける。
+#[test]
+fn negative_cache_limit_defaults_to_10000_and_rejects_invalid_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("config.toml");
+    let load = |body: &str| {
+        std::fs::write(&file, body).unwrap();
+        oci_cache::config::Config::load(&file)
+    };
+
+    assert_eq!(load("").unwrap().negative_cache_max_entries, 10_000);
+    for value in ["0", "-1", "1000001"] {
+        let body = format!("[routing]\nnegative_cache_max_entries = {value}\n");
+        assert!(load(&body).is_err(), "{value} を受け付けた");
+    }
+}

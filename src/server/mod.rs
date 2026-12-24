@@ -86,6 +86,8 @@ const NOSNIFF: &str = "nosniff";
 pub struct AppState {
     router: UpstreamRouter<HttpUpstreamProbe, Arc<InMemoryRoutingMemo>>,
     upstreams: RoutingConfig,
+    /// `router` が使うルーティングメモ。件数の上限（REQ-0095）を設定するために持つ。
+    memo: Arc<InMemoryRoutingMemo>,
     manifest_cache: ManifestCache,
     layout: Arc<Layout>,
     /// REQ-0093 / 0061 / 0062: 運用者が登録した拒否リスト。
@@ -185,7 +187,7 @@ impl AppState {
         let router = UpstreamRouter::new(config.clone(), probe, Arc::clone(&memo));
         let manifest_cache = ManifestCache::new(root.clone(), source).with_persistence(index);
         // REQ-0082: 定期メンテナンスが、保存内容の残っていない記録を整理できるようにする。
-        layout.set_record_stores(manifest_cache.tag_state_records(), memo);
+        layout.set_record_stores(manifest_cache.tag_state_records(), Arc::clone(&memo) as _);
         // REQ-0094: 拒否しているリポジトリ参照・タグの記録は、期限が過ぎても外さない。
         let deny = Arc::new(deny);
         let guarded = Arc::clone(&deny);
@@ -195,6 +197,7 @@ impl AppState {
         Ok(Self {
             router,
             upstreams: config,
+            memo,
             manifest_cache,
             layout: Arc::new(layout),
             deny,
@@ -223,11 +226,18 @@ impl AppState {
         .with_tag_manifest_ttl(config.tag_manifest_ttl)
         .with_refresh_cooldown(config.force_refresh_cooldown)
         .with_tag_retention(config.tag_retention)
-        .with_max_manifest_size(config.max_manifest_size);
+        .with_max_manifest_size(config.max_manifest_size)
+        .with_negative_cache_max_entries(config.negative_cache_max_entries);
         if let Some(capacity) = config.storage_capacity {
             state = state.with_storage_capacity(capacity);
         }
         Ok(state)
+    }
+
+    /// REQ-0095: ネガティブキャッシュの件数の上限を、運用者が設定した値にする。
+    pub fn with_negative_cache_max_entries(self, limit: usize) -> Self {
+        self.memo.set_negative_limit(limit);
+        self
     }
 
     /// REQ-0046: 既定値ではなく運用者が設定した抑止時間を使う

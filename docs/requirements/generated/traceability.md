@@ -54,6 +54,7 @@
 | US-004 | REQ-0017 | 利用者が Web UI から再取得を指示した時、システムは有効期間の残りにかかわらず上流レジストリへ問い合わせ、保存内容を更新しなければならない | server-test:tests/ui.rs::force_refresh_bypasses_remaining_ttl | ○ |
 | US-004 | REQ-0018 | 運用者がタグ参照マニフェストまたはネガティブキャッシュの有効期間を設定した時、システムは既定値ではなく設定された値を有効期間として使用しなければならない | test:tests/cache.rs::configured_ttl_overrides_default | - |
 | US-004 | REQ-0045 | 利用者が強制再取得を指示した時、システムは同一のイメージに対する次の強制再取得の指示を、設定された抑止時間が経過するまで受け付けてはならない | server-test:tests/ui.rs::force_refresh_rejected_within_cooldown | ○ |
+| US-004 | REQ-0095 | システムはネガティブキャッシュの記録の件数を設定された上限（既定 10,000 件）以下に保ち、上限を超える時は古いものから捨てなければならない | server-test:tests/routing.rs::negative_cache_drops_the_oldest_record_beyond_the_configured_limit, test:tests/routing.rs::negative_cache_limit_defaults_to_10000_and_rejects_invalid_values | ○ |
 | US-004 | REQ-0106 | システムはルーティングメモの記録を再起動後も保持しなければならない（設定順序が変わっていれば、REQ-0058 により破棄する）。ただし、壊れた索引ファイルを作り直した場合（REQ-0105）を除く | server-test:tests/routing.rs::routing_memo_survives_restart_through_the_server, server-test:tests/routing.rs::routing_memo_is_discarded_on_restart_when_upstream_base_url_changed, server-test:tests/routing.rs::routing_memo_is_discarded_on_restart_when_upstream_order_changed, test:tests/routing.rs::discarded_routing_memo_entry_stays_discarded_after_restart | ○ |
 | US-004 | REQ-0107 | システムはタグ参照マニフェストの最終再検証時刻を再起動後も保持し、再起動直後でも有効期間内は上流へ問い合わせてはならない。ただし、壊れた索引ファイルを作り直した場合（REQ-0105）を除く | server-test:tests/cache.rs::fresh_tag_state_survives_restart_through_the_server, server-test:tests/cache.rs::expired_tag_state_is_revalidated_after_restart_through_the_server, server-test:tests/cache.rs::tag_state_saved_in_the_future_is_not_trusted_after_restart, server-test:tests/cache.rs::tag_state_saved_in_the_future_is_served_stale_when_upstream_is_down, server-test:tests/cache.rs::tag_state_is_discarded_on_restart_when_upstream_base_url_changed, test:tests/cache.rs::legacy_second_based_tag_state_is_ignored | ○ |
 | US-005 | REQ-0021 | 複数の上流レジストリから取得したイメージが同一ダイジェストの blob を含む時、システムはその blob を1つだけ保存しなければならない | test:tests/storage.rs::identical_blob_stored_once_across_upstreams | - |
@@ -122,9 +123,9 @@
 
 ## カバレッジ
 
-- 検証手段が定義された有効要求: 95/95（100%）
-- サーバ経路を通る検証（server-test / e2e）がある有効要求: 62/95
-- ブラウザ操作の検証（e2e）がある有効要求: 10/95
+- 検証手段が定義された有効要求: 96/96（100%）
+- サーバ経路を通る検証（server-test / e2e）がある有効要求: 63/96
+- ブラウザ操作の検証（e2e）がある有効要求: 10/96
 
 ## サーバ経由の検証がない有効な機能要求
 
