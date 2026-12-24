@@ -117,7 +117,20 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-test-${{ hashFiles('Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-test-${{ hashFiles('Cargo.lock', '.github/release-toolchain') }}
+
+      # 配布物を組む版（release.yml と共通。版はこのファイルだけで変える）
+      - name: 配布物と同じ版の Rust の導入
+        run: |
+          set -euo pipefail
+          version="$(cat .github/release-toolchain)"
+          # fork からの PR でも書き換えられる値なので、版番号の形だけに絞る
+          if ! printf '%s' "$version" | grep -qxE '[0-9]+\.[0-9]+\.[0-9]+'; then
+            echo ".github/release-toolchain が版番号の形をしていません" >&2
+            exit 1
+          fi
+          rustup toolchain install "$version" --profile minimal --no-self-update
+          echo "RUSTUP_TOOLCHAIN=${version}" >> "$GITHUB_ENV"
 
       # tests/ は要求の verification が指すテスト名をそのまま実装していく
       # 前提で、実装が進むまでは失敗する。それが TDD の Red であって異常ではない
