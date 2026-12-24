@@ -326,8 +326,10 @@ mod tests {
     /// 記録し直したものは新しい扱いになり、期限切れの破棄は両方から消える。
     #[tokio::test]
     async fn negative_records_stay_within_the_limit() {
-        let mut cache = NegativeCache::default();
-        cache.limit = 3;
+        let mut cache = NegativeCache {
+            limit: 3,
+            ..Default::default()
+        };
         let later = Instant::now() + Duration::from_secs(60);
         for i in 0..100 {
             cache.insert(format!("repo{i}"), later);
