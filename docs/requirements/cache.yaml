@@ -436,3 +436,31 @@ requirements:
         ref: tests/cache.rs::a_socket_leader_that_never_reads_is_cut_off_and_the_follower_proceeds
       - kind: test
         ref: tests/cache.rs::blob_fetch_limit_is_fixed_at_32_by_default
+
+  - id: REQ-0108
+    title: 上流のリダイレクトを追わない
+    statement: システムは、存在確認・認証方式の確認・トークンの取得・マニフェストの取得において、上流レジストリの応答が示すリダイレクトを追ってはならず、その問い合わせは失敗したものとして扱わなければならない。blob の取得は対象外とする
+    type: constraint
+    status: active
+    priority: must
+    stories: [US-007]
+    depends_on: [REQ-0013]
+    terms: [上流レジストリ, blob, マニフェスト]
+    tags: [cache, routing, security]
+    rationale:
+      why: 接続と認証情報の送り先を、設定された上流に保つため。blob を対象外とするのは、レジストリが別のホストから配るため
+      source: 2026-12-24 Issue 48 L3 のレビューでの追加
+      decided_at: 2026-12-24
+    verification:
+      - kind: server-test
+        ref: tests/cache.rs::redirected_existence_check_falls_back_to_the_next_upstream
+      - kind: server-test
+        ref: tests/cache.rs::redirected_existence_check_is_an_error_and_is_not_cached_as_absent
+      - kind: server-test
+        ref: tests/cache.rs::redirected_token_during_existence_check_falls_back_to_the_next_upstream
+      - kind: server-test
+        ref: tests/cache.rs::redirected_token_for_a_manifest_is_an_error
+      - kind: server-test
+        ref: tests/cache.rs::redirected_auth_check_is_an_error_through_the_server
+      - kind: server-test
+        ref: tests/cache.rs::redirected_manifest_requests_are_not_followed

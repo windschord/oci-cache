@@ -6101,3 +6101,272 @@ async fn upstream_sha384_digest_is_not_stored() {
     assert!(result.is_err());
     assert!(!store_dir.path().join("blobs").join("sha384").exists());
 }
+
+// ---------------------------------------------------------------------------
+// REQ-0108: 上流の応答が示すリダイレクトを追わない（blob の取得は対象外）
+// ---------------------------------------------------------------------------
+
+const REDIRECT_REPO: &str = "library/nginx";
+const REDIRECT_BODY: &[u8] = br#"{"schemaVersion":2}"#;
+
+/// リダイレクトの宛先。追っていれば要求が届き、成功の応答を返す。
+async fn redirect_target() -> MockServer {
+    let target = MockServer::start().await;
+    Mock::given(wiremock::matchers::any())
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"token": "t", "schemaVersion": 2})),
+        )
+        .mount(&target)
+        .await;
+    target
+}
+
+fn redirect_to(target: &MockServer) -> ResponseTemplate {
+    ResponseTemplate::new(302).insert_header("Location", format!("{}/moved", target.uri()))
+}
+
+async fn mount(server: &MockServer, verb: &str, at: String, response: ResponseTemplate) {
+    Mock::given(method(verb))
+        .and(path(at))
+        .respond_with(response)
+        .mount(server)
+        .await;
+}
+
+fn manifest_path(reference: &str) -> String {
+    format!("/v2/{REDIRECT_REPO}/manifests/{reference}")
+}
+
+fn tags_path() -> String {
+    format!("/v2/{REDIRECT_REPO}/tags/list")
+}
+
+/// 認証の要らない上流（存在確認と `GET /v2/` が成功する）。
+async fn open_upstream() -> MockServer {
+    let server = MockServer::start().await;
+    mount(&server, "GET", tags_path(), ResponseTemplate::new(200)).await;
+    mount(
+        &server,
+        "GET",
+        "/v2/".to_string(),
+        ResponseTemplate::new(200),
+    )
+    .await;
+    server
+}
+
+/// タグの有効期間を 0 にしたサーバ。
+fn redirect_app(servers: &[(&str, &MockServer)], dir: &std::path::Path) -> axum::Router {
+    let config = RoutingConfig {
+        upstreams: servers
+            .iter()
+            .map(|(id, server)| Upstream::new(*id, server.uri()))
+            .collect(),
+        probe_timeout: Duration::from_secs(2),
+        ..Default::default()
+    };
+    build_router_shared(Arc::new(
+        AppState::new(config, dir).with_tag_manifest_ttl(Duration::ZERO),
+    ))
+}
+
+/// 状態コードと、stale を示す `Warning` があるか。
+async fn manifest_result(app: &axum::Router, reference: &str) -> (u16, bool) {
+    let request = axum::http::Request::builder()
+        .uri(manifest_path(reference))
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    (
+        response.status().as_u16(),
+        response.headers().contains_key("warning"),
+    )
+}
+
+async fn requests_to(server: &MockServer, verb: &str, at: &str) -> usize {
+    let requests = server.received_requests().await.unwrap();
+    requests
+        .iter()
+        .filter(|r| r.method.as_str() == verb && r.url.path() == at)
+        .count()
+}
+
+async fn untouched(target: &MockServer) -> bool {
+    target.received_requests().await.unwrap().is_empty()
+}
+
+/// 存在確認が 3xx なら、その上流は失敗として次の上流へ進む。
+#[tokio::test]
+async fn redirected_existence_check_falls_back_to_the_next_upstream() {
+    let target = redirect_target().await;
+    let first = MockServer::start().await;
+    mount(&first, "GET", tags_path(), redirect_to(&target)).await;
+    let second = open_upstream().await;
+    let ok = ResponseTemplate::new(200).set_body_bytes(REDIRECT_BODY.to_vec());
+    mount(&second, "GET", manifest_path("latest"), ok).await;
+    let dir = tempdir().unwrap();
+    let app = redirect_app(&[("docker.io", &first), ("ghcr.io", &second)], dir.path());
+
+    assert_eq!(manifest_result(&app, "latest").await, (200, false));
+    assert!(untouched(&target).await);
+}
+
+/// 他の上流が無ければ 502。不存在としては記録せず、次の要求で問い合わせ直す。
+#[tokio::test]
+async fn redirected_existence_check_is_an_error_and_is_not_cached_as_absent() {
+    let target = redirect_target().await;
+    let server = MockServer::start().await;
+    mount(&server, "GET", tags_path(), redirect_to(&target)).await;
+    let dir = tempdir().unwrap();
+    let app = redirect_app(&[("docker.io", &server)], dir.path());
+
+    assert_eq!(manifest_result(&app, "latest").await, (502, false));
+    assert_eq!(manifest_result(&app, "latest").await, (502, false));
+    assert_eq!(requests_to(&server, "GET", &tags_path()).await, 2);
+    assert!(untouched(&target).await);
+}
+
+fn bearer_challenge(server: &MockServer) -> ResponseTemplate {
+    ResponseTemplate::new(401).insert_header(
+        "WWW-Authenticate",
+        format!(r#"Bearer realm="{}/token""#, server.uri()),
+    )
+}
+
+/// 存在確認の途中のトークン取得が 3xx なら、次の上流へ進む。
+#[tokio::test]
+async fn redirected_token_during_existence_check_falls_back_to_the_next_upstream() {
+    let target = redirect_target().await;
+    let first = MockServer::start().await;
+    mount(&first, "GET", tags_path(), bearer_challenge(&first)).await;
+    mount(&first, "GET", "/token".to_string(), redirect_to(&target)).await;
+    let second = open_upstream().await;
+    let ok = ResponseTemplate::new(200).set_body_bytes(REDIRECT_BODY.to_vec());
+    mount(&second, "GET", manifest_path("latest"), ok).await;
+    let dir = tempdir().unwrap();
+    let app = redirect_app(&[("docker.io", &first), ("ghcr.io", &second)], dir.path());
+
+    assert_eq!(manifest_result(&app, "latest").await, (200, false));
+    assert_eq!(requests_to(&first, "GET", "/token").await, 1);
+    assert!(untouched(&target).await);
+}
+
+/// 取得の前のトークン取得が 3xx なら 502。
+#[tokio::test]
+async fn redirected_token_for_a_manifest_is_an_error() {
+    let target = redirect_target().await;
+    let server = MockServer::start().await;
+    mount(&server, "GET", tags_path(), ResponseTemplate::new(200)).await;
+    mount(
+        &server,
+        "GET",
+        "/v2/".to_string(),
+        bearer_challenge(&server),
+    )
+    .await;
+    mount(&server, "GET", "/token".to_string(), redirect_to(&target)).await;
+    let dir = tempdir().unwrap();
+    let app = redirect_app(&[("docker.io", &server)], dir.path());
+
+    assert_eq!(manifest_result(&app, "latest").await, (502, false));
+    assert_eq!(requests_to(&server, "GET", "/token").await, 1);
+    assert!(untouched(&target).await);
+}
+
+/// 認証方式の確認（`GET /v2/`）が 3xx なら 502。
+#[tokio::test]
+async fn redirected_auth_check_is_an_error_through_the_server() {
+    let target = redirect_target().await;
+    let server = MockServer::start().await;
+    mount(&server, "GET", tags_path(), ResponseTemplate::new(200)).await;
+    mount(&server, "GET", "/v2/".to_string(), redirect_to(&target)).await;
+    let dir = tempdir().unwrap();
+    let app = redirect_app(&[("docker.io", &server)], dir.path());
+
+    assert_eq!(manifest_result(&app, "latest").await, (502, false));
+    assert_eq!(requests_to(&server, "GET", "/v2/").await, 1);
+    assert!(untouched(&target).await);
+}
+
+/// マニフェストの `GET` が 3xx なら、保存済みのタグは stale で返し、無ければ 502。
+/// 再検証の `HEAD` が 3xx の時も追わず、`GET` で確かめ直す。
+#[tokio::test]
+async fn redirected_manifest_requests_are_not_followed() {
+    let target = redirect_target().await;
+    let server = open_upstream().await;
+    let ok = ResponseTemplate::new(200).set_body_bytes(REDIRECT_BODY.to_vec());
+    Mock::given(method("GET"))
+        .and(path(manifest_path("latest")))
+        .respond_with(ok)
+        .up_to_n_times(2)
+        .mount(&server)
+        .await;
+    mount(
+        &server,
+        "HEAD",
+        manifest_path("latest"),
+        redirect_to(&target),
+    )
+    .await;
+    mount(
+        &server,
+        "GET",
+        manifest_path("latest"),
+        redirect_to(&target),
+    )
+    .await;
+    let missing = digest_of(b"not stored");
+    for reference in ["other", missing.as_str()] {
+        mount(
+            &server,
+            "GET",
+            manifest_path(reference),
+            redirect_to(&target),
+        )
+        .await;
+    }
+    let dir = tempdir().unwrap();
+    let app = redirect_app(&[("docker.io", &server)], dir.path());
+
+    assert_eq!(manifest_result(&app, "latest").await, (200, false));
+    // `HEAD` は 3xx、`GET` は成功
+    assert_eq!(manifest_result(&app, "latest").await, (200, false));
+    // `HEAD` も `GET` も 3xx
+    assert_eq!(manifest_result(&app, "latest").await, (200, true));
+    assert_eq!(
+        requests_to(&server, "HEAD", &manifest_path("latest")).await,
+        2
+    );
+    assert_eq!(manifest_result(&app, "other").await, (502, false));
+    assert_eq!(manifest_result(&app, &missing).await, (502, false));
+    assert!(untouched(&target).await);
+}
+
+/// 上流の sha384 の `Docker-Content-Digest` は受け付けない。保存済みのタグは stale で
+/// 返し、無ければ 502。
+#[tokio::test]
+async fn upstream_sha384_digest_gives_502_or_the_stored_manifest() {
+    let server = open_upstream().await;
+    let sha384 = format!(
+        "sha384:{}",
+        hex::encode(sha2::Sha384::digest(REDIRECT_BODY))
+    );
+    let ok = ResponseTemplate::new(200).set_body_bytes(REDIRECT_BODY.to_vec());
+    Mock::given(method("GET"))
+        .and(path(manifest_path("latest")))
+        .respond_with(ok.clone())
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    let rejected = ok.insert_header("Docker-Content-Digest", sha384.as_str());
+    for reference in ["latest", "other"] {
+        mount(&server, "GET", manifest_path(reference), rejected.clone()).await;
+    }
+    let dir = tempdir().unwrap();
+    let app = redirect_app(&[("docker.io", &server)], dir.path());
+
+    assert_eq!(manifest_result(&app, "latest").await, (200, false));
+    assert_eq!(manifest_result(&app, "latest").await, (200, true));
+    assert_eq!(manifest_result(&app, "other").await, (502, false));
+}

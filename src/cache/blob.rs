@@ -1154,7 +1154,8 @@ fn registry_error(status: reqwest::StatusCode, body: &[u8], url: &str) -> OciDis
 /// `validate_digest` と同じ規則）。上流が付けた `Docker-Content-Digest` と要求の
 /// ダイジェストの双方があれば両方と照合し、どちらも無ければ sha256 を計算する。
 /// 受け付けるのは、保存と取得の経路が扱う sha256 / sha512 だけ（`crate::names::is_valid_digest`。
-/// 他の名前で保存すると、退避の対象から漏れる）。
+/// 他の名前で保存すると、退避の対象から漏れる）。上流の sha384 を拒むのは意図した
+/// もので、取得の失敗になる（保存済みのタグがあれば stale、無ければ 502）。
 fn validate_manifest_digest(
     body: &[u8],
     header: Option<&str>,
