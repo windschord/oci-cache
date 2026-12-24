@@ -224,7 +224,9 @@ impl Layout {
                 recorded_blobs: Vec::new(),
             }])
             .await;
+        // 子は一部だけを取得していてよいが、タグが直接指す内容が無ければ辿れない。
         (walked.unreadable.is_empty()
+            && walked.missing_roots.is_empty()
             && walked.unusable.is_empty()
             && walked.unreadable_files.is_empty())
         .then(|| ExpiredTag {

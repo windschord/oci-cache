@@ -3847,8 +3847,10 @@ mod expire {
             .blob_path(&digest_of(&manifest("a")))
             .unwrap();
         std::fs::write(&path, b"{").unwrap();
-        assert_eq!(expire(&state).await, 0);
+        assert_eq!(expire(&state).await, 0, "解析できないマニフェスト");
         assert_eq!(catalog_tags(&app).await, ["a"]);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(expire(&state).await, 0, "保存していないマニフェスト");
     }
 
     /// 解析できない期限切れの記録は退避して、再検証状態から作り直す。
