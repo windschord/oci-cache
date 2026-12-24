@@ -1049,7 +1049,8 @@ async fn tls_h2_large_in_memory_response_read_slowly_is_delivered_in_full() {
         },
         &[b"h2"],
     );
-    let (conn_task, mut bodies) = h2_client_requesting_big(&fixture, "/mem", 1 << 20, 1).await;
+    // 窓を小さくして、本文を渡し終えた後の送信が、読む速さに待たされる状態を通す
+    let (conn_task, mut bodies) = h2_client_requesting_big(&fixture, "/mem", 1 << 16, 1).await;
     let mut body = bodies.pop().unwrap();
     let mut flow = body.flow_control().clone();
     let mut total = 0usize;
