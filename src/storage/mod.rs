@@ -393,7 +393,6 @@ impl Layout {
     /// 主記憶上のアクセス記録を永続化する（まとめて 1 回の書き込み）。
     /// redb の書き込みは fsync を伴いスレッドを塞ぐため、専用のスレッドで行う。
     pub async fn flush_access(&self) -> Result<(), BlobFetchError> {
-        self.correct_clock_jump();
         self.note_alive();
         let access = Arc::clone(&self.access);
         tokio::task::spawn_blocking(move || access.flush())

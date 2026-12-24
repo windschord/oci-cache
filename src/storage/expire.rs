@@ -150,7 +150,10 @@ impl Layout {
         let Some(last) = self.access.last_alive() else {
             return;
         };
+        // ずらした量と基準を、同じ読み取りの時刻にする。
+        let mut anchor = self.lock_clock_anchor();
         let now = self.wall_now_ms();
+        *anchor = (now, Instant::now());
         if now.abs_diff(last) > DOWNTIME_TOLERANCE_MS {
             let delta = i64::try_from(now.abs_diff(last)).unwrap_or(i64::MAX);
             let delta = if now > last { delta } else { -delta };
@@ -158,9 +161,13 @@ impl Layout {
         }
     }
 
-    /// 動いていた時刻を、次の書き出しに含める。
+    /// 時刻の変化を反映してから、動いていた時刻を次の書き出しに含める。
+    ///
+    /// 参照の時刻と同じ排他の中で、同じ読み取りの時刻を記録する（REQ-0094）。
     pub(super) fn note_alive(&self) {
-        self.access.note_alive(self.wall_now_ms(), None);
+        let mut anchor = self.lock_clock_anchor();
+        let now = self.correct_locked(&mut anchor);
+        self.access.note_alive(now, None);
     }
 
     /// 期限切れの記録を、拒否の導出の起点にする。
@@ -439,5 +446,30 @@ impl Layout {
             self.request_maintenance_if_over_capacity();
         }
         removed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+
+    /// REQ-0094: 稼働時刻は、参照の時刻を直したのと同じ時刻で残す。時刻が変わった
+    /// 直後に稼働時刻だけが進むと、強制終了の後の起動で差を戻せない。
+    #[test]
+    fn the_alive_time_is_recorded_on_the_same_clock_as_the_reference_times() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path(), None).unwrap();
+        layout.record_tag_use("docker.io", "library/nginx", "a");
+        layout.shift_clock_for_test(2 * i64::try_from(DAY_MS).unwrap());
+        layout.note_alive();
+
+        let used = layout
+            .access
+            .tag_use(&tag_key("docker.io", "library/nginx", "a"))
+            .unwrap();
+        let alive = layout.access.last_alive().unwrap();
+        assert!(alive.abs_diff(used) < 60_000, "{used} {alive}");
     }
 }
