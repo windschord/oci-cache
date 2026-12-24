@@ -195,7 +195,7 @@ impl Layout {
         path.try_exists().unwrap_or(true) || self.is_discarded(digest)
     }
 
-    /// 解析できない期限切れの記録を退避し、タグの再検証状態から作り直す。呼び出し側は
+    /// 解析できない期限切れの記録の写しを残し、タグの再検証状態から作り直す。呼び出し側は
     /// タグ索引の排他を持つこと。
     pub(super) async fn rebuild_broken_expired_index(
         &self,
@@ -205,7 +205,7 @@ impl Layout {
         let index = self.expired_index(upstream_id);
         match index.read().await {
             Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
-                tracing::error!(upstream = %upstream_id, %err, "期限切れのタグの記録が壊れています。退避して作り直します");
+                tracing::error!(upstream = %upstream_id, %err, "期限切れのタグの記録が壊れています。写しを残して作り直します");
             }
             _ => return,
         }
@@ -221,8 +221,8 @@ impl Layout {
                 entries.push(entry);
             }
         }
-        let rebuilt = match index.set_aside().await {
-            Ok(()) => index.add(entries).await,
+        let rebuilt = match index.keep_copy().await {
+            Ok(()) => index.write(entries).await,
             Err(err) => Err(err),
         };
         if let Err(err) = rebuilt {

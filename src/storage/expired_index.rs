@@ -94,8 +94,12 @@ impl ExpiredIndex {
         Ok(())
     }
 
-    /// 解析できない記録を `expired.json.broken` に退避する。
-    pub async fn set_aside(&self) -> std::io::Result<()> {
-        tokio::fs::rename(&self.path, self.path.with_extension("json.broken")).await
+    /// 解析できない記録の写しを `expired.json.broken` に残す。元の記録は、作り直した
+    /// 内容で置き換える（[`ExpiredIndex::write`]）まで残すので、途中で失敗や停止が
+    /// あっても、次の起動で作り直せる。
+    pub async fn keep_copy(&self) -> std::io::Result<()> {
+        let broken = self.path.with_extension("json.broken");
+        tokio::fs::copy(&self.path, &broken).await?;
+        tokio::fs::File::open(&broken).await?.sync_all().await
     }
 }

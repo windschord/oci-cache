@@ -3954,6 +3954,41 @@ mod expire {
         }
     }
 
+    /// 期限切れの記録の作り直しを書き終えられなくても、次の起動でやり直す。
+    #[tokio::test]
+    async fn rebuilding_the_record_of_expired_tags_is_retried_at_the_next_start() {
+        let (upstream, _server) = upstream_with(&["a"]).await;
+        let root = tempdir().unwrap();
+        {
+            let (state, app) = start(&upstream, root.path());
+            assert_eq!(get(&app, REPO, "a").await.0, StatusCode::OK);
+            state.layout().age_tags_for_test(days(31));
+            assert_eq!(expire(&state).await, 1);
+            state.flush_pending().await.unwrap();
+        }
+        let record = expired_record(root.path());
+        std::fs::write(&record, b"{broken").unwrap();
+        // 一時ファイルの名前にディレクトリを置き、書き込みを失敗させる。
+        let blocker = record.with_extension("json.tmp");
+        std::fs::create_dir(&blocker).unwrap();
+        {
+            let (state, _app) = restart(&upstream, root.path()).await;
+            state.flush_pending().await.unwrap();
+        }
+        assert_eq!(std::fs::read(&record).unwrap(), b"{broken");
+
+        std::fs::remove_dir(&blocker).unwrap();
+        let (state, app) = restart(&upstream, root.path()).await;
+        let admin = build_admin_router(state.clone(), TOKEN);
+        assert_eq!(deny(&admin, "repository", REPO).await, StatusCode::OK);
+        assert_eq!(
+            get(&app, "library/other", &digest_of(&manifest("a")))
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+    }
+
     /// REQ-0094: 保持期間は既定で 30 日。設定ファイルの値が配備に反映される。
     #[tokio::test]
     async fn tag_retention_is_read_from_the_config_file() {

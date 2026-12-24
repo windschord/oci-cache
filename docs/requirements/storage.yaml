@@ -546,6 +546,8 @@ requirements:
         ref: tests/storage.rs::a_reference_made_after_a_clock_change_keeps_its_time
       - kind: server-test
         ref: tests/storage.rs::collection_after_expiry_follows_the_tags_that_are_recorded
+      - kind: server-test
+        ref: tests/storage.rs::rebuilding_the_record_of_expired_tags_is_retried_at_the_next_start
 
   - id: REQ-0092
     title: 保存領域の空き容量の下限と中継のみの応答
