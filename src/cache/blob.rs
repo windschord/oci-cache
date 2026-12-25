@@ -201,6 +201,8 @@ pub struct OciBlobSource {
     auth_shapes: Mutex<HashMap<String, AuthShape>>,
     /// REQ-0090: 上流との通信の期限。
     timeouts: Option<UpstreamTimeouts>,
+    /// マニフェストとトークンの問い合わせでリダイレクトを追う時間の上限（REQ-0108）。
+    redirect_budget: Duration,
     /// 認証方式の確認（`GET /v2/`）専用のクライアント。設定済みの
     /// `Upstream.base_url` へ問い合わせるとはいえ、応答がリダイレクトを
     /// 返す場合に無条件で追従すると、悪意ある（または乗っ取られた）上流の
@@ -243,6 +245,7 @@ impl OciBlobSource {
             clients: Mutex::new(HashMap::new()),
             auth_shapes: Mutex::new(HashMap::new()),
             timeouts,
+            redirect_budget: registry_auth::REDIRECT_BUDGET,
             probe_client: registry_auth::new_token_client_with(timeouts),
             token_client: registry_auth::new_token_client_with(timeouts),
         }
@@ -401,6 +404,7 @@ impl OciBlobSource {
                     upstream,
                     &challenge,
                     None,
+                    self.redirect_budget,
                 )
                 .await
                 .map_err(|failure| {
@@ -502,18 +506,19 @@ impl OciBlobSource {
                 let redirected = redirected || token_redirected || check_redirected;
                 let credentials = upstream.credentials.as_ref().filter(|_| !redirected);
                 match credentials {
-                    Some(credentials) => registry_auth::fetch_bearer_token(
+                    Some(credentials) => registry_auth::request_bearer_token(
                         &self.token_client,
                         upstream,
                         &challenge,
                         Some(credentials),
+                        self.redirect_budget,
                     )
                     .await
-                    .ok_or_else(|| BlobFetchError::UntrustedRealm {
+                    .map_err(|_| BlobFetchError::UntrustedRealm {
                         upstream: upstream.id.clone(),
                         realm: challenge.realm.clone(),
                     })
-                    .map(|token| ResolvedAuth {
+                    .map(|(token, _)| ResolvedAuth {
                         auth: RegistryAuth::Bearer(token),
                         anonymous: Some(anonymous_token),
                     }),
@@ -529,20 +534,33 @@ impl OciBlobSource {
     /// リダイレクトされたら匿名のトークンで送り直す（REQ-0013: 認証情報で
     /// 取得してよいのは、匿名で読めることを確かめた場所の内容だけ）。
     async fn send_manifest(
+        &self,
         request: reqwest::RequestBuilder,
         resolved: &ResolvedAuth,
     ) -> reqwest::Result<(reqwest::Response, bool)> {
         let RegistryAuth::Bearer(token) = &resolved.auth else {
-            return registry_auth::send_following(request).await;
+            return registry_auth::send_following_within(request, self.redirect_budget).await;
         };
         let Some(anonymous) = &resolved.anonymous else {
-            return registry_auth::send_following(request.bearer_auth(token)).await;
+            return registry_auth::send_following_within(
+                request.bearer_auth(token),
+                self.redirect_budget,
+            )
+            .await;
         };
         let retry = request.try_clone();
+        let started = tokio::time::Instant::now();
         let response = request.bearer_auth(token).send().await?;
         match retry {
             Some(retry) if response.status().is_redirection() => {
-                registry_auth::send_following(retry.bearer_auth(anonymous)).await
+                let (client, retry) = retry.bearer_auth(anonymous).build_split();
+                let mut retry = retry?;
+                // 呼び出し元の期限は、取り直しを合わせた期限。
+                if let Some(timeout) = retry.timeout_mut() {
+                    *timeout = timeout.saturating_sub(started.elapsed());
+                }
+                let retry = reqwest::RequestBuilder::from_parts(client, retry);
+                registry_auth::send_following_within(retry, self.redirect_budget).await
             }
             _ => Ok((response, false)),
         }
@@ -573,7 +591,7 @@ impl OciBlobSource {
             .head(&url)
             .header(reqwest::header::ACCEPT, accept.join(","))
             .timeout(ANONYMOUS_ACCESS_PROBE_TIMEOUT);
-        let (response, _) = Self::send_manifest(request, auth).await.ok()?;
+        let (response, _) = self.send_manifest(request, auth).await.ok()?;
         if !response.status().is_success() {
             return None;
         }
@@ -620,7 +638,8 @@ impl OciBlobSource {
             .probe_client
             .get(&url)
             .header(reqwest::header::ACCEPT, accept.join(","));
-        let (mut response, followed) = Self::send_manifest(request, auth)
+        let (mut response, followed) = self
+            .send_manifest(request, auth)
             .await
             .map_err(|err| pull_err(OciDistributionError::RequestError(err)))?;
         let status = response.status();
@@ -2507,6 +2526,34 @@ mod credential_redirect_tests {
             assert_eq!(status, 200, "{redirect}");
             assert!(used.is_empty(), "{redirect}: {used:?}");
         }
+    }
+
+    /// REQ-0108: 追った先の本文が少しずつ届き続けても、上限で打ち切り、保存済みの
+    /// 内容を stale で返す（REQ-0014）。
+    #[tokio::test]
+    async fn a_trickling_body_after_a_redirect_is_cut_off_and_answered_stale() {
+        let base = crate::registry_auth::trickle::server().await;
+        let source = super::OciBlobSource {
+            redirect_budget: Duration::from_millis(400),
+            ..super::OciBlobSource::new()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let cache = crate::cache::ManifestCache::with_tag_ttl(dir.path(), source, Duration::ZERO);
+        let upstream = Upstream::new("docker.io", base);
+        let reference = crate::cache::ManifestReference::Tag("latest".to_string());
+        let first = cache.get(&upstream, "library/app", &reference).await;
+        assert!(!first.unwrap().stale);
+
+        let started = std::time::Instant::now();
+        let second = tokio::time::timeout(
+            Duration::from_secs(5),
+            cache.get(&upstream, "library/app", &reference),
+        )
+        .await
+        .expect("打ち切られません");
+
+        assert!(second.unwrap().stale);
+        assert!(started.elapsed() < Duration::from_secs(3));
     }
 
     /// REQ-0013: 認証情報の取得がリダイレクトされたら追わず、匿名で取り直す。

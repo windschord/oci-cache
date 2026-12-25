@@ -115,10 +115,16 @@ pub async fn fetch_bearer_token(
     challenge: &BearerChallenge,
     credentials: Option<&UpstreamCredentials>,
 ) -> Option<String> {
-    request_bearer_token(token_client, upstream, challenge, credentials)
-        .await
-        .ok()
-        .map(|(token, _)| token)
+    request_bearer_token(
+        token_client,
+        upstream,
+        challenge,
+        credentials,
+        REDIRECT_BUDGET,
+    )
+    .await
+    .ok()
+    .map(|(token, _)| token)
 }
 
 /// トークンを取得できなかった理由。
@@ -136,6 +142,7 @@ pub(crate) async fn request_bearer_token(
     upstream: &Upstream,
     challenge: &BearerChallenge,
     credentials: Option<&UpstreamCredentials>,
+    budget: std::time::Duration,
 ) -> Result<(String, bool), TokenFailure> {
     use TokenFailure::{Refused, Unavailable};
     if !realm_is_trusted(upstream, &challenge.realm) {
@@ -160,7 +167,9 @@ pub(crate) async fn request_bearer_token(
     if let Some(credentials) = credentials {
         request = request.basic_auth(&credentials.username, Some(&credentials.password));
     }
-    let (mut response, followed) = send_following(request).await.map_err(|_| Unavailable)?;
+    let (mut response, followed) = send_following_within(request, budget)
+        .await
+        .map_err(|_| Unavailable)?;
     match response.status() {
         status if status.is_success() => {}
         reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => return Err(Refused),
@@ -202,9 +211,10 @@ impl Default for UpstreamTimeouts {
 /// 1 つの問い合わせで追うリダイレクトの段数の上限。
 const MAX_REDIRECTS: usize = 5;
 
-/// 最初のリダイレクトより後の全ての段にかける時間の上限（段ごとの接続と読み取りの
-/// 期限、問い合わせに指定した期限とは別に、段数で待ち時間が積み上がらないようにする）。
-const REDIRECT_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
+/// 最初の応答より後の、追う全ての段と本文の読み取りにかける時間の上限（段ごとの
+/// 接続と読み取りの期限とは別に、段数や少しずつ届く本文で待ち時間が延び続けない
+/// ようにする）。
+pub(crate) const REDIRECT_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// `next` へのリダイレクトを追ってよいか（REQ-0108）。`first` は最初に問い合わせた
 /// URL、`from` は直前の URL。ホスト名の全体と、スキームとポートが最初と同じ場合だけ
@@ -235,20 +245,33 @@ fn redirect_is_allowed(first: &Url, from: &Url, next: &Url) -> bool {
 /// リダイレクトを追ったか。追わないリダイレクトは、3xx の応答のまま返す。
 ///
 /// クライアントは自分では追わないもの（[`new_token_client_with`]）を渡すこと。
-/// 追う段には、最初の問い合わせと同じヘッダを付ける。
+/// 追う段には、最初の問い合わせと同じヘッダを付ける。問い合わせに指定した期限
+/// （`timeout`）は全ての段を合わせた期限とする。
 pub(crate) async fn send_following(
     builder: reqwest::RequestBuilder,
+) -> reqwest::Result<(reqwest::Response, bool)> {
+    send_following_within(builder, REDIRECT_BUDGET).await
+}
+
+/// [`send_following`] を、追う段にかける時間の上限（`budget`）を指定して呼ぶ。
+pub(crate) async fn send_following_within(
+    builder: reqwest::RequestBuilder,
+    budget: std::time::Duration,
 ) -> reqwest::Result<(reqwest::Response, bool)> {
     let (client, request) = builder.build_split();
     let mut request = request?;
     let original = request.try_clone();
     let first = request.url().clone();
     let mut from = first.clone();
+    let caller = request
+        .timeout()
+        .map(|timeout| tokio::time::Instant::now() + *timeout);
     let mut response = client.execute(request).await?;
     let Some(original) = original else {
         return Ok((response, false));
     };
-    let deadline = tokio::time::Instant::now() + REDIRECT_BUDGET;
+    let budget_end = tokio::time::Instant::now() + budget;
+    let deadline = caller.map_or(budget_end, |caller| caller.min(budget_end));
     let mut followed = false;
     for _ in 0..MAX_REDIRECTS {
         if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
@@ -270,10 +293,13 @@ pub(crate) async fn send_following(
         };
         request = cloned;
         *request.url_mut() = next.clone();
-        let Ok(answer) = tokio::time::timeout_at(deadline, client.execute(request)).await else {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
             break;
-        };
-        response = answer?;
+        }
+        // 追った段の期限は、本文の読み取りまで含む。
+        *request.timeout_mut() = Some(remaining);
+        response = client.execute(request).await?;
         from = next;
         followed = true;
     }
@@ -299,6 +325,77 @@ pub fn new_token_client_with(timeouts: Option<UpstreamTimeouts>) -> reqwest::Cli
         // ビルドが失敗するのは環境自体が壊れている場合のみなので、黙って
         // 迂回させず起動時に失敗させる。
         .expect("リダイレクトを無効化した reqwest クライアントの構築に失敗しました")
+}
+
+/// 本文が少しずつ届き続ける応答を返す、テスト用の上流。
+#[cfg(test)]
+pub(crate) mod trickle {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const TYPE: &str = "application/vnd.oci.image.manifest.v1+json";
+
+    /// `/v2/library/app/manifests/latest` の 1 回目はマニフェストを返し、以後は
+    /// `/slow` へ移す。`/slow` は本文を終わらせない。`/hop` は 200ms 後に自身へ移す。
+    pub(crate) async fn server() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let gets = Arc::new(AtomicUsize::new(0));
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let gets = gets.clone();
+                tokio::spawn(async move {
+                    let mut buffer = [0; 4096];
+                    let read = socket.read(&mut buffer).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buffer[..read]).into_owned();
+                    let mut words = request.split_whitespace();
+                    let verb = words.next().unwrap_or_default();
+                    let path = words.next().unwrap_or_default();
+                    let head = |status: &str, extra: &str| {
+                        format!("HTTP/1.1 {status}\r\nConnection: close\r\n{extra}\r\n")
+                    };
+                    let moved = |to: &str| {
+                        head(
+                            "302 Found",
+                            &format!("Location: {to}\r\nContent-Length: 0\r\n"),
+                        )
+                    };
+                    let body = r#"{"schemaVersion":2}"#;
+                    let answer = match (verb, path) {
+                        ("GET", "/v2/") => head("200 OK", "Content-Length: 0\r\n"),
+                        ("HEAD", _) => head("405 Method Not Allowed", "Content-Length: 0\r\n"),
+                        (_, "/hop") => {
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                            moved("/hop")
+                        }
+                        (_, "/slow") => {
+                            let start = head(
+                                "200 OK",
+                                &format!("Content-Type: {TYPE}\r\nTransfer-Encoding: chunked\r\n"),
+                            );
+                            let _ = socket.write_all(start.as_bytes()).await;
+                            while socket.write_all(b"1\r\n \r\n").await.is_ok() {
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                            }
+                            return;
+                        }
+                        _ if gets.fetch_add(1, Ordering::SeqCst) == 0 => {
+                            let length = body.len();
+                            let extra =
+                                format!("Content-Type: {TYPE}\r\nContent-Length: {length}\r\n");
+                            head("200 OK", &extra) + body
+                        }
+                        _ => moved("/slow"),
+                    };
+                    let _ = socket.write_all(answer.as_bytes()).await;
+                });
+            }
+        });
+        format!("http://{address}")
+    }
 }
 
 #[cfg(test)]
@@ -419,5 +516,44 @@ mod tests {
 
         assert!(oversized.is_none(), "上限を超える応答からトークンを得た");
         assert_eq!(normal.as_deref(), Some("t"));
+    }
+
+    /// 問い合わせに指定した期限は、追う全ての段を合わせた期限（REQ-0108）。
+    #[tokio::test]
+    async fn the_callers_timeout_covers_all_hops() {
+        let url = format!("{}/hop", trickle::server().await);
+        let request = new_token_client_with(None)
+            .get(url)
+            .timeout(std::time::Duration::from_millis(300));
+        let started = std::time::Instant::now();
+
+        let result = send_following(request).await;
+
+        assert!(result.unwrap_err().is_timeout());
+        assert!(started.elapsed() < std::time::Duration::from_millis(700));
+    }
+
+    /// 追う段と本文の読み取りは、合わせて上限で打ち切る（REQ-0108）。
+    #[tokio::test]
+    async fn the_redirect_budget_covers_the_body() {
+        let base = trickle::server().await;
+        let client = new_token_client_with(None);
+        // `HEAD` ではない要求の 2 回目以降が `/slow` へ移る。
+        let url = format!("{base}/v2/library/app/manifests/latest");
+        client.get(&url).send().await.unwrap();
+        let budget = std::time::Duration::from_millis(400);
+        let (mut response, followed) = send_following_within(client.get(&url), budget)
+            .await
+            .unwrap();
+        assert!(followed);
+
+        let read = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while response.chunk().await?.is_some() {}
+            Ok::<_, reqwest::Error>(())
+        })
+        .await
+        .expect("打ち切られません");
+
+        assert!(read.unwrap_err().is_timeout());
     }
 }
