@@ -41,8 +41,8 @@ use super::repository_denial::{extend_repository, extend_tag, stored_names};
 use super::{upstream_error_status, AppState};
 use crate::cache::BlobFetchError;
 use crate::storage::{
-    validate_value, DenyEntry, DenyError, DenyKind, LocalManifest, ManifestSource, TagContents,
-    TagRoot, Walk,
+    validate_value, DenyEntry, DenyError, DenyKind, ExpiredCheck, LocalManifest, ManifestSource,
+    TagContents, TagRoot, Walk,
 };
 use oci_client::errors::OciDistributionError;
 
@@ -892,13 +892,20 @@ async fn retry_tag_indexes(state: &Arc<AppState>) -> bool {
     state.repairs.faulty_indexes.lock().unwrap().is_empty()
 }
 
-/// 期限切れの記録を確かめて直し、拒否を導出し直す巡回が要るかを返す。
-async fn repair_expired(state: &AppState, full_after: Duration) -> bool {
-    let check = state.layout().repair_expired_records(full_after).await;
+/// 期限切れの記録を確かめて直す。直したものがあれば、次の巡回に内容を確かめさせる。
+async fn repair_expired(
+    state: &AppState,
+    full_after: Duration,
+    retry_failed: bool,
+) -> ExpiredCheck {
+    let check = state
+        .layout()
+        .repair_expired_records(full_after, retry_failed)
+        .await;
     if check.repaired {
         state.repairs.expired_repaired.store(true, Ordering::SeqCst);
     }
-    check.repaired || check.newly_faulty
+    check
 }
 
 /// 修復と導出を 1 回巡回する。`attempted` は、間を置かない巡回の中ですでに修復
@@ -970,7 +977,9 @@ async fn pass(state: &Arc<AppState>, attempted: &HashSet<String>) -> RepairRepor
     } else {
         state.repairs.full_check_interval()
     };
-    repair_expired(state, full_after).await;
+    let expired = repair_expired(state, full_after, true).await;
+    // 直せない間は、間隔を延ばしながら（最長 1 時間）巡回を繰り返す。
+    report.waiting += usize::from(expired.failing);
     if state.repairs.expired_repaired.swap(false, Ordering::SeqCst) {
         // 直した記録から辿れる内容も確かめる。
         state.discard_damaged().await;
@@ -1448,7 +1457,9 @@ pub(crate) fn spawn(
                     // 稼働中に壊れた記録は、合図が無くても見つける。
                     () = tokio::time::sleep(schedule.initial_backoff) => {
                         let full_after = state.repairs.full_check_interval();
-                        if repair_expired(&state, full_after).await {
+                        let check = repair_expired(&state, full_after, false).await;
+                        // 直したか、直せない記録が増えたら、すぐに巡回する。
+                        if check.repaired || check.newly_faulty {
                             break;
                         }
                     }

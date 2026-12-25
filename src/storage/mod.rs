@@ -35,8 +35,8 @@ pub use expire::{TagGuard, DEFAULT_TAG_RETENTION};
 pub use integrity::{IntegrityHook, IntegrityReport, IntegrityStage, INTEGRITY_SAMPLE_BYTES};
 pub use maintenance::{spawn_maintenance, MaintenanceSchedule};
 pub use prune::{PruneHook, PruneReport, PruneStage, RouteRecords, TagStateKey, TagStateRecords};
-pub(crate) use repair::LocalManifest;
 pub use repair::{DamagedManifest, ManifestSource};
+pub(crate) use repair::{ExpiredCheck, LocalManifest};
 pub use tag_index::{ReadFault, TagIndex};
 
 use std::collections::HashSet;

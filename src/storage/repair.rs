@@ -94,6 +94,8 @@ pub(crate) struct ExpiredCheck {
     pub repaired: bool,
     /// 直せない記録が新しくできた。
     pub newly_faulty: bool,
+    /// 直せていない記録がある。
+    pub failing: bool,
 }
 
 /// 保存されているマニフェストを読んだ結果。
@@ -268,8 +270,14 @@ impl Layout {
     ///
     /// ファイルの情報（置き換え・大きさ・時刻）が前に正しいと確かめた時と同じ上流は
     /// 読み直さない。情報が変わらない壊れ方と読み取りの誤りのために、`full_after` が
-    /// 経っていれば全て読み直す。直せていない記録は毎回読み直す。
-    pub(crate) async fn repair_expired_records(&self, full_after: Duration) -> ExpiredCheck {
+    /// 経っていれば全て読み直す。直せていない記録は、`retry_failed` の時（間隔を
+    /// 延ばしながら繰り返す巡回）か、ファイルの情報が変わった時に読み直す。作り直しは
+    /// タグの排他の中で再検証状態を全て調べるため、定期の確認のたびには試さない。
+    pub(crate) async fn repair_expired_records(
+        &self,
+        full_after: Duration,
+        retry_failed: bool,
+    ) -> ExpiredCheck {
         let mut check = ExpiredCheck::default();
         let mut watch = self.record_watch.lock().await;
         let upstream_ids = match self.list_upstream_ids().await {
@@ -291,7 +299,9 @@ impl Layout {
             let seen = self.expired_stamps(&upstream_id).await;
             let previous = watch.records.get(&upstream_id);
             let was_sound = previous.is_none_or(|(_, sound)| *sound);
-            if !full && was_sound && previous.is_some_and(|(stamps, _)| *stamps == seen) {
+            let unchanged = previous.is_some_and(|(stamps, _)| *stamps == seen);
+            if !full && unchanged && (was_sound || !retry_failed) {
+                check.failing |= !was_sound;
                 continue;
             }
             let _guard = self.tag_write_lock.lock().await;
@@ -308,6 +318,13 @@ impl Layout {
                 !damaged || matches!(self.expired_index_damaged(&upstream_id).await, Ok(false));
             check.repaired |= sound && (damaged || !was_sound);
             check.newly_faulty |= was_sound && !sound;
+            check.failing |= !sound;
+            // 直せなかった試み自身が書いたファイルは、変化と数えない。
+            let seen = if sound {
+                seen
+            } else {
+                self.expired_stamps(&upstream_id).await
+            };
             watch.records.insert(upstream_id, (seen, sound));
         }
         check
@@ -785,5 +802,53 @@ impl Layout {
         self.blobs
             .free_bytes()
             .is_none_or(|free| free > super::free_space_floor(self.capacity_bytes))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HOUR: Duration = Duration::from_secs(60 * 60);
+
+    /// 上流 1 つの期限切れの記録を持つレイアウトと、その元のファイル。
+    fn layout_with_broken_record() -> (tempfile::TempDir, Layout, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path(), None).unwrap();
+        let upstream = dir.path().join("upstreams/docker.io");
+        std::fs::create_dir_all(&upstream).unwrap();
+        let record = upstream.join("expired.json");
+        std::fs::write(&record, b"{broken").unwrap();
+        (dir, layout, record)
+    }
+
+    fn is_json(path: &std::path::Path) -> bool {
+        serde_json::from_slice::<serde_json::Value>(&std::fs::read(path).unwrap()).is_ok()
+    }
+
+    /// 直せない記録は、定期の確認では試し直さず、再試行の巡回かファイルの変化で
+    /// 試し直す（REQ-0094）。
+    #[tokio::test]
+    async fn a_failing_record_is_retried_only_by_a_retry_or_a_change() {
+        for by_change in [false, true] {
+            let (_dir, layout, record) = layout_with_broken_record();
+            // 一時ファイルの名前にディレクトリを置き、書き込みを失敗させる。
+            let blocker = record.with_extension("json.tmp");
+            std::fs::create_dir(&blocker).unwrap();
+            let first = layout.repair_expired_records(HOUR, false).await;
+            assert!(first.newly_faulty && first.failing);
+            std::fs::remove_dir(&blocker).unwrap();
+
+            let watched = layout.repair_expired_records(HOUR, false).await;
+            assert!(!watched.repaired && watched.failing);
+            assert!(!is_json(&record));
+
+            if by_change {
+                std::fs::write(&record, b"{broken again").unwrap();
+            }
+            let retried = layout.repair_expired_records(HOUR, !by_change).await;
+            assert!(retried.repaired && !retried.failing);
+            assert!(is_json(&record));
+        }
     }
 }
