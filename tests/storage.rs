@@ -4198,6 +4198,32 @@ mod expire {
         }
     }
 
+    /// 起動の時に使えなかった索引の再試行は、後で壊れた索引を作り直さない。
+    #[tokio::test]
+    async fn retrying_a_start_fault_leaves_an_index_damaged_later() {
+        let (upstream, _server) = upstream_with(&["a"]).await;
+        let root = tempdir().unwrap();
+        expire_and_forget_states(&upstream, root.path()).await;
+        let upstreams = root.path().join("upstreams");
+        std::fs::create_dir_all(upstreams.join("ghcr.io")).unwrap();
+        let at_start = upstreams.join("ghcr.io/index.json");
+        // 自身を指すリンクにして、読み取りだけを失敗させる。
+        std::os::unix::fs::symlink(&at_start, &at_start).unwrap();
+        let (state, _app) = restart(&upstream, root.path()).await;
+
+        let later = upstreams.join("docker.io/index.json");
+        std::fs::write(&later, b"{broken").unwrap();
+        std::fs::remove_file(&at_start).unwrap();
+        std::fs::write(&at_start, b"{broken").unwrap();
+        state.run_repair_once().await;
+
+        assert!(is_json(&at_start));
+        assert_eq!(std::fs::read(&later).unwrap(), b"{broken");
+        let admin = build_admin_router(state.clone(), TOKEN);
+        assert_ne!(deny(&admin, "repository", REPO).await, StatusCode::OK);
+        assert!(listed_as_unreadable(&admin).await);
+    }
+
     /// 稼働中に壊れた期限切れの記録は写しから作り直し、壊れている間に登録した拒否も
     /// 操作なしで導出し直す。
     #[tokio::test]

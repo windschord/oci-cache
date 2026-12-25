@@ -302,7 +302,7 @@ impl AppState {
     /// 上流へは問い合わせない。取り直しは [`AppState::spawn_repair`] が行う。
     /// 配信を始める前に、[`AppState::backfill_manifest_records`] より先に呼ぶ。
     pub async fn repair_storage(&self) {
-        self.layout.rebuild_broken_tag_indexes().await;
+        self.layout.rebuild_broken_tag_indexes(None).await;
         let faulty = self.layout.faulty_tag_indexes().await;
         self.repairs.set_faulty_indexes(faulty.upstream_ids);
         self.discard_damaged().await;

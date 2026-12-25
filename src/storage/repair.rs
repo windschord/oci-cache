@@ -119,11 +119,12 @@ const EIO: i32 = 5;
 
 impl Layout {
     /// 壊れたタグ索引を作り直す（REQ-0098）。作り直した上流の数を返す。起動の時と、
-    /// 起動の時に使えなかった索引の再試行で呼ぶ。
+    /// 起動の時に使えなかった索引の再試行で呼ぶ。再試行では `only` に起動の時に
+    /// 使えなかった上流を渡し、後で壊れた索引は次の起動まで残す。
     ///
     /// 失敗しても起動は続ける。索引を使えない上流があるうちは、回収を見送り、退避は
     /// 再検証状態を代わりに使う（`compute_protected_set`）。
-    pub async fn rebuild_broken_tag_indexes(&self) -> usize {
+    pub async fn rebuild_broken_tag_indexes(&self, only: Option<&BTreeSet<String>>) -> usize {
         let upstream_ids = match self.list_upstream_ids().await {
             Ok(ids) => {
                 self.clear_index_report("", "list");
@@ -138,6 +139,9 @@ impl Layout {
         };
         let mut rebuilt = 0;
         for upstream_id in upstream_ids {
+            if only.is_some_and(|only| !only.contains(&upstream_id)) {
+                continue;
+            }
             let _guard = self.tag_write_lock.lock().await;
             // 配信中にも作り直すので、排他の中で読む（直前に解決したタグを落とさない）。
             let states = self.tag_states_snapshot();
