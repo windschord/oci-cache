@@ -5,7 +5,8 @@
 //! させられる（SSRF）。`routing::probe`（存在確認）と `cache::blob`
 //! （blob 本体の取得）の双方がこの検証を必要とするため、ここに集約する。
 
-use reqwest::Url;
+use reqwest::header::{AUTHORIZATION, LOCATION};
+use reqwest::{StatusCode, Url};
 use serde::Deserialize;
 
 use crate::routing::{Upstream, UpstreamCredentials};
@@ -147,7 +148,7 @@ pub(crate) async fn request_bearer_token(
     if let Some(credentials) = credentials {
         request = request.basic_auth(&credentials.username, Some(&credentials.password));
     }
-    let mut response = request.send().await.map_err(|_| Unavailable)?;
+    let (mut response, _) = send_following(request).await.map_err(|_| Unavailable)?;
     match response.status() {
         status if status.is_success() => {}
         reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => return Err(Refused),
@@ -185,13 +186,105 @@ impl Default for UpstreamTimeouts {
     }
 }
 
-/// リダイレクトを追わない reqwest クライアントを作る（SSRF 対策）。
+/// 1 つの問い合わせで追うリダイレクトの段数の上限。
+const MAX_REDIRECTS: usize = 5;
+
+/// 最初のリダイレクトより後の全ての段にかける時間の上限（段ごとの接続と読み取りの
+/// 期限、問い合わせに指定した期限とは別に、段数で待ち時間が積み上がらないようにする）。
+const REDIRECT_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// `next` へのリダイレクトを追ってよいか（REQ-0108）。`first` は最初に問い合わせた
+/// URL、`from` は直前の URL。ホスト名の全体が最初と同じ場合だけ追い、HTTPS から
+/// HTTP へは変えない。ポートは問わない。
+fn redirect_is_allowed(first: &Url, from: &Url, next: &Url) -> bool {
+    // 大文字小文字と IP アドレスの表記は `Url` が揃える。末尾の `.` は同じ名前。
+    let host = |url: &Url| {
+        url.host_str()
+            .map(|host| host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase())
+    };
+    let downgrade =
+        next.scheme() == "http" && (first.scheme() == "https" || from.scheme() == "https");
+    matches!(next.scheme(), "http" | "https")
+        && !downgrade
+        && host(next).is_some()
+        && host(next) == host(first)
+}
+
+/// 認証情報を送ってよい同じ宛先（スキーム・ホスト・ポート）か。
+fn same_origin(a: &Url, b: &Url) -> bool {
+    a.origin() == b.origin()
+}
+
+/// 問い合わせを送り、同じホストのリダイレクトを追う（REQ-0108）。戻り値の `bool` は
+/// リダイレクトを追ったか。追わないリダイレクトは、3xx の応答のまま返す。
 ///
-/// `realm` の信頼はホスト名の一致で判定しているが、応答がリダイレクトを
-/// 返す場合はその判定をすり抜けてしまう。トークン取得先だけでなく、
-/// 設定済みの上流へ直接問い合わせる箇所（認証方式の確認など）でも、
-/// 悪意ある（または乗っ取られた）上流の設定1つで任意の宛先へ
-/// リクエストさせられるのを防ぐために使う。
+/// クライアントは自分では追わないもの（[`new_token_client_with`]）を渡すこと。
+/// `Authorization` は、最初の宛先と同じスキーム・ホスト・ポートの段にだけ付ける。
+pub(crate) async fn send_following(
+    builder: reqwest::RequestBuilder,
+) -> reqwest::Result<(reqwest::Response, bool)> {
+    let (client, request) = builder.build_split();
+    let mut request = request?;
+    let original = request.try_clone();
+    let first = request.url().clone();
+    let mut from = first.clone();
+    let mut response = client.execute(request).await?;
+    let Some(original) = original else {
+        return Ok((response, false));
+    };
+    let deadline = tokio::time::Instant::now() + REDIRECT_BUDGET;
+    // 認証情報を外すことになった段のリダイレクト応答。
+    let mut withheld = None;
+    let mut followed = false;
+    for _ in 0..MAX_REDIRECTS {
+        if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+            break;
+        }
+        let Some(next) = response
+            .headers()
+            .get(LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|location| from.join(location).ok())
+        else {
+            break;
+        };
+        if !redirect_is_allowed(&first, &from, &next) {
+            break;
+        }
+        let Some(cloned) = original.try_clone() else {
+            break;
+        };
+        request = cloned;
+        let drop_credentials =
+            !same_origin(&first, &next) && request.headers_mut().remove(AUTHORIZATION).is_some();
+        *request.url_mut() = next.clone();
+        let Ok(answer) = tokio::time::timeout_at(deadline, client.execute(request)).await else {
+            break;
+        };
+        let previous = std::mem::replace(&mut response, answer?);
+        if drop_credentials && withheld.is_none() {
+            withheld = Some(previous);
+        }
+        from = next;
+        followed = true;
+    }
+    // こちらが認証情報を外したための 401 / 403 は、対象についての拒否ではないので、
+    // 追わなかったリダイレクトと同じに扱う。
+    match withheld {
+        Some(redirect)
+            if matches!(
+                response.status(),
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+            ) =>
+        {
+            Ok((redirect, followed))
+        }
+        _ => Ok((response, followed)),
+    }
+}
+
+/// 上流への確認と取得に使う reqwest クライアントを作る。自分ではリダイレクトを
+/// 追わない。追う場合は [`send_following`] を通し、追ってよい宛先を限る（REQ-0108）。
 ///
 /// 上流との通信の期限（REQ-0090）も課す。`None` は期限なしで、仮想時計
 /// （`start_paused`）の下のテスト専用（`OciBlobSource::without_timeouts`）。
@@ -204,8 +297,8 @@ pub fn new_token_client_with(timeouts: Option<UpstreamTimeouts>) -> reqwest::Cli
     }
     builder
         .build()
-        // リダイレクトを追う既定クライアントへフォールバックすると、SSRF
-        // 対策の前提（リダイレクトを追わない）が崩れる。既定設定からの
+        // リダイレクトを追う既定クライアントへフォールバックすると、宛先の
+        // 制限（REQ-0108）が効かなくなる。既定設定からの
         // ビルドが失敗するのは環境自体が壊れている場合のみなので、黙って
         // 迂回させず起動時に失敗させる。
         .expect("リダイレクトを無効化した reqwest クライアントの構築に失敗しました")
@@ -228,6 +321,39 @@ mod tests {
         assert!(!uses_https(&https_upstream, "http://auth.docker.io/token"));
         assert!(!uses_https(&http_upstream, "https://auth.docker.io/token"));
         assert!(!uses_https(&http_upstream, "http://auth.docker.io/token"));
+    }
+
+    /// REQ-0108: 追うのはホスト名の全体が同じ宛先だけで、HTTPS から HTTP へは
+    /// 変えない。
+    #[test]
+    fn redirects_are_allowed_only_within_the_same_host() {
+        let allowed = |first: &str, from: &str, next: &str| {
+            let url = |value| Url::parse(value).unwrap();
+            redirect_is_allowed(&url(first), &url(from), &url(next))
+        };
+        let same = |first, next| allowed(first, first, next);
+        let base = "https://registry.example.com/v2/";
+
+        assert!(same(base, "https://registry.example.com/v2"));
+        assert!(same(base, "https://REGISTRY.Example.COM./v2/"));
+        assert!(same(base, "https://registry.example.com:8443/v2/"));
+        assert!(same("http://registry.example.com/", base));
+        assert!(same("http://127.0.0.1:5000/", "http://127.1:5001/"));
+        assert!(same("http://[::1]:5000/", "http://[0:0:0:0:0:0:0:1]/"));
+
+        assert!(!same(base, "http://registry.example.com/v2/"));
+        assert!(!same(base, "ftp://registry.example.com/v2/"));
+        assert!(!same(base, "https://cdn.registry.example.com/v2/"));
+        assert!(!same(base, "https://example.com/v2/"));
+        assert!(!same(base, "https://evilregistry.example.com/v2/"));
+        assert!(!same(base, "https://registry.example.com.evil.test/v2/"));
+        assert!(!same("http://localhost/", "http://127.0.0.1/"));
+        // 途中で HTTPS になった後の HTTP も追わない
+        assert!(!allowed(
+            "http://registry.example.com/",
+            base,
+            "http://registry.example.com/"
+        ));
     }
 
     /// REQ-0016 / CodeRabbit レビュー指摘（CWE-319）: 認証情報が設定されて
@@ -292,5 +418,55 @@ mod tests {
 
         assert!(oversized.is_none(), "上限を超える応答からトークンを得た");
         assert_eq!(normal.as_deref(), Some("t"));
+    }
+
+    /// REQ-0108: 認証情報（`Basic`）は、別のポートへ移った後の段には付けない。
+    /// REQ-0016 の認証情報は `https` の上流にだけ使うため、ここは送り方を直接
+    /// 確かめる。
+    #[tokio::test]
+    async fn basic_credentials_are_not_sent_to_another_port() {
+        let server = MockServer::start().await;
+        let other = MockServer::start().await;
+        let moved = |location: String| {
+            ResponseTemplate::new(307).insert_header("Location", location.as_str())
+        };
+        Mock::given(path("/token"))
+            .respond_with(moved("/same".to_string()))
+            .mount(&server)
+            .await;
+        Mock::given(path("/same"))
+            .respond_with(moved(format!("{}/a", other.uri())))
+            .mount(&server)
+            .await;
+        Mock::given(path("/a"))
+            .respond_with(moved("/b".to_string()))
+            .mount(&other)
+            .await;
+        Mock::given(path("/b"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&other)
+            .await;
+        let client = new_token_client_with(None);
+        let request = client
+            .get(format!("{}/token", server.uri()))
+            .basic_auth("user", Some("secret"));
+
+        let (response, followed) = send_following(request).await.unwrap();
+
+        assert!(followed && response.status().is_success());
+        let authorized = |requests: Vec<wiremock::Request>| {
+            requests
+                .iter()
+                .map(|r| r.headers.contains_key("authorization"))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            authorized(server.received_requests().await.unwrap()),
+            [true, true]
+        );
+        assert_eq!(
+            authorized(other.received_requests().await.unwrap()),
+            [false, false]
+        );
     }
 }

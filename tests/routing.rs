@@ -1020,10 +1020,10 @@ fn discarded_routing_memo_entry_stays_discarded_after_restart() {
     assert_eq!(memo.get("acme/kept").as_deref(), Some("ghcr.io"));
 }
 
-/// 存在確認は、上流のリダイレクトを追わない（REQ-0013 の趣旨。追うと、応答 1 つで
-/// このサーバから別の宛先へ要求させられる）。3xx は想定外の応答（`Denied`）として扱う。
+/// 存在確認は、別のホストへのリダイレクトを追わない（REQ-0108）。3xx は想定外の応答
+/// （`Denied`）として扱う。
 #[tokio::test]
-async fn probe_does_not_follow_redirects() {
+async fn probe_does_not_follow_redirects_to_another_host() {
     let (docker, docker_server) = spawn_upstream("docker.io").await;
     let (_, elsewhere) = spawn_upstream("ghcr.io").await;
     let repo = "library/nginx";
@@ -1031,7 +1031,10 @@ async fn probe_does_not_follow_redirects() {
         .and(path(format!("/v2/{repo}/tags/list")))
         .respond_with(ResponseTemplate::new(302).insert_header(
             "Location",
-            format!("{}/v2/{repo}/tags/list", elsewhere.uri()),
+            format!(
+                "{}/v2/{repo}/tags/list",
+                elsewhere.uri().replace("127.0.0.1", "localhost")
+            ),
         ))
         .mount(&docker_server)
         .await;

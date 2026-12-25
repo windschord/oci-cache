@@ -186,7 +186,8 @@ pub struct OciBlobSource {
     /// `Upstream.base_url` へ問い合わせるとはいえ、応答がリダイレクトを
     /// 返す場合に無条件で追従すると、悪意ある（または乗っ取られた）上流の
     /// 設定1つで任意の宛先へリクエストさせられる（SSRF）ため、
-    /// `token_client` と同様にリダイレクトを追わない。
+    /// `token_client` と同様に自分ではリダイレクトを追わず、追う時は
+    /// `registry_auth::send_following` を通す（REQ-0108）。
     probe_client: reqwest::Client,
     /// トークン取得専用のクライアント（SSRF 対策）。詳細は
     /// `registry_auth::new_token_client` を参照。
@@ -264,12 +265,12 @@ impl OciBlobSource {
         }
 
         let url = format!("{}/v2/", upstream.base_url);
-        let response = self.probe_client.get(&url).send().await.map_err(|source| {
-            BlobFetchError::AuthProbe {
+        let (response, followed) = registry_auth::send_following(self.probe_client.get(&url))
+            .await
+            .map_err(|source| BlobFetchError::AuthProbe {
                 upstream: upstream.id.clone(),
                 source,
-            }
-        })?;
+            })?;
         let status = response.status();
         // 成功応答だけを匿名と見なし、401 は有効な Bearer challenge が
         // 付いている場合に限って扱う。5xx・429・リダイレクトやパース不能な
@@ -303,10 +304,14 @@ impl OciBlobSource {
                 status: status.as_u16(),
             });
         };
-        self.auth_shapes
-            .lock()
-            .unwrap()
-            .insert(upstream.id.clone(), shape.clone());
+        // リダイレクトを追った先の成功応答は、認証の要らないレジストリの答えとは
+        // 限らないので、匿名であることを覚えずに次も確かめる。
+        if !(followed && matches!(shape, AuthShape::Anonymous)) {
+            self.auth_shapes
+                .lock()
+                .unwrap()
+                .insert(upstream.id.clone(), shape.clone());
+        }
         Ok(shape)
     }
 
@@ -512,7 +517,7 @@ impl OciBlobSource {
         if let RegistryAuth::Bearer(token) = auth {
             request = request.bearer_auth(token);
         }
-        let response = request.send().await.ok()?;
+        let (response, _) = registry_auth::send_following(request).await.ok()?;
         if !response.status().is_success() {
             return None;
         }
@@ -535,7 +540,7 @@ impl OciBlobSource {
     /// 上流のエラー応答と受信内容のダイジェスト検証は、`oci-client` の
     /// `pull_manifest_raw` と同じ誤りの型（[`OciDistributionError`]）で返す。
     /// 認可の拒否・不存在・ダイジェストの不一致（REQ-0013 / REQ-0076）の判定が
-    /// その型に基づくため。リダイレクトは追わない（`probe_client`。SSRF 対策）。
+    /// その型に基づくため。リダイレクトは同じホストの間だけ追う（REQ-0108）。
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn get_manifest_capped(
         &self,
@@ -562,11 +567,15 @@ impl OciBlobSource {
         if let RegistryAuth::Bearer(token) = auth {
             request = request.bearer_auth(token);
         }
-        let mut response = request
-            .send()
+        let (mut response, followed) = registry_auth::send_following(request)
             .await
             .map_err(|err| pull_err(OciDistributionError::RequestError(err)))?;
         let status = response.status();
+        if followed && status.is_success() && !is_manifest_answer(&response, accept) {
+            return Err(pull_err(OciDistributionError::SpecViolationError(
+                "リダイレクトの先の応答がマニフェストではありません".to_string(),
+            )));
+        }
         let digest_header = response
             .headers()
             .get("docker-content-digest")
@@ -612,22 +621,22 @@ impl OciBlobSource {
     /// 匿名トークンで、取得しようとしている対象（`object_path`）へ実際に
     /// 到達できるかを `HEAD` で確認する。`GET` ではなく `HEAD` を使うのは
     /// 本文を転送せずに済むうえ、ghcr.io は `GET` にだけリダイレクト
-    /// （307）を返し `HEAD` は直接 200 を返すため（実機で確認。
-    /// `probe_client` はリダイレクトを追わない SSRF 対策を持つので、
-    /// `GET` だと誤って失敗扱いになる）。distribution spec 上
-    /// `HEAD`/`GET` は同じ `pull` 権限で判定される。
+    /// （307）を返し `HEAD` は直接 200 を返すため（実機で確認。転送先は
+    /// 別のホストで追わないので、`GET` だと誤って失敗扱いになる）。
+    /// distribution spec 上 `HEAD`/`GET` は同じ `pull` 権限で判定される。
     ///
-    /// 302/303/307（ストレージ層への一時的なリダイレクト）は、blob の
-    /// 取得（`accept: None`）に限り「許可」として扱う（実際には追わない。
-    /// Opus によるセキュリティレビュー2回目の指摘: `is_success` だけで
+    /// blob の確認（`accept: None`）はリダイレクトを追わない（REQ-0108 の対象外）。
+    /// 302/303/307（ストレージ層への一時的なリダイレクト）は「許可」として扱う
+    /// （Opus によるセキュリティレビュー2回目の指摘: `is_success` だけで
     /// 判定すると、リダイレクトを返す上流の公開対象まで誤って拒否して
     /// しまう）。301/308（恒久的なリダイレクト）はスキームやパスの正規化
-    /// 等、認可と無関係な理由でも起こりうるため対象に含めない。また、
-    /// 対応する3上流はいずれもマニフェストをリダイレクトしないため、
-    /// マニフェストの確認（`accept: Some`）では 3xx を一律「拒否」とする
-    /// （前段のプロキシ等が未認証の要求をログインページへ 302 する場合、
-    /// それを「許可」と誤認すると認証情報での取得・キャッシュへ進んで
-    /// しまう。Opus によるセキュリティレビュー3回目の指摘）。
+    /// 等、認可と無関係な理由でも起こりうるため対象に含めない。
+    ///
+    /// マニフェストの確認（`accept: Some`）は同じホストの間だけ追う（REQ-0108）。
+    /// 追わない 3xx は「拒否」とし、追った先の 2xx はマニフェストの応答だけを
+    /// 「許可」とする。前段のプロキシ等が未認証の要求をログインページへ
+    /// 302 する場合に、それを「許可」と誤認すると認証情報での取得・キャッシュへ
+    /// 進んでしまうため（Opus によるセキュリティレビュー3回目の指摘）。
     async fn verify_anonymous_access(
         &self,
         upstream: &Upstream,
@@ -655,7 +664,12 @@ impl OciBlobSource {
         if let Some(media_types) = accept {
             request = request.header(reqwest::header::ACCEPT, media_types.join(","));
         }
-        let Ok(response) = request.send().await else {
+        let answer = match accept {
+            Some(_) => registry_auth::send_following(request).await,
+            // blob の確認は追わない（REQ-0108 の対象外）。
+            None => request.send().await.map(|response| (response, false)),
+        };
+        let Ok((response, followed)) = answer else {
             return AnonymousAccessOutcome::Unavailable;
         };
         let status = response.status();
@@ -666,7 +680,12 @@ impl OciBlobSource {
                     | reqwest::StatusCode::SEE_OTHER
                     | reqwest::StatusCode::TEMPORARY_REDIRECT
             );
-        if status.is_success() || is_trusted_redirect {
+        let other_page = followed
+            && status.is_success()
+            && !is_manifest_answer(&response, accept.unwrap_or_default());
+        if other_page {
+            AnonymousAccessOutcome::Denied
+        } else if status.is_success() || is_trusted_redirect {
             AnonymousAccessOutcome::Allowed
         } else if status.is_redirection() {
             AnonymousAccessOutcome::Denied
@@ -683,6 +702,23 @@ impl OciBlobSource {
             AnonymousAccessOutcome::Unavailable
         }
     }
+}
+
+/// 応答がマニフェストのものか（要求した型か、ダイジェストを示している）。
+/// リダイレクトを追った先の 2xx を確かめる（同じホストのログイン画面などを
+/// マニフェストと扱わない）。
+fn is_manifest_answer(response: &reqwest::Response, accept: &[&str]) -> bool {
+    let header = |name: &str| {
+        response
+            .headers()
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+    };
+    let media_type = header("content-type")
+        .and_then(|value| value.split(';').next())
+        .map(str::trim);
+    header("docker-content-digest").is_some()
+        || media_type.is_some_and(|value| accept.contains(&value))
 }
 
 /// 匿名トークンが Docker Registry v2 トークン仕様の JWT（`access`
