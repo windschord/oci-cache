@@ -72,6 +72,11 @@ pub fn realm_is_trusted(upstream: &Upstream, realm: &str) -> bool {
 
 /// `upstream.base_url` と `realm` の双方が `https` かを確認する。
 fn uses_https(upstream: &Upstream, realm: &str) -> bool {
+    // テストの上流（HTTP）で、認証情報を使う経路を通すため。
+    #[cfg(test)]
+    if PLAINTEXT_CREDENTIALS_FOR_TEST.with(std::cell::Cell::get) {
+        return true;
+    }
     let Ok(base) = Url::parse(&upstream.base_url) else {
         return false;
     };
@@ -79,6 +84,12 @@ fn uses_https(upstream: &Upstream, realm: &str) -> bool {
         return false;
     };
     base.scheme() == "https" && realm_url.scheme() == "https"
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PLAINTEXT_CREDENTIALS_FOR_TEST: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 /// トークン発行元の応答として読む量の上限（トークンは通常 数 KiB）。
@@ -107,6 +118,7 @@ pub async fn fetch_bearer_token(
     request_bearer_token(token_client, upstream, challenge, credentials)
         .await
         .ok()
+        .map(|(token, _)| token)
 }
 
 /// トークンを取得できなかった理由。
@@ -118,13 +130,13 @@ pub(crate) enum TokenFailure {
     Unavailable,
 }
 
-/// [`fetch_bearer_token`] と同じだが、失敗の理由を返す。
+/// [`fetch_bearer_token`] と同じだが、失敗の理由と、リダイレクトを追ったかを返す。
 pub(crate) async fn request_bearer_token(
     token_client: &reqwest::Client,
     upstream: &Upstream,
     challenge: &BearerChallenge,
     credentials: Option<&UpstreamCredentials>,
-) -> Result<String, TokenFailure> {
+) -> Result<(String, bool), TokenFailure> {
     use TokenFailure::{Refused, Unavailable};
     if !realm_is_trusted(upstream, &challenge.realm) {
         return Err(Unavailable);
@@ -148,7 +160,7 @@ pub(crate) async fn request_bearer_token(
     if let Some(credentials) = credentials {
         request = request.basic_auth(&credentials.username, Some(&credentials.password));
     }
-    let (mut response, _) = send_following(request).await.map_err(|_| Unavailable)?;
+    let (mut response, followed) = send_following(request).await.map_err(|_| Unavailable)?;
     match response.status() {
         status if status.is_success() => {}
         reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => return Err(Refused),
@@ -163,6 +175,7 @@ pub(crate) async fn request_bearer_token(
     token_response
         .token
         .or(token_response.access_token)
+        .map(|token| (token, followed))
         .ok_or(Unavailable)
 }
 

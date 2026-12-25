@@ -166,7 +166,26 @@ enum AuthShape {
     Bearer {
         realm: String,
         service: Option<String>,
+        /// この確認がリダイレクトを経た。
+        redirected: bool,
     },
+}
+
+/// [`OciBlobSource::resolve_auth`] の結果。
+pub(crate) struct ResolvedAuth {
+    pub auth: RegistryAuth,
+    /// `auth` が運用者の認証情報で得たトークンの時の、匿名のトークン。
+    /// そのトークンの要求がリダイレクトされたら、こちらで取り直す。
+    anonymous: Option<String>,
+}
+
+impl ResolvedAuth {
+    fn anonymous(auth: RegistryAuth) -> Self {
+        Self {
+            auth,
+            anonymous: None,
+        }
+    }
 }
 
 /// `oci-client` の `pull_blob_stream` による実際の取得。
@@ -290,6 +309,7 @@ impl OciBlobSource {
                 Some(challenge) => AuthShape::Bearer {
                     realm: challenge.realm,
                     service: challenge.service,
+                    redirected: followed,
                 },
                 None => {
                     return Err(BlobFetchError::UnexpectedAuthProbeStatus {
@@ -352,10 +372,14 @@ impl OciBlobSource {
         repository: &str,
         object_path: &str,
         accept: Option<&[&str]>,
-    ) -> Result<RegistryAuth, BlobFetchError> {
+    ) -> Result<ResolvedAuth, BlobFetchError> {
         match self.auth_shape(upstream).await? {
-            AuthShape::Anonymous => Ok(RegistryAuth::Anonymous),
-            AuthShape::Bearer { realm, service } => {
+            AuthShape::Anonymous => Ok(ResolvedAuth::anonymous(RegistryAuth::Anonymous)),
+            AuthShape::Bearer {
+                realm,
+                service,
+                redirected,
+            } => {
                 // `scope` はリポジトリごとに異なるため、キャッシュ済みの
                 // `realm` / `service` に対して呼び出しのたびに組み立てる
                 // (oci_client 自身も challenge の scope は使わず、こう
@@ -372,7 +396,7 @@ impl OciBlobSource {
                     });
                 }
 
-                let anonymous_token = registry_auth::request_bearer_token(
+                let (anonymous_token, token_redirected) = registry_auth::request_bearer_token(
                     &self.token_client,
                     upstream,
                     &challenge,
@@ -416,20 +440,21 @@ impl OciBlobSource {
                 // してしまい、運用者が認証情報を設定した意味（REQ-0016）が
                 // まさにその場面で無くなる。実機で確認済み: 匿名 HEAD が
                 // 429 を受け取る）。
-                let outcome = match access_claim_grants_pull(&anonymous_token, repository) {
-                    Some(true) => AnonymousAccessOutcome::Allowed,
-                    Some(false) => AnonymousAccessOutcome::Denied,
-                    None => {
-                        self.verify_anonymous_access(
-                            upstream,
-                            repository,
-                            object_path,
-                            &anonymous_token,
-                            accept,
-                        )
-                        .await
-                    }
-                };
+                let (outcome, check_redirected) =
+                    match access_claim_grants_pull(&anonymous_token, repository) {
+                        Some(true) => (AnonymousAccessOutcome::Allowed, false),
+                        Some(false) => (AnonymousAccessOutcome::Denied, false),
+                        None => {
+                            self.verify_anonymous_access(
+                                upstream,
+                                repository,
+                                object_path,
+                                &anonymous_token,
+                                accept,
+                            )
+                            .await
+                        }
+                    };
                 // 応答は4通りに分ける（Opus によるセキュリティレビュー
                 // 2回目の指摘）。401/403（または JWT の `access` が空）は
                 // 明確な拒否として扱い（stale フォールバックもしない。
@@ -470,7 +495,13 @@ impl OciBlobSource {
                 // 情報が無ければ、上で確認した匿名トークンをそのまま使う
                 // （scope・realm は同一なので、もう一度問い合わせる必要が
                 // ない）。
-                let token = match upstream.credentials.as_ref() {
+                //
+                // REQ-0013: 確認のどこかがリダイレクトを経た時は、同じホストの
+                // 別の場所が読めることしか分からないので、認証情報を使わない
+                // （匿名で取得できた内容だけを扱う）。
+                let redirected = redirected || token_redirected || check_redirected;
+                let credentials = upstream.credentials.as_ref().filter(|_| !redirected);
+                match credentials {
                     Some(credentials) => registry_auth::fetch_bearer_token(
                         &self.token_client,
                         upstream,
@@ -481,11 +512,39 @@ impl OciBlobSource {
                     .ok_or_else(|| BlobFetchError::UntrustedRealm {
                         upstream: upstream.id.clone(),
                         realm: challenge.realm.clone(),
-                    })?,
-                    None => anonymous_token,
-                };
-                Ok(RegistryAuth::Bearer(token))
+                    })
+                    .map(|token| ResolvedAuth {
+                        auth: RegistryAuth::Bearer(token),
+                        anonymous: Some(anonymous_token),
+                    }),
+                    None => Ok(ResolvedAuth::anonymous(RegistryAuth::Bearer(
+                        anonymous_token,
+                    ))),
+                }
             }
+        }
+    }
+
+    /// マニフェストの要求を送る。運用者の認証情報で得たトークンの要求は追わず、
+    /// リダイレクトされたら匿名のトークンで送り直す（REQ-0013: 認証情報で
+    /// 取得してよいのは、匿名で読めることを確かめた場所の内容だけ）。
+    async fn send_manifest(
+        request: reqwest::RequestBuilder,
+        resolved: &ResolvedAuth,
+    ) -> reqwest::Result<(reqwest::Response, bool)> {
+        let RegistryAuth::Bearer(token) = &resolved.auth else {
+            return registry_auth::send_following(request).await;
+        };
+        let Some(anonymous) = &resolved.anonymous else {
+            return registry_auth::send_following(request.bearer_auth(token)).await;
+        };
+        let retry = request.try_clone();
+        let response = request.bearer_auth(token).send().await?;
+        match retry {
+            Some(retry) if response.status().is_redirection() => {
+                registry_auth::send_following(retry.bearer_auth(anonymous)).await
+            }
+            _ => Ok((response, false)),
         }
     }
 
@@ -505,19 +564,16 @@ impl OciBlobSource {
         upstream: &Upstream,
         repository: &str,
         tag: &str,
-        auth: &RegistryAuth,
+        auth: &ResolvedAuth,
         accept: &[&str],
     ) -> Option<String> {
         let url = format!("{}/v2/{repository}/manifests/{tag}", upstream.base_url);
-        let mut request = self
+        let request = self
             .probe_client
             .head(&url)
             .header(reqwest::header::ACCEPT, accept.join(","))
             .timeout(ANONYMOUS_ACCESS_PROBE_TIMEOUT);
-        if let RegistryAuth::Bearer(token) = auth {
-            request = request.bearer_auth(token);
-        }
-        let (response, _) = registry_auth::send_following(request).await.ok()?;
+        let (response, _) = Self::send_manifest(request, auth).await.ok()?;
         if !response.status().is_success() {
             return None;
         }
@@ -548,7 +604,7 @@ impl OciBlobSource {
         repository: &str,
         reference: &str,
         reference_digest: Option<&str>,
-        auth: &RegistryAuth,
+        auth: &ResolvedAuth,
         accept: &[&str],
         max_bytes: u64,
     ) -> Result<(bytes::Bytes, String), BlobFetchError> {
@@ -560,14 +616,11 @@ impl OciBlobSource {
             upstream: upstream.id.clone(),
             source,
         };
-        let mut request = self
+        let request = self
             .probe_client
             .get(&url)
             .header(reqwest::header::ACCEPT, accept.join(","));
-        if let RegistryAuth::Bearer(token) = auth {
-            request = request.bearer_auth(token);
-        }
-        let (mut response, followed) = registry_auth::send_following(request)
+        let (mut response, followed) = Self::send_manifest(request, auth)
             .await
             .map_err(|err| pull_err(OciDistributionError::RequestError(err)))?;
         let status = response.status();
@@ -644,7 +697,7 @@ impl OciBlobSource {
         object_path: &str,
         anonymous_token: &str,
         accept: Option<&[&str]>,
-    ) -> AnonymousAccessOutcome {
+    ) -> (AnonymousAccessOutcome, bool) {
         let url = format!("{}/v2/{repository}/{object_path}", upstream.base_url);
         let mut request = self
             .probe_client
@@ -670,7 +723,7 @@ impl OciBlobSource {
             None => request.send().await.map(|response| (response, false)),
         };
         let Ok((response, followed)) = answer else {
-            return AnonymousAccessOutcome::Unavailable;
+            return (AnonymousAccessOutcome::Unavailable, false);
         };
         let status = response.status();
         let is_trusted_redirect = accept.is_none()
@@ -683,7 +736,7 @@ impl OciBlobSource {
         let other_page = followed
             && status.is_success()
             && !is_manifest_answer(&response, accept.unwrap_or_default());
-        if other_page {
+        let outcome = if other_page {
             AnonymousAccessOutcome::Denied
         } else if status.is_success() || is_trusted_redirect {
             AnonymousAccessOutcome::Allowed
@@ -700,7 +753,8 @@ impl OciBlobSource {
             // 可能性があり、非公開化（Denied）と区別する
             // （セキュリティレビュー2回目の指摘）。
             AnonymousAccessOutcome::Unavailable
-        }
+        };
+        (outcome, followed)
     }
 }
 
@@ -904,7 +958,8 @@ impl BlobOpener for OciBlobSource {
         let object_path = format!("blobs/{digest}");
         let auth = self
             .resolve_auth(upstream, repository, &object_path, None)
-            .await?;
+            .await?
+            .auth;
         let (client, registry) = self.client_and_registry(upstream)?;
         let reference =
             Reference::with_digest(registry, repository.to_string(), digest.to_string());
@@ -2293,5 +2348,174 @@ mod access_claim_tests {
     fn decode_base64url_does_not_drop_trailing_byte_on_exact_groups() {
         let encoded = base64url_encode(b"abc"); // 3バイト = 4文字ちょうど
         assert_eq!(decode_base64url(&encoded).unwrap(), b"abc");
+    }
+}
+
+/// 運用者の認証情報を使う経路のリダイレクト（REQ-0013 / REQ-0108）。認証情報は
+/// HTTPS の上流にしか使わないため、テスト用の上流（HTTP）で通せるようにして、
+/// サーバを通して確かめる。
+#[cfg(test)]
+mod credential_redirect_tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use tower::ServiceExt;
+    use wiremock::matchers::{header, header_exists, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use crate::registry_auth::PLAINTEXT_CREDENTIALS_FOR_TEST;
+    use crate::routing::{RoutingConfig, Upstream, UpstreamCredentials};
+    use crate::server::{build_router_shared, AppState};
+
+    const MANIFEST: &str = "/v2/library/app/manifests/latest";
+
+    fn manifest() -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_raw(
+            br#"{"schemaVersion":2}"#.to_vec(),
+            "application/vnd.oci.image.manifest.v1+json",
+        )
+    }
+
+    fn moved_to(location: &str) -> ResponseTemplate {
+        ResponseTemplate::new(302).insert_header("Location", location)
+    }
+
+    async fn mount(server: &MockServer, verb: &str, at: &str, response: ResponseTemplate) {
+        Mock::given(method(verb))
+            .and(path(at))
+            .respond_with(response)
+            .mount(server)
+            .await;
+    }
+
+    /// 認証情報つきのトークン要求には `operator`、無ければ `anon` を返す上流。
+    /// `redirect` の問い合わせは 1 段移す。
+    async fn upstream(redirect: &str) -> MockServer {
+        let server = MockServer::start().await;
+        let challenge = format!(r#"Bearer realm="{}/token""#, server.uri());
+        mount(
+            &server,
+            "GET",
+            "/v2/library/app/tags/list",
+            ResponseTemplate::new(200),
+        )
+        .await;
+        let check =
+            ResponseTemplate::new(401).insert_header("WWW-Authenticate", challenge.as_str());
+        if redirect == "auth-check" {
+            mount(&server, "GET", "/v2/", moved_to("/moved/v2")).await;
+            mount(&server, "GET", "/moved/v2", check).await;
+        } else {
+            mount(&server, "GET", "/v2/", check).await;
+        }
+        Mock::given(method("GET"))
+            .and(path("/token"))
+            .and(header_exists("authorization"))
+            .respond_with(token("operator"))
+            .mount(&server)
+            .await;
+        if redirect == "token" {
+            mount(&server, "GET", "/token", moved_to("/moved/token")).await;
+            mount(&server, "GET", "/moved/token", token("anon")).await;
+        } else {
+            mount(&server, "GET", "/token", token("anon")).await;
+        }
+        for verb in ["HEAD", "GET"] {
+            let moved = redirect == "check" && verb == "HEAD";
+            if redirect == "fetch" && verb == "GET" {
+                // 認証情報のトークンだけが移される場所と、匿名の場所。
+                Mock::given(method("GET"))
+                    .and(path(MANIFEST))
+                    .and(header("authorization", "Bearer operator"))
+                    .respond_with(moved_to("/moved/private"))
+                    .mount(&server)
+                    .await;
+                mount(&server, "GET", MANIFEST, moved_to("/moved/m")).await;
+            } else if moved {
+                mount(&server, verb, MANIFEST, moved_to("/moved/m")).await;
+            } else {
+                mount(&server, verb, MANIFEST, manifest()).await;
+            }
+            mount(&server, verb, "/moved/m", manifest()).await;
+        }
+        server
+    }
+
+    fn token(value: &str) -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_json(serde_json::json!({ "token": value }))
+    }
+
+    /// 認証情報を付けて取得した場所と、状態コードを返す。
+    async fn fetched_with_credentials(server: &MockServer) -> (u16, Vec<String>) {
+        PLAINTEXT_CREDENTIALS_FOR_TEST.with(|flag| flag.set(true));
+        let mut upstream = Upstream::new("docker.io", server.uri());
+        upstream.credentials = Some(UpstreamCredentials::new("user", "secret"));
+        let dir = tempfile::tempdir().unwrap();
+        let config = RoutingConfig {
+            upstreams: vec![upstream],
+            probe_timeout: Duration::from_secs(2),
+            ..Default::default()
+        };
+        let state = AppState::new(config, dir.path()).with_tag_manifest_ttl(Duration::ZERO);
+        let app = build_router_shared(Arc::new(state));
+        let mut status = 0;
+        // 2 回目は再検証（`HEAD`）。
+        for _ in 0..2 {
+            let request = axum::http::Request::builder()
+                .uri(MANIFEST)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            status = app
+                .clone()
+                .oneshot(request)
+                .await
+                .unwrap()
+                .status()
+                .as_u16();
+        }
+        let used = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| {
+                request
+                    .headers
+                    .get("authorization")
+                    .is_some_and(|value| value == "Bearer operator")
+            })
+            .map(|request| format!("{} {}", request.method, request.url.path()))
+            .collect();
+        (status, used)
+    }
+
+    /// リダイレクトが無ければ、認証情報で取得する。
+    #[tokio::test]
+    async fn credentials_are_used_when_nothing_is_redirected() {
+        let server = upstream("").await;
+        let (status, used) = fetched_with_credentials(&server).await;
+        assert_eq!(status, 200);
+        assert!(used.contains(&format!("GET {MANIFEST}")), "{used:?}");
+    }
+
+    /// REQ-0013: 匿名の確認のどこかがリダイレクトを経たら、認証情報で取得しない。
+    #[tokio::test]
+    async fn credentials_are_not_used_after_a_redirected_check() {
+        for redirect in ["check", "token", "auth-check"] {
+            let server = upstream(redirect).await;
+            let (status, used) = fetched_with_credentials(&server).await;
+            assert_eq!(status, 200, "{redirect}");
+            assert!(used.is_empty(), "{redirect}: {used:?}");
+        }
+    }
+
+    /// REQ-0013: 認証情報の取得がリダイレクトされたら追わず、匿名で取り直す。
+    #[tokio::test]
+    async fn a_redirected_fetch_with_credentials_is_repeated_anonymously() {
+        let server = upstream("fetch").await;
+        let (status, used) = fetched_with_credentials(&server).await;
+        assert_eq!(status, 200);
+        assert!(!used.is_empty());
+        assert!(used.iter().all(|at| !at.contains("/moved/")), "{used:?}");
     }
 }
