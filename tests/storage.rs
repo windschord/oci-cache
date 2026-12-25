@@ -3045,7 +3045,7 @@ mod expire {
     use axum::http::Request as HttpRequest;
     use oci_cache::config::Config;
     use oci_cache::routing::{RoutingConfig, Upstream};
-    use oci_cache::server::{build_admin_router, build_router_shared, AppState};
+    use oci_cache::server::{build_admin_router, build_router_shared, AppState, RepairSchedule};
     use oci_cache::storage::PruneStage;
     use std::path::Path;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -4144,6 +4144,113 @@ mod expire {
         let status = deny(&admin, "tag", &format!("{REPO}:a")).await;
 
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    /// 稼働中に壊れた記録は、拒否も取り直しの対象も無くても見つけて直す。
+    #[tokio::test]
+    async fn a_record_damaged_while_running_is_repaired_without_a_request() {
+        for name in ["expired.json", "expired.json.bak"] {
+            let (upstream, _server) = upstream_with(&["a", "b"]).await;
+            let root = tempdir().unwrap();
+            expire_and_forget_states(&upstream, root.path()).await;
+            let (state, app) = restart(&upstream, root.path()).await;
+            assert_eq!(get(&app, REPO, "b").await.0, StatusCode::OK);
+            let repair = state.spawn_repair(quick_schedule(), None);
+            // 最初の巡回が終わって、合図を待つようにする。
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let record = root.path().join("upstreams/docker.io").join(name);
+            std::fs::write(&record, b"{broken").unwrap();
+
+            wait_until(|| is_json(&record)).await;
+            repair.abort();
+        }
+    }
+
+    /// 稼働中に壊れたタグ索引は起動し直すまで作り直さず、拒否の登録で知らせ続ける。
+    /// 同じ上流か別の上流の期限切れの記録を直しても変わらない。
+    #[tokio::test]
+    async fn a_tag_index_damaged_while_running_is_left_for_the_next_start() {
+        for index_upstream in ["docker.io", "ghcr.io"] {
+            let (upstream, _server) = upstream_with(&["a"]).await;
+            let root = tempdir().unwrap();
+            expire_and_forget_states(&upstream, root.path()).await;
+            let (state, _app) = restart(&upstream, root.path()).await;
+            let (reports, mut passes) = tokio::sync::mpsc::unbounded_channel();
+            let repair = state.spawn_repair(quick_schedule(), Some(reports));
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let dir = root.path().join("upstreams").join(index_upstream);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("index.json"), b"{broken").unwrap();
+            // 直さない異常のために、巡回を起こさない。
+            while passes.try_recv().is_ok() {}
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert!(passes.try_recv().is_err());
+            let record = expired_record(root.path());
+            std::fs::write(&record, b"{broken").unwrap();
+
+            wait_until(|| is_json(&record)).await;
+            let admin = build_admin_router(state.clone(), TOKEN);
+            assert_ne!(deny(&admin, "repository", REPO).await, StatusCode::OK);
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(std::fs::read(dir.join("index.json")).unwrap(), b"{broken");
+            assert!(listed_as_unreadable(&admin).await);
+            repair.abort();
+        }
+    }
+
+    /// 稼働中に壊れた期限切れの記録は写しから作り直し、壊れている間に登録した拒否も
+    /// 操作なしで導出し直す。
+    #[tokio::test]
+    async fn a_denial_registered_during_damage_takes_effect_without_a_restart() {
+        let (upstream, _server) = upstream_with(&["a"]).await;
+        let root = tempdir().unwrap();
+        expire_and_forget_states(&upstream, root.path()).await;
+        let (state, app) = restart(&upstream, root.path()).await;
+        let record = expired_record(root.path());
+        // 作り直しの書き込みを失敗させ、壊れている間に登録する。
+        let blocker = record.with_extension("json.tmp");
+        std::fs::create_dir(&blocker).unwrap();
+        std::fs::write(&record, b"{broken").unwrap();
+        let repair = state.spawn_repair(quick_schedule(), None);
+        let admin = build_admin_router(state.clone(), TOKEN);
+        assert_ne!(deny(&admin, "repository", REPO).await, StatusCode::OK);
+        assert!(listed_as_unreadable(&admin).await);
+
+        std::fs::remove_dir(&blocker).unwrap();
+
+        let denied = digest_of(&manifest("a"));
+        for _ in 0..200 {
+            if get(&app, "library/other", &denied).await.0 == StatusCode::FORBIDDEN
+                && !listed_as_unreadable(&admin).await
+            {
+                repair.abort();
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("拒否が導出し直されない");
+    }
+
+    fn quick_schedule() -> RepairSchedule {
+        RepairSchedule {
+            initial_backoff: Duration::from_millis(20),
+            max_backoff: Duration::from_millis(200),
+        }
+    }
+
+    fn is_json(path: &Path) -> bool {
+        std::fs::read(path)
+            .is_ok_and(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).is_ok())
+    }
+
+    async fn wait_until(mut done: impl FnMut() -> bool) {
+        for _ in 0..200 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("時間内に直らない");
     }
 
     /// 保存したばかりのマニフェストは、並行する退避で消さない。

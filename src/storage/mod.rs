@@ -117,6 +117,8 @@ pub struct Layout {
     list_fault: Option<ReadFault>,
     /// 使えないタグ索引について知らせた（上流, 状態）。
     index_reports: std::sync::Mutex<HashSet<(String, &'static str)>>,
+    /// 稼働中の記録の見張り（[`Layout::check_records`]）。
+    record_watch: AsyncMutex<repair::RecordWatch>,
 }
 
 impl Layout {
@@ -181,6 +183,7 @@ impl Layout {
             remove_fault: None,
             list_fault: None,
             index_reports: Default::default(),
+            record_watch: Default::default(),
         };
         layout.resume_tag_clock();
         Ok(layout)

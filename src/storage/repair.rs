@@ -26,7 +26,9 @@
 //! 検査（REQ-0077）が見つける。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use tokio::io::AsyncReadExt;
 
@@ -63,13 +65,35 @@ pub struct DamagedManifest {
     pub sources: Vec<ManifestSource>,
 }
 
-/// 使えないタグ索引と期限切れの記録（[`Layout::faulty_tag_indexes`]）。
+/// 使えないタグ索引（[`Layout::faulty_tag_indexes`]）。
 pub(crate) struct FaultyIndexes {
-    /// 読み取れないか解析できない索引か期限切れの記録がある上流。上流の一覧そのものを読めない時は
+    /// 読み取れないか解析できない索引がある上流。上流の一覧そのものを読めない時は
     /// 空文字列を 1 つ持つ。
     pub upstream_ids: BTreeSet<String>,
     /// そのうち、解析できないものの数。
     pub broken: usize,
+}
+
+/// 見張る期限切れの記録のファイル。`.broken` は、不完全の印の終わりを知るために見る。
+const EXPIRED_FILES: [&str; 3] = ["expired.json", "expired.json.bak", "expired.json.broken"];
+
+/// ファイルごとの inode・大きさ・更新時刻。無ければ `None`。
+type RecordStamps = [Option<(u64, u64, i64, i64, i64, i64)>; EXPIRED_FILES.len()];
+
+/// 上流ごとの、前に読んだ時のファイルの情報と、正しかったか。
+#[derive(Default)]
+pub(super) struct RecordWatch {
+    records: HashMap<String, (RecordStamps, bool)>,
+    full_at: Option<Instant>,
+}
+
+/// [`Layout::repair_expired_records`] の結果。
+#[derive(Default)]
+pub(crate) struct ExpiredCheck {
+    /// 壊れていた記録を直した。
+    pub repaired: bool,
+    /// 直せない記録が新しくできた。
+    pub newly_faulty: bool,
 }
 
 /// 保存されているマニフェストを読んだ結果。
@@ -92,26 +116,29 @@ pub(crate) enum LocalManifest {
 const EIO: i32 = 5;
 
 impl Layout {
-    /// 壊れたタグ索引を作り直す（REQ-0098）。作り直した上流の数を返す。
+    /// 壊れたタグ索引を作り直す（REQ-0098）。作り直した上流の数を返す。起動の時と、
+    /// 起動の時に使えなかった索引の再試行で呼ぶ。
     ///
     /// 失敗しても起動は続ける。索引を使えない上流があるうちは、回収を見送り、退避は
     /// 再検証状態を代わりに使う（`compute_protected_set`）。
     pub async fn rebuild_broken_tag_indexes(&self) -> usize {
         let upstream_ids = match self.list_upstream_ids().await {
-            Ok(ids) => ids,
+            Ok(ids) => {
+                self.clear_index_report("", "list");
+                ids
+            }
             Err(err) => {
-                tracing::error!(%err, "上流のタグの記録の一覧を読めず、壊れた記録を確かめられません");
+                if self.first_index_report("", "list") {
+                    tracing::error!(%err, "上流のタグの記録の一覧を読めず、壊れた記録を確かめられません");
+                }
                 return 0;
             }
         };
-        let states: Vec<TagStateKey> = self
-            .tag_state_records
-            .as_ref()
-            .map(|records| records.tag_states())
-            .unwrap_or_default();
         let mut rebuilt = 0;
         for upstream_id in upstream_ids {
             let _guard = self.tag_write_lock.lock().await;
+            // 配信中にも作り直すので、排他の中で読む（直前に解決したタグを落とさない）。
+            let states = self.tag_states_snapshot();
             self.check_expired_index(&upstream_id, &states).await;
             let index = match self.tag_index(&upstream_id) {
                 Ok(index) => index,
@@ -210,7 +237,7 @@ impl Layout {
             .insert((upstream_id.to_string(), state))
     }
 
-    /// 使えないタグ索引か、直す必要がある期限切れの記録（REQ-0094）がある上流を返す。
+    /// 使えないタグ索引がある上流を返す。
     pub(crate) async fn faulty_tag_indexes(&self) -> FaultyIndexes {
         let mut faulty = FaultyIndexes {
             upstream_ids: BTreeSet::new(),
@@ -226,16 +253,90 @@ impl Layout {
                 Ok(index) => index.damage().await.map(|damage| damage.is_some()),
                 Err(_) => Err(std::io::ErrorKind::Other.into()),
             };
-            let expired = self.expired_index_damaged(&upstream_id).await;
-            if matches!(damage, Ok(true)) || matches!(expired, Ok(true)) {
-                faulty.broken += 1;
-            }
-            if matches!((damage, expired), (Ok(false), Ok(false))) {
-                continue;
+            match damage {
+                Ok(false) => continue,
+                Ok(true) => faulty.broken += 1,
+                Err(_) => {}
             }
             faulty.upstream_ids.insert(upstream_id);
         }
         faulty
+    }
+
+    /// 期限切れの記録を確かめ、壊れていれば作り直す（REQ-0094）。起動の時だけでなく
+    /// 稼働中にも呼ぶ。タグ索引はここでは作り直さない。
+    ///
+    /// ファイルの情報（置き換え・大きさ・時刻）が前に正しいと確かめた時と同じ上流は
+    /// 読み直さない。情報が変わらない壊れ方と読み取りの誤りのために、`full_after` が
+    /// 経っていれば全て読み直す。直せていない記録は毎回読み直す。
+    pub(crate) async fn repair_expired_records(&self, full_after: Duration) -> ExpiredCheck {
+        let mut check = ExpiredCheck::default();
+        let mut watch = self.record_watch.lock().await;
+        let upstream_ids = match self.list_upstream_ids().await {
+            Ok(ids) => ids,
+            Err(err) => {
+                if self.first_index_report("", "list") {
+                    tracing::error!(%err, "上流のタグの記録の一覧を読めず、壊れた記録を確かめられません");
+                }
+                return check;
+            }
+        };
+        self.clear_index_report("", "list");
+        let full = watch.full_at.is_none_or(|at| at.elapsed() >= full_after);
+        if full {
+            watch.full_at = Some(Instant::now());
+        }
+        for upstream_id in upstream_ids {
+            // 読む前に取る（読んでいる間の変更を、次の回に見落とさない）。
+            let seen = self.expired_stamps(&upstream_id).await;
+            let previous = watch.records.get(&upstream_id);
+            let was_sound = previous.is_none_or(|(_, sound)| *sound);
+            if !full && was_sound && previous.is_some_and(|(stamps, _)| *stamps == seen) {
+                continue;
+            }
+            let _guard = self.tag_write_lock.lock().await;
+            let damaged = !matches!(self.expired_index_damaged(&upstream_id).await, Ok(false));
+            // 配信中にも作り直すので、排他の中で読む（直前に解決したタグを落とさない）。
+            let states = if damaged {
+                self.tag_states_snapshot()
+            } else {
+                Vec::new()
+            };
+            // 正しい記録でも呼ぶ（終わった不完全の印を外し、知らせを戻す）。
+            self.check_expired_index(&upstream_id, &states).await;
+            let sound =
+                !damaged || matches!(self.expired_index_damaged(&upstream_id).await, Ok(false));
+            check.repaired |= sound && (damaged || !was_sound);
+            check.newly_faulty |= was_sound && !sound;
+            watch.records.insert(upstream_id, (seen, sound));
+        }
+        check
+    }
+
+    fn tag_states_snapshot(&self) -> Vec<TagStateKey> {
+        self.tag_state_records
+            .as_ref()
+            .map(|records| records.tag_states())
+            .unwrap_or_default()
+    }
+
+    async fn expired_stamps(&self, upstream_id: &str) -> RecordStamps {
+        let dir = self.root.join("upstreams").join(upstream_id);
+        let mut stamps = RecordStamps::default();
+        for (stamp, name) in stamps.iter_mut().zip(EXPIRED_FILES) {
+            // 無いことと調べられないことは区別しない（どちらも読んで確かめる側が扱う）。
+            *stamp = tokio::fs::metadata(dir.join(name)).await.ok().map(|meta| {
+                (
+                    meta.ino(),
+                    meta.len(),
+                    meta.mtime(),
+                    meta.mtime_nsec(),
+                    meta.ctime(),
+                    meta.ctime_nsec(),
+                )
+            });
+        }
+        stamps
     }
 
     /// タグの記録、`denied`（拒否リストのダイジェスト）、捨てた印から辿れる

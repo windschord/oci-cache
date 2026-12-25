@@ -305,6 +305,11 @@ impl AppState {
         self.layout.rebuild_broken_tag_indexes().await;
         let faulty = self.layout.faulty_tag_indexes().await;
         self.repairs.set_faulty_indexes(faulty.upstream_ids);
+        self.discard_damaged().await;
+    }
+
+    /// 壊れたマニフェストを捨てて、取り直しの対象にする（REQ-0099）。
+    async fn discard_damaged(&self) {
         let denied: Vec<String> = self
             .deny
             .list()

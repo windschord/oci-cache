@@ -198,6 +198,8 @@ pub(crate) struct Repairs {
     registration_wait: Mutex<Option<Duration>>,
     /// 直前の登録の待ちが時間切れになり、その後の巡回がまだ終わっていない。
     upstream_slow: AtomicBool,
+    /// 期限切れの記録を直した後、次の巡回で内容を確かめる。
+    expired_repaired: AtomicBool,
     /// 使えないタグの記録がある上流。空でなければ裏でやり直す。
     faulty_indexes: Mutex<BTreeSet<String>>,
     wake: Notify,
@@ -258,6 +260,14 @@ impl Repairs {
     /// 最後の巡回か登録で、読めないタグの記録があったか。
     pub(crate) fn has_unreadable_records(&self) -> bool {
         self.unreadable_records.lock().unwrap().1
+    }
+
+    /// 記録を全て読み直す間隔（再試行の間隔の上限と同じ）。
+    fn full_check_interval(&self) -> Duration {
+        self.retry_interval
+            .lock()
+            .unwrap()
+            .unwrap_or(RepairSchedule::default().max_backoff)
     }
 
     pub(crate) fn wake(&self) {
@@ -882,6 +892,15 @@ async fn retry_tag_indexes(state: &Arc<AppState>) -> bool {
     state.repairs.faulty_indexes.lock().unwrap().is_empty()
 }
 
+/// 期限切れの記録を確かめて直し、拒否を導出し直す巡回が要るかを返す。
+async fn repair_expired(state: &AppState, full_after: Duration) -> bool {
+    let check = state.layout().repair_expired_records(full_after).await;
+    if check.repaired {
+        state.repairs.expired_repaired.store(true, Ordering::SeqCst);
+    }
+    check.repaired || check.newly_faulty
+}
+
 /// 修復と導出を 1 回巡回する。`attempted` は、間を置かない巡回の中ですでに修復
 /// できたか取得できないと分かったもの（対象に残り続けても、続けて試さない）。
 pub(crate) async fn run_pass(state: Arc<AppState>, attempted: HashSet<String>) -> RepairReport {
@@ -945,6 +964,17 @@ async fn pass(state: &Arc<AppState>, attempted: &HashSet<String>) -> RepairRepor
     let mut report = RepairReport::default();
     let started = state.repairs.now();
     let indexes_readable = retry_tag_indexes(state).await;
+    // 拒否が記録を読めなかった時は、待たずに全て読み直す。
+    let full_after = if state.repairs.has_unreadable_records() {
+        Duration::ZERO
+    } else {
+        state.repairs.full_check_interval()
+    };
+    repair_expired(state, full_after).await;
+    if state.repairs.expired_repaired.swap(false, Ordering::SeqCst) {
+        // 直した記録から辿れる内容も確かめる。
+        state.discard_damaged().await;
+    }
     let mut failed = false;
     let mut derived = derive_again(state, &mut failed).await;
     queue_discarded(state).await;
@@ -1404,20 +1434,36 @@ pub(crate) fn spawn(
             if backoff.is_none() {
                 delay = schedule.initial_backoff;
             }
-            let Some(wait) = wait_before_next(&report, backoff, schedule.initial_backoff) else {
-                state.repairs.wake.notified().await;
-                continue;
-            };
-            tokio::select! {
-                () = tokio::time::sleep(wait) => {
-                    if backoff == Some(wait) {
-                        delay = (delay * 2).min(schedule.max_backoff);
+            let wait = wait_before_next(&report, backoff, schedule.initial_backoff);
+            let deadline = wait.map(|wait| Instant::now() + wait);
+            loop {
+                tokio::select! {
+                    () = sleep_until_some(deadline) => {
+                        if backoff == wait {
+                            delay = (delay * 2).min(schedule.max_backoff);
+                        }
+                        break;
+                    }
+                    () = state.repairs.wake.notified() => break,
+                    // 稼働中に壊れた記録は、合図が無くても見つける。
+                    () = tokio::time::sleep(schedule.initial_backoff) => {
+                        let full_after = state.repairs.full_check_interval();
+                        if repair_expired(&state, full_after).await {
+                            break;
+                        }
                     }
                 }
-                () = state.repairs.wake.notified() => {}
             }
         }
     })
+}
+
+/// `deadline` まで待つ。無ければ終わらない。
+async fn sleep_until_some(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
 }
 
 #[cfg(test)]
