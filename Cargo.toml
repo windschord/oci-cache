@@ -57,7 +57,7 @@ figment = { version = "0.10", features = ["toml", "env"] }
 # 観測（REQ-0044）
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
-metrics = "0.24"
+metrics = "0.25"
 # 待ち受けや送出の機能（既定の features）は使わない。本体のルータで render した内容を返す
 metrics-exporter-prometheus = { version = "0.18", default-features = false }
 
