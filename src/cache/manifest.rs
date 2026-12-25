@@ -241,7 +241,7 @@ impl OciManifestSource {
         tag: &str,
         accepted_media_types: &[&str],
     ) -> Result<(bytes::Bytes, String), BlobFetchError> {
-        let (_client, registry) = self.inner.client_and_registry(upstream)?;
+        let registry = self.inner.registry_of(upstream)?;
         let reference = Reference::with_tag(registry, repository.to_string(), tag.to_string());
         self.pull(upstream, repository, &reference, accepted_media_types)
             .await
@@ -298,7 +298,7 @@ impl OciManifestSource {
         repository: &str,
         digest: &str,
     ) -> Result<bytes::Bytes, BlobFetchError> {
-        let (_client, registry) = self.inner.client_and_registry(upstream)?;
+        let registry = self.inner.registry_of(upstream)?;
         let reference =
             Reference::with_digest(registry, repository.to_string(), digest.to_string());
         let (content, _returned_digest) = self
@@ -918,12 +918,10 @@ impl ManifestCache {
             // Authorization Bypass）。stale 応答は一時的な到達不能エラー
             // （下の `Err(err)` 節）に限り、認証・認可関連の失敗はそのまま
             // 返す。`resolve_auth` 内の判定（`AuthenticationRequired` /
-            // `UntrustedRealm`）だけでなく、トークン登録（`client.auth`、
-            // `BlobFetchError::Auth`）や実際の取得（`pull_manifest_raw`、
-            // `BlobFetchError::Pull`）が 401/403 を返す経路も同じ Authorization
-            // Bypass になりうる（CodeRabbit レビュー指摘2回目: 匿名確認は
-            // 成功したが、このリポジトリ自体が非公開化された場合に、この
-            // 経路を見落としていた）。
+            // `UntrustedRealm`）だけでなく、実際の取得（`BlobFetchError::Pull`）が
+            // 401/403 を返す経路も同じ Authorization Bypass になりうる
+            // （CodeRabbit レビュー指摘2回目: 匿名確認は成功したが、このリポジトリ自体が
+            // 非公開化された場合に、この経路を見落としていた）。
             Err(err) if is_authorization_denial(&err) => Err(err.into()),
             // REQ-0076: 上流が付けた `Docker-Content-Digest` と受信内容から計算した
             // ダイジェストが食い違う場合（`oci-client` が `DigestError` で検出する）は、
@@ -1243,33 +1241,24 @@ fn is_digest_mismatch(err: &BlobFetchError) -> bool {
 ///
 /// `resolve_auth` 内で検出される `AuthenticationRequired` / `UntrustedRealm`
 /// だけでなく、匿名確認（`GET /v2/`）自体は成功したがこのリポジトリ個別に
-/// 401/403 が返る経路（`client.auth` の `BlobFetchError::Auth`、
-/// `pull_manifest_raw` の `BlobFetchError::Pull`）も同じ Authorization
+/// 401/403 が返る経路（実際の取得の `BlobFetchError::Pull`）も同じ Authorization
 /// Bypass になりうる（CodeRabbit レビュー指摘）。これらを一時的な到達不能
 /// エラーと区別せずに stale フォールバックすると、非公開化された内容を
-/// 認証情報を持たない利用者へ配信し続けてしまう。
-///
-/// `BlobFetchError::Auth` は `client.auth()`（トークンの登録）の失敗を
-/// 包むが、その原因は認可拒否に限らない（ネットワーク断・応答の解釈
-/// 失敗等も同じ型で返る）ため、`Pull` と同様に `source` の内容で判定する
-/// （CodeRabbit レビュー指摘2回目: 一律に認可拒否と断定すると、本来は
-/// stale で救えたはずの一時的な失敗まで即時エラーにしてしまう）。
+/// 認証情報を持たない利用者へ配信し続けてしまう。`Pull` はネットワーク断や応答の
+/// 解釈失敗でも返るので、`source` の内容で判定する。
 pub(crate) fn is_authorization_denial(err: &BlobFetchError) -> bool {
     match err {
         BlobFetchError::AuthenticationRequired { .. }
         | BlobFetchError::AnonymousTokenUnavailable { .. }
         | BlobFetchError::UntrustedRealm { .. } => true,
-        BlobFetchError::Auth { source, .. } | BlobFetchError::Pull { source, .. } => {
-            is_unauthorized_or_denied(source)
-        }
+        BlobFetchError::Pull { source, .. } => is_unauthorized_or_denied(source),
         _ => false,
     }
 }
 
 fn is_unauthorized_or_denied(err: &OciDistributionError) -> bool {
     match err {
-        // `client.auth()` 内部のトークン要求が非 200 を返した場合
-        // （トークン発行元が認可を拒否した場合）。
+        // `oci-client` の誤りの型で、認証そのものの失敗を表すもの。
         OciDistributionError::AuthenticationFailure(_) => true,
         OciDistributionError::UnauthorizedError { .. } => true,
         OciDistributionError::RegistryError { envelope, .. } => envelope
@@ -1311,14 +1300,9 @@ mod tests {
 
     use super::*;
 
-    // `client.auth()` に `RegistryAuth::Bearer` を渡す現在の呼び方では
-    // 常に即座に成功する（oci-client の `_auth` は Bearer を渡された場合
-    // ネットワークに触れず値をそのまま返す）ため、`BlobFetchError::Auth`
-    // は結合テストでは再現できない。判定ロジックそのものを単体で確認する。
-
     #[test]
     fn authentication_failure_is_treated_as_authorization_denial() {
-        let err = BlobFetchError::Auth {
+        let err = BlobFetchError::Pull {
             upstream: "docker.io".to_string(),
             source: OciDistributionError::AuthenticationFailure("denied".to_string()),
         };
@@ -1326,11 +1310,11 @@ mod tests {
     }
 
     #[test]
-    fn transient_auth_registration_failure_is_not_treated_as_authorization_denial() {
-        // CodeRabbit レビュー指摘: `BlobFetchError::Auth` を一律に認可拒否と
+    fn a_general_failure_is_not_treated_as_authorization_denial() {
+        // CodeRabbit レビュー指摘: 取得の失敗を一律に認可拒否と
         // 断定すると、認可とは無関係な一時的な失敗（ここでは汎用エラーで
         // 代用）まで stale フォールバックの対象外にしてしまう。
-        let err = BlobFetchError::Auth {
+        let err = BlobFetchError::Pull {
             upstream: "docker.io".to_string(),
             source: OciDistributionError::GenericError(Some("timeout".to_string())),
         };

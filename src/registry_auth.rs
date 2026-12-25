@@ -205,7 +205,7 @@ impl Default for UpstreamTimeouts {
 }
 
 /// 1 つの問い合わせで追うリダイレクトの段数の上限。
-const MAX_REDIRECTS: usize = 5;
+pub(crate) const MAX_REDIRECTS: usize = 5;
 
 /// 最初の応答より後の、追う全ての段と本文の読み取りにかける時間の上限（段ごとの
 /// 接続と読み取りの期限とは別に、段数や少しずつ届く本文で待ち時間が延び続けない

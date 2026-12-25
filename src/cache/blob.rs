@@ -1,3 +1,5 @@
+mod fetch;
+
 use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -6,10 +8,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use oci_client::client::{Client, ClientConfig, ClientProtocol};
 use oci_client::errors::OciDistributionError;
 use oci_client::secrets::RegistryAuth;
-use oci_client::{Reference, RegistryOperation};
 use tokio::io::{AsyncWrite, BufWriter};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -64,12 +64,6 @@ pub enum BlobFetchError {
     AnonymousAccessUnavailable {
         upstream: String,
         repository: String,
-    },
-    #[error("上流レジストリ '{upstream}' への認証に失敗しました")]
-    Auth {
-        upstream: String,
-        #[source]
-        source: OciDistributionError,
     },
     #[error("上流レジストリ '{upstream}' からの blob 取得に失敗しました")]
     Pull {
@@ -188,20 +182,13 @@ impl ResolvedAuth {
     }
 }
 
-/// `oci-client` の `pull_blob_stream` による実際の取得。
-///
-/// 上流ごとに `oci_client::Client` を保持する。`Client` はトークン
-/// キャッシュを内部に持つため、上流ごとに使い回さないと匿名取得でも
-/// 必要になる docker.io のトークン取得を毎回やり直すことになる。
+/// 上流からの実際の取得。
 pub struct OciBlobSource {
-    clients: Mutex<HashMap<String, Client>>,
     /// 上流ごとに一度確認した認証方式（`AuthShape`）。`realm` の検証は
     /// 初回確認時に済んでいるため、以降は `GET /v2/` への再問い合わせを
     /// 省略できる。
     auth_shapes: Mutex<HashMap<String, AuthShape>>,
-    /// REQ-0090: 上流との通信の期限。
-    timeouts: Option<UpstreamTimeouts>,
-    /// マニフェストとトークンの問い合わせでリダイレクトを追う時間の上限（REQ-0108）。
+    /// リダイレクトを追う時間の上限（REQ-0108 / REQ-0109）。
     redirect_budget: Duration,
     /// 確認がリダイレクトされて認証情報を使わないことを、知らせた上流。
     unused_credentials_reported: Mutex<std::collections::HashSet<String>>,
@@ -236,17 +223,14 @@ impl OciBlobSource {
     }
 
     /// REQ-0090: 上流との通信の期限（接続・読み取り）を指定して作る。
-    /// 取得に使う `oci_client::Client` と、認証の確認・トークン取得の
-    /// クライアントの全てに同じ期限を課す。
+    /// 認証の確認・トークン取得・取得のクライアントの全てに同じ期限を課す。
     pub fn with_timeouts(timeouts: UpstreamTimeouts) -> Self {
         Self::build(Some(timeouts))
     }
 
     fn build(timeouts: Option<UpstreamTimeouts>) -> Self {
         Self {
-            clients: Mutex::new(HashMap::new()),
             auth_shapes: Mutex::new(HashMap::new()),
-            timeouts,
             redirect_budget: registry_auth::REDIRECT_BUDGET,
             unused_credentials_reported: Mutex::default(),
             probe_client: registry_auth::new_token_client_with(timeouts),
@@ -254,28 +238,9 @@ impl OciBlobSource {
         }
     }
 
-    /// `manifest` モジュールもマニフェストの取得で同じクライアント・認証
-    /// キャッシュを再利用するため `pub(crate)`。
-    pub(crate) fn client_and_registry(
-        &self,
-        upstream: &Upstream,
-    ) -> Result<(Client, String), BlobFetchError> {
-        let (registry, protocol) = parse_upstream_url(&upstream.base_url)?;
-        let mut clients = self.clients.lock().unwrap();
-        let client = match clients.get(&upstream.id) {
-            Some(client) => client.clone(),
-            None => {
-                let client = Client::new(ClientConfig {
-                    protocol,
-                    connect_timeout: self.timeouts.map(|t| t.connect),
-                    read_timeout: self.timeouts.map(|t| t.read),
-                    ..Default::default()
-                });
-                clients.insert(upstream.id.clone(), client.clone());
-                client
-            }
-        };
-        Ok((client, registry))
+    /// マニフェストの参照に使うレジストリホスト（`manifest` モジュール用）。
+    pub(crate) fn registry_of(&self, upstream: &Upstream) -> Result<String, BlobFetchError> {
+        parse_upstream_url(&upstream.base_url)
     }
 
     /// 上流が要求する認証方式（`AuthShape`）を確認する。初回はキャッシュに
@@ -343,12 +308,8 @@ impl OciBlobSource {
 
     /// 上流が要求する認証方式を確認する。
     ///
-    /// `oci_client::Client::auth` は `WWW-Authenticate` の `realm` を検証
-    /// せずに使う（`RegistryAuth::Anonymous` / `Basic` を渡した場合、
-    /// challenge が示す `realm` へ無条件にトークンを取りに行く）ため、
-    /// ここで `registry_auth::realm_is_trusted` による検証を済ませてから
-    /// `RegistryAuth::Bearer` として渡す。これにより `oci_client` 内部が
-    /// 未検証の `realm` へリクエストする経路（SSRF）を経由しない。
+    /// トークンは、`registry_auth::realm_is_trusted` で確かめた発行元からだけ
+    /// 取得する（SSRF を防ぐ）。
     /// `manifest` モジュールもマニフェストの取得で同じ認証解決を再利用する
     /// ため `pub(crate)`。
     ///
@@ -388,8 +349,7 @@ impl OciBlobSource {
             } => {
                 // `scope` はリポジトリごとに異なるため、キャッシュ済みの
                 // `realm` / `service` に対して呼び出しのたびに組み立てる
-                // (oci_client 自身も challenge の scope は使わず、こう
-                // 組み立てる)。
+                // (challenge の scope は使わない)。
                 let challenge = BearerChallenge {
                     realm,
                     service,
@@ -1006,52 +966,34 @@ impl BlobOpener for OciBlobSource {
             .resolve_auth(upstream, repository, &object_path, None)
             .await?
             .auth;
-        let (client, registry) = self.client_and_registry(upstream)?;
-        let reference =
-            Reference::with_digest(registry, repository.to_string(), digest.to_string());
-
-        // `oci_client::Client::auth` は `RegistryAuth::Anonymous` を渡しても
-        // 内部でもう一度 `GET /v2/` を行う（`Bearer` だけが即座に返る）。
-        // 匿名だと判明している上流ではこの呼び出し自体を省略する。トークン
-        // を要求されない上流では `auth_store` に何も登録されないため、
-        // 実際の blob 取得も無認証のまま正しく進む。
-        if !matches!(auth, RegistryAuth::Anonymous) {
-            client
-                .auth(&reference, &auth, RegistryOperation::Pull)
-                .await
-                .map_err(|source| BlobFetchError::Auth {
-                    upstream: upstream.id.clone(),
-                    source,
-                })?;
-        }
-
-        let sized_stream = client
-            .pull_blob_stream(&reference, digest)
-            .await
-            .map_err(|source| BlobFetchError::Pull {
-                upstream: upstream.id.clone(),
-                source,
-            })?;
-        Ok(OpenedBlob {
-            content_length: sized_stream.content_length,
-            stream: sized_stream.stream,
+        let token = match &auth {
+            RegistryAuth::Bearer(token) => Some(token.as_str()),
+            _ => None,
+        };
+        let url = format!("{}/v2/{repository}/{object_path}", upstream.base_url);
+        fetch::open(
+            &self.probe_client,
+            &url,
+            token,
+            digest,
+            self.redirect_budget,
+        )
+        .await
+        .map_err(|source| BlobFetchError::Pull {
+            upstream: upstream.id.clone(),
+            source,
         })
     }
 }
 
-/// `base_url`（例: `https://registry-1.docker.io`）を `oci-client` が扱う
-/// レジストリホストとプロトコルに分ける。
-fn parse_upstream_url(base_url: &str) -> Result<(String, ClientProtocol), BlobFetchError> {
-    if let Some(host) = base_url.strip_prefix("https://") {
-        Ok((
-            host.trim_end_matches('/').to_string(),
-            ClientProtocol::Https,
-        ))
-    } else if let Some(host) = base_url.strip_prefix("http://") {
-        Ok((host.trim_end_matches('/').to_string(), ClientProtocol::Http))
-    } else {
-        Err(BlobFetchError::InvalidUpstreamUrl(base_url.to_string()))
-    }
+/// `base_url`（例: `https://registry-1.docker.io`）から、参照の組み立てに使う
+/// レジストリホストを取り出す。
+fn parse_upstream_url(base_url: &str) -> Result<String, BlobFetchError> {
+    base_url
+        .strip_prefix("https://")
+        .or_else(|| base_url.strip_prefix("http://"))
+        .map(|host| host.trim_end_matches('/').to_string())
+        .ok_or_else(|| BlobFetchError::InvalidUpstreamUrl(base_url.to_string()))
 }
 
 /// 一時ファイル名の重複排除に使う、プロセス内で共有する連番。

@@ -475,13 +475,8 @@ async fn digest_manifest_never_revalidated() {
     }
 }
 
-/// 同じ上流（同じ `Client`）で複数のリポジトリのマニフェストを取得しても、
-/// 後続のリポジトリが先に取得したリポジトリのトークンを誤って使い回さない
-/// （CodeRabbit レビュー指摘: `oci_client::Client` は `RegistryAuth::Bearer`
-/// を渡された場合、内部の再交渉をリポジトリ単位で行わずそのまま返すため、
-/// `client.auth` で明示的にリポジトリ単位のトークンを登録しておかないと、
-/// レジストリ単位で記憶された最初のリポジトリ用トークンを後続のリポジトリ
-/// にも使ってしまう）。
+/// 同じ上流で複数のリポジトリのマニフェストを取得しても、後続のリポジトリが
+/// 先に取得したリポジトリのトークンを使い回さない。
 #[tokio::test]
 async fn manifest_fetch_uses_correct_token_per_repository() {
     let server = MockServer::start().await;
