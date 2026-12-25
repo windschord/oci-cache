@@ -218,7 +218,11 @@ impl Layout {
     }
 
     fn expired_index(&self, upstream_id: &str) -> ExpiredIndex {
-        ExpiredIndex::new(&self.root.join("upstreams").join(upstream_id))
+        ExpiredIndex::new(
+            &self.root.join("upstreams").join(upstream_id),
+            upstream_id,
+            Arc::clone(&self.access),
+        )
     }
 
     /// 内容を保存しているか（取り直しを待つものを含む）。確かめられない時は `true`。
@@ -240,7 +244,15 @@ impl Layout {
                     self.rebuild_expired_index(upstream_id, &index, states)
                         .await
                 }
-                Ok(false) => self.clear_expired_reports(upstream_id),
+                // 印があれば、失われた記録。
+                Ok(false) => match index.is_lost() {
+                    Ok(true) => {
+                        self.rebuild_expired_index(upstream_id, &index, states)
+                            .await
+                    }
+                    Ok(false) => self.clear_expired_reports(upstream_id),
+                    Err(err) => self.report_unreadable_expired(upstream_id, &err),
+                },
                 Err(err) => self.report_unreadable_expired(upstream_id, &err),
             },
             Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
@@ -257,7 +269,7 @@ impl Layout {
         let index = self.expired_index(upstream_id);
         let main = match index.read_main().await {
             Ok(Some(record)) => record,
-            Ok(None) => return index.has_copy(),
+            Ok(None) => return Ok(index.has_copy()? || index.is_lost()?),
             Err(err) if err.kind() == std::io::ErrorKind::InvalidData => return Ok(true),
             Err(err) => return Err(err),
         };
@@ -282,13 +294,17 @@ impl Layout {
             Err(err) if err.kind() == std::io::ErrorKind::InvalidData => None,
             Err(err) => return self.report_unreadable_expired(upstream_id, &err),
         };
-        if ended || copy.as_ref() != Some(&record) {
-            if let Err(err) = index.write(&record).await {
-                if self.first_index_report(upstream_id, "expired-write") {
-                    tracing::error!(upstream = %upstream_id, %err, "期限切れのタグの記録の写しを書けません。後でやり直します");
-                }
-                return;
+        // 揃っていても、印が無ければ付ける（印を持たない版の記録、索引の作り直し）。
+        let written = if ended || copy.as_ref() != Some(&record) {
+            index.write(&record).await
+        } else {
+            index.mark(&record)
+        };
+        if let Err(err) = written {
+            if self.first_index_report(upstream_id, "expired-write") {
+                tracing::error!(upstream = %upstream_id, %err, "期限切れのタグの記録の写しか印を書けません。後でやり直します");
             }
+            return;
         }
         if ended {
             tracing::info!(upstream = %upstream_id, "expired.json.broken が無いため、期限切れのタグの記録の不完全の印を外しました");

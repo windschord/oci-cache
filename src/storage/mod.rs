@@ -957,6 +957,18 @@ impl Layout {
         Ok(upstream_ids)
     }
 
+    /// 期限切れの記録を確かめる対象の上流。ディレクトリがある上流と、記録の印が
+    /// ある上流（ディレクトリごと失われた記録を、空としない）。
+    async fn list_record_upstream_ids(&self) -> Result<Vec<String>, BlobFetchError> {
+        let mut upstream_ids = self.list_upstream_ids().await?;
+        for marked in self.access.expired_marks() {
+            if !upstream_ids.contains(&marked) {
+                upstream_ids.push(marked);
+            }
+        }
+        Ok(upstream_ids)
+    }
+
     /// 保存済みのリポジトリ参照とタグの一覧（REQ-0040）。各項目は取得元の
     /// 上流（REQ-0041）を伴う。
     pub async fn catalog(&self) -> Result<Vec<CatalogEntry>, BlobFetchError> {
@@ -1037,14 +1049,17 @@ impl Layout {
         }
         let mut expired = Vec::new();
         // 2 回目の取得も、失敗を「記録が無い」とは扱わない。
-        let upstream_ids = self.list_upstream_ids().await.unwrap_or_else(|error| {
-            unreadable.push(UnreadableRecord {
-                upstream: None,
-                error,
-                incomplete: false,
+        let upstream_ids = self
+            .list_record_upstream_ids()
+            .await
+            .unwrap_or_else(|error| {
+                unreadable.push(UnreadableRecord {
+                    upstream: None,
+                    error,
+                    incomplete: false,
+                });
+                Vec::new()
             });
-            Vec::new()
-        });
         for upstream_id in upstream_ids {
             match self.expired_roots(&upstream_id).await {
                 Ok((found, incomplete)) => {
@@ -1138,14 +1153,17 @@ impl Layout {
         let mut unreadable = Vec::new();
         {
             let _guard = self.tag_write_lock.lock().await;
-            let upstream_ids = self.list_upstream_ids().await.unwrap_or_else(|error| {
-                unreadable.push(UnreadableRecord {
-                    upstream: None,
-                    error,
-                    incomplete: false,
+            let upstream_ids = self
+                .list_record_upstream_ids()
+                .await
+                .unwrap_or_else(|error| {
+                    unreadable.push(UnreadableRecord {
+                        upstream: None,
+                        error,
+                        incomplete: false,
+                    });
+                    Vec::new()
                 });
-                Vec::new()
-            });
             for upstream_id in upstream_ids {
                 match self.expired_roots(&upstream_id).await {
                     Ok((expired, incomplete)) => {
@@ -1374,7 +1392,7 @@ impl Layout {
             roots.extend(records.tag_states().into_iter().map(|key| key.digest));
         }
         // 期限切れのタグが辿っていたマニフェストも記録し直す。
-        for upstream_id in self.list_upstream_ids().await? {
+        for upstream_id in self.list_record_upstream_ids().await? {
             match self.expired_roots(&upstream_id).await {
                 // 不完全な記録でも、ある分は記録し直す（回収は止めない）。
                 Ok((expired, _)) => {

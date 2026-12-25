@@ -125,7 +125,7 @@ impl Layout {
     /// 失敗しても起動は続ける。索引を使えない上流があるうちは、回収を見送り、退避は
     /// 再検証状態を代わりに使う（`compute_protected_set`）。
     pub async fn rebuild_broken_tag_indexes(&self, only: Option<&BTreeSet<String>>) -> usize {
-        let upstream_ids = match self.list_upstream_ids().await {
+        let upstream_ids = match self.list_record_upstream_ids().await {
             Ok(ids) => {
                 self.clear_index_report("", "list");
                 ids
@@ -284,7 +284,7 @@ impl Layout {
     ) -> ExpiredCheck {
         let mut check = ExpiredCheck::default();
         let mut watch = self.record_watch.lock().await;
-        let upstream_ids = match self.list_upstream_ids().await {
+        let upstream_ids = match self.list_record_upstream_ids().await {
             Ok(ids) => ids,
             Err(err) => {
                 if self.first_index_report("", "list") {

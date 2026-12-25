@@ -4289,6 +4289,70 @@ mod expire {
         (state, failing)
     }
 
+    /// 期限切れの記録と写しが両方なくなっても、記録があった印が残っていれば、空と
+    /// せずに不完全として知らせる。`expired.json.broken` を消すと終わる（REQ-0094）。
+    #[tokio::test]
+    async fn losing_both_record_files_is_reported_until_acknowledged() {
+        let (upstream, _server) = upstream_with(&["a"]).await;
+        let root = tempdir().unwrap();
+        expire_and_forget_states(&upstream, root.path()).await;
+        // `index.redb` が無い状態からの起動は、残っている記録から印を付け直す。
+        drop(restart(&upstream, root.path()).await);
+        let record = expired_record(root.path());
+        std::fs::remove_file(&record).unwrap();
+        std::fs::remove_file(expired_copy(root.path())).unwrap();
+
+        let (state, _app) = restart(&upstream, root.path()).await;
+        let admin = build_admin_router(state.clone(), TOKEN);
+        assert_ne!(deny(&admin, "repository", REPO).await, StatusCode::OK);
+        assert!(listed_as_unreadable(&admin).await);
+
+        std::fs::remove_file(record.with_extension("json.broken")).unwrap();
+        state.run_repair_once().await;
+        assert!(!listed_as_unreadable(&admin).await);
+        drop((state, admin, _app));
+        // 空になった記録には印が残らず、次の起動でも知らせない。
+        let (state, _app) = restart(&upstream, root.path()).await;
+        let admin = build_admin_router(state.clone(), TOKEN);
+        assert_eq!(deny(&admin, "repository", REPO).await, StatusCode::OK);
+        assert!(!listed_as_unreadable(&admin).await);
+    }
+
+    /// 稼働中になくなった場合も、作り直す前の登録と、作り直した後の両方で知らせる。
+    #[tokio::test]
+    async fn record_files_lost_while_running_are_reported() {
+        let (upstream, _server) = upstream_with(&["a"]).await;
+        let root = tempdir().unwrap();
+        expire_and_forget_states(&upstream, root.path()).await;
+        let (state, _app) = restart(&upstream, root.path()).await;
+        let record = expired_record(root.path());
+        std::fs::remove_file(&record).unwrap();
+        std::fs::remove_file(expired_copy(root.path())).unwrap();
+        let admin = build_admin_router(state.clone(), TOKEN);
+
+        assert_ne!(deny(&admin, "repository", REPO).await, StatusCode::OK);
+        state.run_repair_once().await;
+
+        assert!(record.exists() && record.with_extension("json.broken").exists());
+        assert!(listed_as_unreadable(&admin).await);
+    }
+
+    /// 上流のディレクトリごとなくなった記録も、空とはしない。
+    #[tokio::test]
+    async fn a_removed_upstream_directory_is_not_taken_as_an_empty_record() {
+        let (upstream, _server) = upstream_with(&["a"]).await;
+        let root = tempdir().unwrap();
+        expire_and_forget_states(&upstream, root.path()).await;
+        drop(restart(&upstream, root.path()).await);
+        std::fs::remove_dir_all(root.path().join("upstreams/docker.io")).unwrap();
+
+        let (state, _app) = restart(&upstream, root.path()).await;
+        let admin = build_admin_router(state.clone(), TOKEN);
+
+        assert_ne!(deny(&admin, "repository", REPO).await, StatusCode::OK);
+        assert!(listed_as_unreadable(&admin).await);
+    }
+
     /// 稼働中に壊れた期限切れの記録は写しから作り直し、壊れている間に登録した拒否も
     /// 操作なしで導出し直す。
     #[tokio::test]

@@ -48,6 +48,9 @@ const MANIFEST_TABLE: TableDefinition<&str, u8> = TableDefinition::new("manifest
 /// タグが最後に参照された時刻（REQ-0094）。`上流 NUL リポジトリ NUL タグ` → UNIX 時刻（ミリ秒）。
 const TAG_USE_TABLE: TableDefinition<&str, u64> = TableDefinition::new("tag_last_used");
 /// 旧形式（秒）の表。起動時に捨てる（期限切れ扱いで再検証される）。
+/// 空でない期限切れのタグの記録（`expired.json`）がある上流の印（REQ-0094）。
+/// 記録と写しが両方なくなった場合に、空の記録と見分ける。
+const EXPIRED_MARK_TABLE: TableDefinition<&str, u8> = TableDefinition::new("expired_record_marks");
 const LEGACY_TAG_TABLE: TableDefinition<&str, (&str, u64)> = TableDefinition::new("tag_state");
 
 /// 永続化されたタグの再検証状態の 1 件。
@@ -151,6 +154,8 @@ struct State {
     manifests: HashSet<String>,
     /// 永続化されていない、マニフェストの記録の変更（`None` は削除）。
     manifest_ops: HashMap<String, Option<u8>>,
+    /// 期限切れの記録の印。永続化した分だけを持つ。
+    expired_marks: HashSet<String>,
 }
 
 impl State {
@@ -299,6 +304,7 @@ impl AccessIndex {
             write_txn.open_table(TAG_TABLE)?;
             write_txn.open_table(MANIFEST_TABLE)?;
             write_txn.open_table(TAG_USE_TABLE)?;
+            write_txn.open_table(EXPIRED_MARK_TABLE)?;
         }
         // 秒で保存していた旧形式の表は読み捨てる。
         write_txn.delete_table(LEGACY_TAG_TABLE)?;
@@ -323,6 +329,12 @@ impl AccessIndex {
             state.manifests.insert(key.value().to_string());
         }
         drop(manifests);
+        let marks = read_txn.open_table(EXPIRED_MARK_TABLE)?;
+        for item in marks.iter()? {
+            let (key, _) = item?;
+            state.expired_marks.insert(key.value().to_string());
+        }
+        drop(marks);
         let tag_uses = read_txn.open_table(TAG_USE_TABLE)?;
         for item in tag_uses.iter()? {
             let (key, value) = item?;
@@ -433,6 +445,49 @@ impl AccessIndex {
         }
         write_txn.commit()?;
         self.records_pending.store(pending, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// 空でない期限切れの記録がある（はずの）上流か。
+    pub(super) fn has_expired_mark(&self, upstream_id: &str) -> bool {
+        self.lock().expired_marks.contains(upstream_id)
+    }
+
+    pub(super) fn expired_marks(&self) -> Vec<String> {
+        self.lock().expired_marks.iter().cloned().collect()
+    }
+
+    /// 期限切れの記録の印を付け外しする。まとめて書き出さず、戻る前に永続化する
+    /// （タグを索引から外す前に残っている必要がある）。呼び出し側はタグ索引の排他を
+    /// 持つこと。
+    pub(super) fn set_expired_mark(
+        &self,
+        upstream_id: &str,
+        marked: bool,
+    ) -> Result<(), redb::Error> {
+        if self.has_expired_mark(upstream_id) == marked {
+            return Ok(());
+        }
+        let db = self
+            .db
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let write_txn = db.begin_write()?;
+        {
+            let mut marks = write_txn.open_table(EXPIRED_MARK_TABLE)?;
+            if marked {
+                marks.insert(upstream_id, 1)?;
+            } else {
+                marks.remove(upstream_id)?;
+            }
+        }
+        write_txn.commit()?;
+        let mut state = self.lock();
+        if marked {
+            state.expired_marks.insert(upstream_id.to_string());
+        } else {
+            state.expired_marks.remove(upstream_id);
+        }
         Ok(())
     }
 
