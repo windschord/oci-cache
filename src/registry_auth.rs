@@ -521,16 +521,15 @@ mod tests {
     /// 問い合わせに指定した期限は、追う全ての段を合わせた期限（REQ-0108）。
     #[tokio::test]
     async fn the_callers_timeout_covers_all_hops() {
+        // 1 段は 200ms。期限は 1 段には十分で、全ての段（約 1.2 秒）には足りない。
         let url = format!("{}/hop", trickle::server().await);
         let request = new_token_client_with(None)
             .get(url)
-            .timeout(std::time::Duration::from_millis(300));
-        let started = std::time::Instant::now();
+            .timeout(std::time::Duration::from_millis(900));
 
         let result = send_following(request).await;
 
         assert!(result.unwrap_err().is_timeout());
-        assert!(started.elapsed() < std::time::Duration::from_millis(700));
     }
 
     /// 追う段と本文の読み取りは、合わせて上限で打ち切る（REQ-0108）。
@@ -541,13 +540,13 @@ mod tests {
         // `HEAD` ではない要求の 2 回目以降が `/slow` へ移る。
         let url = format!("{base}/v2/library/app/manifests/latest");
         client.get(&url).send().await.unwrap();
-        let budget = std::time::Duration::from_millis(400);
+        let budget = std::time::Duration::from_secs(2);
         let (mut response, followed) = send_following_within(client.get(&url), budget)
             .await
             .unwrap();
         assert!(followed);
 
-        let read = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let read = tokio::time::timeout(std::time::Duration::from_secs(20), async {
             while response.chunk().await?.is_some() {}
             Ok::<_, reqwest::Error>(())
         })

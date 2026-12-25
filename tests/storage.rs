@@ -4177,12 +4177,12 @@ mod expire {
             let (state, _app) = restart(&upstream, root.path()).await;
             let (reports, mut passes) = tokio::sync::mpsc::unbounded_channel();
             let repair = state.spawn_repair(quick_schedule(), Some(reports));
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            // 最初の巡回が終わってから壊す。
+            passes.recv().await.unwrap();
             let dir = root.path().join("upstreams").join(index_upstream);
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("index.json"), b"{broken").unwrap();
             // 直さない異常のために、巡回を起こさない。
-            while passes.try_recv().is_ok() {}
             tokio::time::sleep(Duration::from_millis(500)).await;
             assert!(passes.try_recv().is_err());
             let record = expired_record(root.path());
