@@ -4224,6 +4224,71 @@ mod expire {
         assert!(listed_as_unreadable(&admin).await);
     }
 
+    /// 再試行の時に上流の一覧を読めなくても、起動の時に使えなかった上流の対象は
+    /// 変えない（空にも、全ての上流にもしない）。
+    #[tokio::test]
+    async fn a_failed_listing_during_a_retry_keeps_the_targets() {
+        let (upstream, _server) = upstream_with(&["a"]).await;
+        let root = tempdir().unwrap();
+        expire_and_forget_states(&upstream, root.path()).await;
+        let upstreams = root.path().join("upstreams");
+        std::fs::create_dir_all(upstreams.join("ghcr.io")).unwrap();
+        let at_start = upstreams.join("ghcr.io/index.json");
+        std::os::unix::fs::symlink(&at_start, &at_start).unwrap();
+        let (state, failing) = start_with_listing_switch(&upstream, root.path(), false).await;
+
+        std::fs::remove_file(&at_start).unwrap();
+        std::fs::write(&at_start, b"{broken").unwrap();
+        let later = upstreams.join("docker.io/index.json");
+        std::fs::write(&later, b"{broken").unwrap();
+        failing.store(true, Ordering::SeqCst);
+        state.run_repair_once().await;
+        failing.store(false, Ordering::SeqCst);
+        state.run_repair_once().await;
+
+        assert!(is_json(&at_start));
+        assert_eq!(std::fs::read(&later).unwrap(), b"{broken");
+    }
+
+    /// 起動の時に上流の一覧を読めなければ、読めた時に全ての上流を調べる。
+    #[tokio::test]
+    async fn a_listing_failure_at_start_checks_every_upstream_once_it_works() {
+        let (upstream, _server) = upstream_with(&["a"]).await;
+        let root = tempdir().unwrap();
+        expire_and_forget_states(&upstream, root.path()).await;
+        let index = root.path().join("upstreams/docker.io/index.json");
+        std::fs::write(&index, b"{broken").unwrap();
+        let (state, failing) = start_with_listing_switch(&upstream, root.path(), true).await;
+        state.run_repair_once().await;
+        assert_eq!(std::fs::read(&index).unwrap(), b"{broken");
+
+        failing.store(false, Ordering::SeqCst);
+        state.run_repair_once().await;
+
+        assert!(is_json(&index));
+    }
+
+    /// 上流の一覧の取得の失敗を切り替えられる状態で起動する。
+    async fn start_with_listing_switch(
+        upstream: &Upstream,
+        root: &Path,
+        fail: bool,
+    ) -> (Arc<AppState>, Arc<std::sync::atomic::AtomicBool>) {
+        let failing = Arc::new(std::sync::atomic::AtomicBool::new(fail));
+        let fault = {
+            let failing = failing.clone();
+            Arc::new(move |_: &Path| {
+                failing
+                    .load(Ordering::SeqCst)
+                    .then(|| std::io::Error::from_raw_os_error(5))
+            })
+        };
+        let state =
+            Arc::new(AppState::new(routing(upstream), root).with_list_fault_for_test(fault));
+        state.repair_storage().await;
+        (state, failing)
+    }
+
     /// 稼働中に壊れた期限切れの記録は写しから作り直し、壊れている間に登録した拒否も
     /// 操作なしで導出し直す。
     #[tokio::test]

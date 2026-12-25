@@ -873,22 +873,33 @@ async fn retry_tag_indexes(state: &Arc<AppState>) -> bool {
     }
     // 対象は起動の時に使えなかった上流だけ。後で壊れた索引は作り直さず、知らせ続ける
     // （作り直すと、欠けを知らせないまま一部のタグが落ちる）。空文字列は、起動の時に
-    // 上流の一覧そのものを読めなかったことを示し、全ての上流が対象。
+    // 上流の一覧そのものを読めなかったことを示し、一覧を初めて読めた時に全ての上流を
+    // 調べて、その時点で使えないものを以後の対象にする。
     let only = (!before.contains("")).then_some(&before);
     let still_faulty = || async {
         let mut faulty = state.layout().faulty_tag_indexes().await;
+        // 一覧を読めない時は、どれが使えないかは分からない（無いとはしない）。
+        if faulty.upstream_ids.contains("") {
+            return None;
+        }
         faulty
             .upstream_ids
             .retain(|id| only.is_none_or(|only| only.contains(id)));
-        faulty
+        Some(faulty)
+    };
+    // 対象は変えずに、後でやり直す。
+    let Some(found) = still_faulty().await else {
+        return false;
     };
     // 解析できないもの（作り直しに失敗した分を含む）は、作り直しをやり直す。
-    let rebuilt = if still_faulty().await.broken > 0 {
+    let rebuilt = if found.broken > 0 {
         state.layout().rebuild_broken_tag_indexes(only).await
     } else {
         0
     };
-    let now = still_faulty().await.upstream_ids;
+    let Some(now) = still_faulty().await.map(|faulty| faulty.upstream_ids) else {
+        return false;
+    };
     // 使えるようになった記録が無ければ、検査はやり直さない（同じ内容を何度も
     // 知らせる）。数ではなく上流で比べる（1 つ直って別の 1 つが壊れることがある）。
     let unchanged = rebuilt == 0 && before.is_subset(&now);

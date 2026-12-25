@@ -690,6 +690,10 @@ requirements:
         ref: src/storage/tag_index.rs::preserving_falls_back_to_a_copy_when_links_are_unsupported
       - kind: server-test
         ref: tests/storage.rs::retrying_a_start_fault_leaves_an_index_damaged_later
+      - kind: test
+        ref: tests/storage.rs::a_failed_listing_during_a_retry_keeps_the_targets
+      - kind: test
+        ref: tests/storage.rs::a_listing_failure_at_start_checks_every_upstream_once_it_works
 
   - id: REQ-0099
     title: 壊れた保存内容の破棄と取り直し
