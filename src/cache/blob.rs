@@ -1358,6 +1358,7 @@ pub struct BlobCache<S> {
     fetch_limit: Option<usize>,
     /// 保存先ファイルシステムの空き容量（REQ-0092）。テストで差し替える。
     free_space: FreeSpaceFn,
+    commit_gate: Arc<CommitGate>,
     /// 取得中の保存が、これから書く見込みの量の合計（REQ-0092）。ファイルシステムの
     /// 空きには、まだ書かれていない分が反映されないため、判定で別に引く。
     reserved_bytes: Arc<AtomicU64>,
@@ -1367,6 +1368,64 @@ pub struct BlobCache<S> {
     space_lock: Arc<std::sync::Mutex<()>>,
     /// 中継のみに切り替えた警告を最後に記録した時刻（頻発しても記録があふれないように）。
     last_relay_warning: Mutex<Option<std::time::Instant>>,
+}
+
+/// 内容を保存先の名前にする操作と、「保存されていない」という確認をもとに記録を
+/// 書き換える操作を排他にする（REQ-0094）。同じ保存先の [`BlobCache`] は共有する。
+/// 持つのは改名の間だけで、取得の間は持たない（REQ-0051）。持ったまま他の錠を
+/// 待たないこと。
+#[derive(Default)]
+pub(crate) struct CommitGate {
+    lock: Arc<tokio::sync::RwLock<()>>,
+    /// 記録の書き換えが終わるのを待っている確定の数（テスト用）。
+    waiting: std::sync::atomic::AtomicUsize,
+}
+
+impl CommitGate {
+    fn of(root: &Path) -> Arc<Self> {
+        static GATES: std::sync::Mutex<Vec<(PathBuf, std::sync::Weak<CommitGate>)>> =
+            std::sync::Mutex::new(Vec::new());
+        let mut gates = GATES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        gates.retain(|(_, gate)| gate.strong_count() > 0);
+        if let Some(gate) = gates
+            .iter()
+            .find(|(path, _)| path == root)
+            .and_then(|(_, gate)| gate.upgrade())
+        {
+            return gate;
+        }
+        let gate = Arc::new(Self::default());
+        gates.push((root.to_path_buf(), Arc::downgrade(&gate)));
+        gate
+    }
+
+    /// 内容を保存先の名前にする間、または一時的に外して戻す間、持つ。
+    pub(crate) async fn commit(&self) -> tokio::sync::OwnedRwLockReadGuard<()> {
+        if let Ok(guard) = Arc::clone(&self.lock).try_read_owned() {
+            return guard;
+        }
+        self.waiting.fetch_add(1, Ordering::SeqCst);
+        let guard = Arc::clone(&self.lock).read_owned().await;
+        self.waiting.fetch_sub(1, Ordering::SeqCst);
+        guard
+    }
+
+    /// 有無の確認から記録の書き換えまで持つ。
+    pub(crate) async fn exclude_commits(&self) -> tokio::sync::OwnedRwLockWriteGuard<()> {
+        Arc::clone(&self.lock).write_owned().await
+    }
+
+    /// 今すぐ確定を止められるか（テスト用）。
+    #[cfg(test)]
+    pub(crate) fn try_exclude_commits(&self) -> bool {
+        self.lock.try_write().is_ok()
+    }
+
+    pub(crate) fn waiting_commits(&self) -> usize {
+        self.waiting.load(Ordering::SeqCst)
+    }
 }
 
 /// 保存先ファイルシステムの空き容量（バイト。特権の無い利用者が使える量）を返す関数。
@@ -1605,8 +1664,10 @@ impl Drop for TmpFileGuard {
 
 impl<S> BlobCache<S> {
     pub fn new(root: impl Into<PathBuf>, source: S) -> Self {
+        let root = root.into();
         Self {
-            root: root.into(),
+            commit_gate: CommitGate::of(&root),
+            root,
             source,
             in_flight: Arc::new(Mutex::new(HashMap::new())),
             relay_wait_limit: RELAY_WAIT_LIMIT,
@@ -1723,6 +1784,10 @@ impl<S> BlobCache<S> {
         }
     }
 
+    pub(crate) fn commit_gate(&self) -> &CommitGate {
+        &self.commit_gate
+    }
+
     /// `manifest` モジュールが、既知のダイジェストから保存済みの内容を
     /// 読み戻すために使うため `pub(crate)`。
     pub(crate) fn blob_path(&self, digest: &str) -> Result<PathBuf, BlobFetchError> {
@@ -1807,7 +1872,7 @@ where
         self.source
             .fetch_into(upstream, repository, digest, &mut writer)
             .await?;
-        finalize_tmp_file(&mut tmp, writer, path).await
+        finalize_tmp_file(&mut tmp, writer, path, &self.commit_gate).await
     }
 }
 
@@ -1911,7 +1976,7 @@ where
         }
         drop(space);
         drop(slot);
-        let stored = finalize_tmp_file(&mut tmp, writer, &path).await?;
+        let stored = finalize_tmp_file(&mut tmp, writer, &path, &self.commit_gate).await?;
         drop(guard);
         Ok(BlobSupply::Stored(stored))
     }
@@ -2053,7 +2118,7 @@ impl<S> BlobCache<S> {
         write_all_and_flush(&mut writer, content)
             .await
             .map_err(BlobFetchError::Io)?;
-        finalize_tmp_file(&mut tmp, writer, path).await
+        finalize_tmp_file(&mut tmp, writer, path, &self.commit_gate).await
     }
 }
 
@@ -2078,6 +2143,7 @@ async fn finalize_tmp_file(
     tmp: &mut TmpFileGuard,
     writer: BufWriter<tokio::fs::File>,
     path: &Path,
+    gate: &Arc<CommitGate>,
 ) -> Result<PathBuf, BlobFetchError> {
     writer
         .get_ref()
@@ -2085,9 +2151,16 @@ async fn finalize_tmp_file(
         .await
         .map_err(BlobFetchError::Io)?;
     drop(writer);
-    tokio::fs::rename(tmp.path(), path)
-        .await
-        .map_err(BlobFetchError::Io)?;
+    let shared = gate.commit().await;
+    let (from, to) = (tmp.path().to_path_buf(), path.to_path_buf());
+    // 呼び出し元が破棄されても改名は走りきるので、排他は改名の側が持つ。
+    tokio::task::spawn_blocking(move || {
+        let _shared = shared;
+        std::fs::rename(from, to)
+    })
+    .await
+    .map_err(|err| BlobFetchError::Io(std::io::Error::other(err)))?
+    .map_err(BlobFetchError::Io)?;
     // 確定した。以降は blob そのもので、一時ファイルとして消してはならない。
     tmp.disarm();
     if let Some(parent) = path.parent() {

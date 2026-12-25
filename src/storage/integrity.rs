@@ -326,6 +326,8 @@ impl Layout {
             QUARANTINE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         let quarantine = path.with_file_name(quarantine_name);
+        // 移した実体を戻すことがあるので、戻し終えるまで「無い」と確かめさせない。
+        let _commit = self.blobs.commit_gate().commit().await;
 
         match tokio::fs::rename(&path, &quarantine).await {
             Ok(()) => {}
@@ -419,4 +421,35 @@ fn hash_file(path: &Path, digest: &str) -> std::io::Result<Option<(String, FileI
         format!("sha256:{}", hex::encode(sha256_hasher.finalize()))
     };
     Ok(Some((actual, identity)))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::*;
+
+    /// 隔離した実体は戻すことがあるので、隔離している間は、内容の有無に基づく記録の
+    /// 整理を始めさせない（REQ-0094）。
+    #[tokio::test]
+    async fn a_quarantine_excludes_pruning_of_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut layout = Layout::new(dir.path(), Some(1 << 30)).unwrap();
+        let digest = "sha256:ed7002b439e9ac845f22357d822bac1444730fbdb6016d3ec9432297b9ec9f73";
+        let path = layout.store_blob(digest, b"content").await.unwrap();
+        std::fs::write(path, b"damaged").unwrap();
+        let excluded = Arc::new(AtomicBool::new(false));
+        let (seen, root) = (excluded.clone(), dir.path().to_path_buf());
+        let cache = crate::cache::BlobCache::new(root, ());
+        layout.set_integrity_hook(Arc::new(move |stage, _| {
+            if stage == IntegrityStage::Quarantined {
+                let pruning = cache.commit_gate().try_exclude_commits();
+                seen.store(!pruning, Ordering::SeqCst);
+            }
+        }));
+
+        layout.verify_integrity_once(1 << 20).await.unwrap();
+
+        assert!(excluded.load(Ordering::SeqCst));
+    }
 }

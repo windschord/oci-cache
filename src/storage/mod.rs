@@ -275,6 +275,12 @@ impl Layout {
         self.blobs.in_flight_requests(digest)
     }
 
+    /// 期限切れの記録の整理が終わるのを待っている、保存の確定の数（テスト用）。
+    #[doc(hidden)]
+    pub fn waiting_commits_for_test(&self) -> usize {
+        self.blobs.commit_gate().waiting_commits()
+    }
+
     /// 上流から同時に取得する blob の数の上限を差し替える（テスト用。本番は REQ-0091 の
     /// 固定値）。組み立ての途中で呼ぶこと。
     #[doc(hidden)]

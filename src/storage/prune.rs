@@ -56,6 +56,9 @@ pub enum PruneStage {
     RoutesJudged,
     /// 期限切れのタグの判定の後、削除の前（REQ-0094。タグ索引の排他を持っている）。
     ExpiredTagsJudged,
+    /// 期限切れの記録から落とす内容を確かめた後、記録を書き換える前（保存の確定を
+    /// 止めている）。
+    ExpiredRecordJudged,
 }
 
 /// 節目で呼ぶ非同期の関数。完了を待ってから整理を続ける。

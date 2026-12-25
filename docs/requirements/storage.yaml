@@ -567,6 +567,10 @@ requirements:
       - kind: test
         ref: src/storage/expired_index.rs::the_mark_follows_whether_the_record_is_empty
       - kind: server-test
+        ref: tests/storage.rs::content_is_not_committed_while_its_record_is_being_pruned
+      - kind: test
+        ref: src/storage/integrity.rs::a_quarantine_excludes_pruning_of_records
+      - kind: server-test
         ref: tests/storage.rs::rebuilding_the_record_of_expired_tags_is_retried_while_running
       - kind: server-test
         ref: tests/storage.rs::a_record_damaged_while_running_is_repaired_without_a_request

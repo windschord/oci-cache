@@ -453,12 +453,16 @@ impl Layout {
 
     /// 期限切れの記録から、保存されなくなった内容を落とす。呼び出し側はタグ索引の
     /// 排他を持つこと。`absent` は排他の外で調べた結果で、その後に保存された内容を
-    /// 落とさないように、落とす前にもう一度確かめる。
+    /// 落とさないように、保存の確定を止めて、確かめ直してから書き換える。
     async fn prune_expired_index(
         &self,
         upstream_id: &str,
         absent: &[String],
     ) -> std::io::Result<()> {
+        if absent.is_empty() {
+            return Ok(());
+        }
+        let _no_commits = self.blobs.commit_gate().exclude_commits().await;
         let gone: HashSet<&str> = absent
             .iter()
             .map(String::as_str)
@@ -467,6 +471,7 @@ impl Layout {
         if gone.is_empty() {
             return Ok(());
         }
+        self.at_prune_stage(PruneStage::ExpiredRecordJudged).await;
         let index = self.expired_index(upstream_id);
         let mut record = index.read().await?;
         for entry in &mut record.tags {

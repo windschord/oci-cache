@@ -4353,6 +4353,59 @@ mod expire {
         assert!(listed_as_unreadable(&admin).await);
     }
 
+    /// 整理の間に始めた保存（整理の中で終わったか、そのタスク）。
+    type PendingCommit = (bool, tokio::task::JoinHandle<()>);
+
+    /// 期限切れの記録の整理は、内容が無いことの確認から記録の書き換えまで、保存の
+    /// 確定を待たせる（書き換えの前に保存された内容の記録を落とさない。REQ-0094）。
+    #[tokio::test]
+    async fn content_is_not_committed_while_its_record_is_being_pruned() {
+        let (upstream, _server) = upstream_with(&["a"]).await;
+        let root = tempdir().unwrap();
+        let shared: Arc<std::sync::OnceLock<std::sync::Weak<AppState>>> = Default::default();
+        let commit: Arc<std::sync::Mutex<Option<PendingCommit>>> = Default::default();
+        let (seen, stored) = (shared.clone(), commit.clone());
+        let hook = super::prune::hook_at(PruneStage::ExpiredRecordJudged, move || {
+            let state = seen.get().and_then(std::sync::Weak::upgrade).unwrap();
+            let stored = stored.clone();
+            async move {
+                let storing = state.clone();
+                let task = tokio::spawn(async move {
+                    let content = manifest("a");
+                    let layout = storing.layout();
+                    layout
+                        .store_blob(&digest_of(&content), &content)
+                        .await
+                        .unwrap();
+                });
+                // 確定が終わるか、待たされていると分かるまで待つ。
+                while !task.is_finished() && state.layout().waiting_commits_for_test() == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                let finished = task.is_finished();
+                *stored.lock().unwrap() = Some((finished, task));
+            }
+        });
+        let state = Arc::new(
+            AppState::new(routing(&upstream), root.path())
+                .with_tag_manifest_ttl(Duration::ZERO)
+                .with_prune_hook(hook),
+        );
+        shared.set(Arc::downgrade(&state)).unwrap();
+        let app = build_router_shared(state.clone());
+        assert_eq!(get(&app, REPO, "a").await.0, StatusCode::OK);
+        state.layout().age_tags_for_test(days(31));
+        assert_eq!(expire(&state).await, 1);
+        remove_stored(root.path(), &manifest("a"));
+        assert!(commit.lock().unwrap().is_none());
+
+        expire(&state).await;
+
+        let (finished_during_pruning, task) = commit.lock().unwrap().take().unwrap();
+        assert!(!finished_during_pruning);
+        task.await.unwrap();
+    }
+
     /// 稼働中に壊れた期限切れの記録は写しから作り直し、壊れている間に登録した拒否も
     /// 操作なしで導出し直す。
     #[tokio::test]
