@@ -6,7 +6,7 @@
 //! （blob 本体の取得）の双方がこの検証を必要とするため、ここに集約する。
 
 use reqwest::header::{AUTHORIZATION, LOCATION};
-use reqwest::{StatusCode, Url};
+use reqwest::Url;
 use serde::Deserialize;
 
 use crate::routing::{Upstream, UpstreamCredentials};
@@ -268,17 +268,10 @@ pub(crate) async fn send_following(
         from = next;
         followed = true;
     }
-    // こちらが認証情報を外したための 401 / 403 は、対象についての拒否ではないので、
-    // 追わなかったリダイレクトと同じに扱う。
+    // 認証情報を外した後は、成功の応答だけを答えとする。それ以外（401 や 404 など）は
+    // 対象についての答えとは限らないので、追わなかったリダイレクトと同じに扱う。
     match withheld {
-        Some(redirect)
-            if matches!(
-                response.status(),
-                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
-            ) =>
-        {
-            Ok((redirect, followed))
-        }
+        Some(redirect) if !response.status().is_success() => Ok((redirect, followed)),
         _ => Ok((response, followed)),
     }
 }

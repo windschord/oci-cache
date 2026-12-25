@@ -477,7 +477,7 @@ requirements:
       - kind: server-test
         ref: tests/cache.rs::another_port_is_followed_without_credentials
       - kind: server-test
-        ref: tests/cache.rs::a_refusal_without_the_withheld_credentials_is_not_a_denial
+        ref: tests/cache.rs::a_failure_without_the_withheld_credentials_is_not_an_answer
       - kind: server-test
         ref: tests/cache.rs::a_followed_redirect_to_another_page_is_not_success
       - kind: server-test

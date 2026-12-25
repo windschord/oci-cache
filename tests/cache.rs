@@ -6556,41 +6556,76 @@ async fn another_port_is_followed_without_credentials() {
         .all(|r| !r.headers.contains_key("authorization")));
 }
 
-/// 認証情報を外した別のポートが 401 / 403 を返しても、対象の拒否とは扱わない
-/// （追わなかったリダイレクトと同じで、保存済みのタグは stale で返す）。
+/// 認証情報を外した別のポートの失敗の応答は、対象の拒否とも不存在とも扱わない
+/// （追わなかったリダイレクトと同じで、保存済みのタグは stale で返し、記録した
+/// 上流を捨てて次の上流へ進まない）。
 #[tokio::test]
-async fn a_refusal_without_the_withheld_credentials_is_not_a_denial() {
-    let server = MockServer::start().await;
-    let other = MockServer::start().await;
-    mount(&server, "GET", tags_path(), ResponseTemplate::new(200)).await;
-    mount_bearer(&server, "/v2/", "/token").await;
-    mount(
-        &server,
-        "HEAD",
-        manifest_path("latest"),
-        ResponseTemplate::new(200),
-    )
-    .await;
-    Mock::given(method("GET"))
-        .and(path(manifest_path("latest")))
-        .respond_with(manifest_answer())
-        .up_to_n_times(1)
-        .mount(&server)
+async fn a_failure_without_the_withheld_credentials_is_not_an_answer() {
+    for status in [401, 404] {
+        let server = MockServer::start().await;
+        let other = MockServer::start().await;
+        let next = open_upstream().await;
+        mount(&next, "GET", manifest_path("latest"), manifest_answer()).await;
+        mount(&server, "GET", tags_path(), ResponseTemplate::new(200)).await;
+        mount_bearer(&server, "/v2/", "/token").await;
+        mount(
+            &server,
+            "HEAD",
+            manifest_path("latest"),
+            ResponseTemplate::new(200),
+        )
         .await;
-    mount(
-        &server,
-        "GET",
-        manifest_path("latest"),
-        moved_to(format!("{}/a", other.uri())),
-    )
-    .await;
-    mount(&other, "GET", "/a".to_string(), ResponseTemplate::new(401)).await;
-    let dir = tempdir().unwrap();
-    let app = redirect_app(&[("docker.io", &server)], dir.path());
+        Mock::given(method("GET"))
+            .and(path(manifest_path("latest")))
+            .respond_with(manifest_answer())
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        mount(
+            &server,
+            "GET",
+            manifest_path("latest"),
+            moved_to(format!("{}/a", other.uri())),
+        )
+        .await;
+        mount(
+            &other,
+            "GET",
+            "/a".to_string(),
+            ResponseTemplate::new(status).set_body_json(serde_json::json!({
+                "errors": [{"code": "MANIFEST_UNKNOWN", "message": "unknown"}],
+            })),
+        )
+        .await;
+        let dir = tempdir().unwrap();
+        let app = redirect_app(&[("docker.io", &server), ("ghcr.io", &next)], dir.path());
 
-    assert_eq!(manifest_result(&app, "latest").await, (200, false));
-    assert_eq!(manifest_result(&app, "latest").await, (200, true));
-    assert_eq!(requests_to(&other, "GET", "/a").await, 1);
+        assert_eq!(manifest_result(&app, "latest").await, (200, false));
+        for _ in 0..2 {
+            assert_eq!(
+                manifest_result(&app, "latest").await,
+                (200, true),
+                "{status}"
+            );
+        }
+        assert_eq!(requests_to(&other, "GET", "/a").await, 2, "{status}");
+        // 保存していないタグは、不存在（404）にしない。
+        let missing = moved_to(format!("{}/a", other.uri()));
+        mount(
+            &server,
+            "HEAD",
+            manifest_path("other"),
+            ResponseTemplate::new(200),
+        )
+        .await;
+        mount(&server, "GET", manifest_path("other"), missing).await;
+        assert_eq!(
+            manifest_result(&app, "other").await,
+            (502, false),
+            "{status}"
+        );
+        assert!(untouched(&next).await, "{status}");
+    }
 }
 
 /// 同じホストの別のページ（ログイン画面など）へ移った先の 200 は、存在・匿名での
