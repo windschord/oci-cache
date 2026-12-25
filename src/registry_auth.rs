@@ -42,14 +42,14 @@ pub fn parse_bearer_challenge(header_value: &str) -> Option<BearerChallenge> {
 
 /// `realm` が、この上流について信頼してよいトークン発行元かを判定する。
 ///
-/// スキームは `base_url` と一致させる。`upstream.token_host` が明示されて
-/// いればそのホストと一致するかだけを見る（ポートは問わない。運用者が
-/// 明示的に指定した発行元なので、標準ポートを使う前提で足りる）。
-/// 明示が無ければ `base_url` と同一のホスト・ポートに限定する。ポートまで
-/// 見ないと、例えば同一ホスト上の別ポートで動く別サービスへ誘導される
-/// 攻撃を防げない。上流が返す `realm` を無条件に信頼すると、悪意ある
-/// （または乗っ取られた）上流の設定1つでこのサーバーに任意の宛先へ
-/// リクエストさせられてしまう（SSRF）。
+/// `upstream.token_host` が明示されていればそのホストと一致するかを見て（ポートは
+/// 問わない。運用者が明示的に指定した発行元なので、標準ポートを使う前提で足りる）、
+/// スキームは `base_url` と一致させる。明示が無ければ `base_url` と同じ宛先
+/// （ホスト・スキーム・ポート）に限定する。ポートまで見ないと、例えば同一ホスト上の
+/// 別ポートで動く別サービスへ誘導される攻撃を防げない。どちらも、HTTP の既定の
+/// ポートから HTTPS の既定のポートへの移行は、リダイレクト（REQ-0108）と同じく
+/// 認める。上流が返す `realm` を無条件に信頼すると、悪意ある（または乗っ取られた）
+/// 上流の設定1つでこのサーバーに任意の宛先へリクエストさせられてしまう（SSRF）。
 pub fn realm_is_trusted(upstream: &Upstream, realm: &str) -> bool {
     let Ok(base) = Url::parse(&upstream.base_url) else {
         return false;
@@ -57,16 +57,12 @@ pub fn realm_is_trusted(upstream: &Upstream, realm: &str) -> bool {
     let Ok(realm_url) = Url::parse(realm) else {
         return false;
     };
-    if realm_url.scheme() != base.scheme() {
-        return false;
-    }
     match &upstream.token_host {
-        Some(token_host) => realm_url.host_str() == Some(token_host.as_str()),
-        None => {
-            realm_url.host_str().is_some()
-                && realm_url.host_str() == base.host_str()
-                && realm_url.port_or_known_default() == base.port_or_known_default()
+        Some(token_host) => {
+            (realm_url.scheme() == base.scheme() || is_default_port_upgrade(&base, &realm_url))
+                && realm_url.host_str() == Some(token_host.as_str())
         }
+        None => is_same_destination(&base, &realm_url),
     }
 }
 
@@ -149,9 +145,9 @@ pub(crate) async fn request_bearer_token(
         return Err(Unavailable);
     }
     // REQ-0016: 運用者の認証情報は、ネットワーク上の第三者に平文で読み取ら
-    // れうる HTTP 経路へは送らない。`realm_is_trusted` は `realm` と
-    // `base_url` のスキームが一致することしか見ないため（両方 `http` でも
-    // 通る）、認証情報を使う場合はここで別途 `https` を要求する
+    // れうる HTTP 経路へは送らない。`realm_is_trusted` は両方 `http` でも
+    // 通り、上流が `http` で発行元が `https` の場合も通るため、認証情報を
+    // 使う場合はここで別途、両方の `https` を要求する
     // （CodeRabbit レビュー指摘: CWE-319 Cleartext Transmission）。
     if credentials.is_some() && !uses_https(upstream, &challenge.realm) {
         return Err(Unavailable);
@@ -227,11 +223,19 @@ pub enum FollowError {
     OutOfTime,
 }
 
-/// `next` へのリダイレクトを追ってよいか（REQ-0108）。`first` は最初に問い合わせた
-/// URL、`from` は直前の URL。ホスト名の全体と、スキームとポートが最初と同じ場合だけ
-/// 追う。例外は、HTTP の既定のポートから HTTPS の既定のポートへの転送。HTTPS に
-/// なった後は HTTP へ戻らない。
-fn redirect_is_allowed(first: &Url, from: &Url, next: &Url) -> bool {
+/// HTTP の既定のポートから HTTPS の既定のポートへの移行か。
+fn is_default_port_upgrade(first: &Url, next: &Url) -> bool {
+    // `port` は既定のポートなら `None`。
+    first.scheme() == "http"
+        && first.port().is_none()
+        && next.scheme() == "https"
+        && next.port().is_none()
+}
+
+/// `next` が `first` と同じ宛先か（REQ-0108）。ホスト名の全体と、スキームとポートが
+/// 同じ。例外は、HTTP の既定のポートから HTTPS の既定のポートへの移行。
+/// リダイレクトと、トークン発行元（`token_host` の指定が無い場合）の判定で使う。
+fn is_same_destination(first: &Url, next: &Url) -> bool {
     // 大文字小文字と IP アドレスの表記は `Url` が揃える。末尾の `.` は同じ名前。
     let host = |url: &Url| {
         url.host_str()
@@ -239,17 +243,17 @@ fn redirect_is_allowed(first: &Url, from: &Url, next: &Url) -> bool {
     };
     let same_scheme_and_port = next.scheme() == first.scheme()
         && next.port_or_known_default() == first.port_or_known_default();
-    // `port` は既定のポートなら `None`。
-    let upgrade = first.scheme() == "http"
-        && first.port().is_none()
-        && next.scheme() == "https"
-        && next.port().is_none();
-    let downgrade = from.scheme() == "https" && next.scheme() == "http";
-    matches!(next.scheme(), "http" | "https")
-        && (same_scheme_and_port || upgrade)
-        && !downgrade
+    (same_scheme_and_port || is_default_port_upgrade(first, next))
         && host(next).is_some()
         && host(next) == host(first)
+}
+
+/// `next` へのリダイレクトを追ってよいか（REQ-0108）。`first` は最初に問い合わせた
+/// URL、`from` は直前の URL。最初と同じ宛先（[`is_same_destination`]）だけを追う。
+/// HTTPS になった後は HTTP へ戻らない。
+fn redirect_is_allowed(first: &Url, from: &Url, next: &Url) -> bool {
+    let downgrade = from.scheme() == "https" && next.scheme() == "http";
+    matches!(next.scheme(), "http" | "https") && !downgrade && is_same_destination(first, next)
 }
 
 /// 問い合わせを送り、同じ宛先のリダイレクトを追う（REQ-0108）。戻り値の `bool` は
@@ -420,6 +424,33 @@ mod tests {
     use super::*;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// REQ-0108: HTTP の既定のポートの上流は、同じホストの HTTPS の既定のポートの
+    /// 発行元を信頼する。認証情報は、上流が HTTP なら使わない（REQ-0016）。
+    #[test]
+    fn a_realm_may_step_from_http_to_https_on_the_default_ports() {
+        let http = Upstream::new("r", "http://registry.example");
+        assert!(realm_is_trusted(&http, "https://registry.example/token"));
+        assert!(!uses_https(&http, "https://registry.example/token"));
+        for realm in [
+            "https://registry.example:8443/token",
+            "https://auth.registry.example/token",
+            "https://other.example/token",
+        ] {
+            assert!(!realm_is_trusted(&http, realm), "{realm}");
+        }
+        let custom_port = Upstream::new("r", "http://registry.example:5000");
+        assert!(!realm_is_trusted(
+            &custom_port,
+            "https://registry.example/token"
+        ));
+        let https = Upstream::new("r", "https://registry.example");
+        assert!(!realm_is_trusted(&https, "http://registry.example/token"));
+        let named = http.with_token_host("auth.example");
+        assert!(realm_is_trusted(&named, "https://auth.example/token"));
+        assert!(!realm_is_trusted(&named, "https://auth.example:8443/token"));
+        assert!(!realm_is_trusted(&named, "https://registry.example/token"));
+    }
 
     /// `uses_https` は `base_url` と `realm` の両方が `https` の場合のみ
     /// 真を返す。
