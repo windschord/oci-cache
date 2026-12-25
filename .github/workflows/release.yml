@@ -119,6 +119,20 @@ jobs:
         with:
           persist-credentials: false
 
+      # ランナーの stable は黙って入れ替わり、同じコミットから違う配布物ができるので固定する
+      # （ci.yml のテストと共通。版は .github/release-toolchain だけで変える）
+      - name: 固定した Rust ツールチェーンの導入
+        run: |
+          set -euo pipefail
+          version="$(cat .github/release-toolchain)"
+          # fork からの PR でも書き換えられる値なので、版番号の形だけに絞る
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo ".github/release-toolchain が版番号の形をしていません" >&2
+            exit 1
+          fi
+          rustup toolchain install "$version" --profile minimal --no-self-update
+          echo "RUSTUP_TOOLCHAIN=${version}" >> "$GITHUB_ENV"
+
       - name: リリースビルド
         run: cargo build --release --locked
 

@@ -94,6 +94,8 @@ requirements:
         ref: tests/storage.rs::recording_a_hit_does_not_create_a_record_for_a_vanished_blob
       - kind: server-test
         ref: tests/cache.rs::a_cache_hit_through_the_server_keeps_the_blob_from_eviction
+      - kind: server-test
+        ref: tests/storage.rs::a_freshly_fetched_manifest_is_not_evicted_before_it_is_recorded
 
   - id: REQ-0024
     title: 取得内容の整合性検証
@@ -452,7 +454,7 @@ requirements:
     terms: [ルーティングメモ, マニフェスト]
     tags: [storage, routing]
     rationale:
-      why: 永続化した記録（REQ-0106 / REQ-0107）に削除の経路が無く、index.redb と起動時の読み込みが際限なく増えるため。保存内容の側（退避・回収・抜き取り検査）が減らす記録に連動させることで、期間や件数の新しい数値を持ち込まない。ただし現状はタグ索引の項目を消す経路が無く、退避もタグから辿れるマニフェストを消さないため、一度タグを記録したリポジトリの記録は残り続ける。この要求で実際に整理されるのは、タグを持たないリポジトリのメモと、抜き取り検査や回収で実体が消えたタグの状態であり、保存領域の上限（REQ-0027）が記録の上限になるのはタグ索引の整理を別に入れてからである。REQ-0106 は再起動をまたいで保持することの要求であり、整理の対象は保存内容が残っていないリポジトリの記録だけで、メモを消したリポジトリは次の要求で順序フォールバックから解決し直すだけなので矛盾しない。判定から削除までの間に再取得や解決し直しで記録が更新されていたら、新しい記録を消さない（削除は、判定した時の状態のままの時だけ行う）
+      why: 永続化した記録（REQ-0106 / REQ-0107）に削除の経路が無く、index.redb と起動時の読み込みが際限なく増えるため。保存内容の側（退避・回収・抜き取り検査）が減らす記録に連動させることで、期間や件数の新しい数値を持ち込まない。タグ索引の項目がある間は、そのマニフェストは退避されず記録も残るが、長く参照されないタグの項目は外れる（REQ-0094）ので、その内容が退避されると、タグの状態とリポジトリのメモもここで整理される。REQ-0106 は再起動をまたいで保持することの要求であり、整理の対象は保存内容が残っていないリポジトリの記録だけで、メモを消したリポジトリは次の要求で順序フォールバックから解決し直すだけなので矛盾しない。判定から削除までの間に再取得や解決し直しで記録が更新されていたら、新しい記録を消さない（削除は、判定した時の状態のままの時だけ行う）
       source: 2026-12-18 ユーザー決定（Issue #40）
       decided_at: 2026-12-18
       alternatives_rejected:
@@ -468,6 +470,124 @@ requirements:
         ref: tests/storage.rs::pruning_keeps_a_tag_state_whose_manifest_was_stored_again_after_the_judgement
       - kind: server-test
         ref: tests/storage.rs::pruning_keeps_a_routing_memo_recorded_again_after_the_judgement
+
+  - id: REQ-0094
+    title: 長く参照されないタグの記録の削除
+    statement: システムは定期メンテナンスにおいて、最後に参照されてから設定された期間（既定 30 日）を過ぎたタグの記録をタグ索引から外し、そのタグだけから辿れる内容を退避の対象にしなければならない。この期間には、システムが停止していた時間を含めない。参照した時刻の記録が無いタグは、記録が無いと分かった時から数え始めなければならない。拒否リストに登録されたリポジトリ参照とタグの記録、および辿る内容を確かめられないタグの記録は外してはならない。タグの記録を外しても、拒否リストの登録と、それにより拒否されるダイジェストは変えてはならず、外した後に登録する拒否も、外す時に辿れた保存内容には、外す前と同じく及ばなければならない
+    type: functional
+    status: active
+    priority: must
+    stories: [US-005]
+    depends_on: [REQ-0023, REQ-0074, REQ-0093, REQ-0104]
+    terms: [マニフェスト, 上流レジストリ]
+    tags: [storage]
+    rationale:
+      why: タグから辿れるマニフェストは退避しないので、タグ索引の項目を消す経路が無いと、使わなくなったタグの内容が残り続け、保存領域の上限（REQ-0027）が効かなくなる。参照は、クライアントへ応答できたタグ指定の要求（GET と HEAD、stale 応答を含む）と、利用者が指示した再取得とする。外すのはタグ索引の項目だけで、内容は削除せず回収の待ち行列にも積まない（ダイジェスト指定で使われ続けている内容を、容量に余裕があるのに失わないため。容量が足りなくなれば、参照の古い順に退避する REQ-0023 の扱いになる）。外す前に、タグから辿れる全てのマニフェストと config・層のダイジェストを、上流ごとのタグ索引とは別のファイル（expired.json）に残し、拒否の導出（REQ-0093 / REQ-0104）の起点にする。index.redb の作り直しや接続先の変更で再検証状態が失われても、Image Index が先に退避されても、後から登録する拒否が保存されている内容に及ぶようにするため。このファイルは一覧にも退避の保護にも使わず、以前の版は読まないだけである。記録には写し（expired.json.bak）を持ち、写し、元の順に書くので、タグ索引から外したタグの分は両方に必ずある。元が壊れるか無くなった時は、起動の時と稼働中に、写しと再検証状態の和集合から作り直す（項目が多い分には拒否が広くなるだけなので、写しが古くても害は無い。再検証状態には期限切れでないタグも含むので、層を含む拒否はその分広がることがある）。写しを読み取れないだけの時は、置き換えずに後でやり直す。元も写しも使えない時は、再検証状態から作り直した記録に不完全の印を付け、運用者が expired.json.broken を消すまで、拒否の登録で読めないタグの記録と同じく知らせる。一部を失った記録を、知らせずに揃ったものとして扱わないためで、配信、他のタグの期限切れ、起動は止めない。稼働中も、合図が無くても一定の間隔でファイル情報を確かめ、変わった記録と、間隔の長い全件の確認だけを読む（拒否の導出が次の起動まで欠けたままにならないようにしつつ、平常時の負荷をファイル情報の問い合わせにとどめる）。直せない記録の作り直しは再検証状態を排他の中で全て調べるので、間隔を最長 1 時間まで延ばしてやり直し、ファイルが変わった時と拒否が当たった時はすぐに試す。写しと不完全の印があるので、稼働中に作り直しても欠けは知らせられる。空になった記録もファイルは消さない（無いことと破損を区別するため）。保存されなくなったダイジェストは定期メンテナンスで落とし、控えたダイジェストが 1 つでも保存されている間は項目を残す。そのため、ベース層を共有するタグの記録は、その層が保存されている限り残る。後から登録する拒否が控えから辿るのは控えに残っている分で、控えから落ちた後に保存し直された内容を止めるには、ダイジェストで登録する。タグが同じ名前で取り直されて別の内容を指しても、以前の内容が保存されている間は記録が残り、そのタグの拒否は以前の内容にも及ぶ。外したタグが後で別の内容を指しても、以前のマニフェストは回収の対象にせず、退避だけで消える。同じ内容を指すタグとして記録し直した後の置き換えは、通常のタグと同じで、どのタグからも辿れなくなった内容を回収する（REQ-0025。期限切れの控えは回収の保護に使わない。使うと、置き換えた内容が回収されなくなるため）。タグの再検証状態（REQ-0107）は内容が保存されている間は残すので、上流に届かない時は stale で返せる。内容が退避された後は、記録の整理（REQ-0082）で状態が消え、上流に届かなければ取得は失敗する。拒否している対象の記録は、内容の取り直しと導出が終わっていないことがあるので外さず、解除の後から数え直す。経過は壁時計の時刻で測る。停止中は要求を受けられないので、動いていた時刻を他の書き出しに合わせて（それが無ければ 1 時間ごとと通常の停止の時に）残し、起動時に停止していた分（停止中の時刻の変更を含む）だけ参照の時刻を進める（強制終了の後は、直前の最大 1 時間ほどの稼働も停止とみなすことがある）。保存された時刻が現在より後の場合は、有効期間の扱い（REQ-0107）と同じく判定できないので、そこから数え直す。稼働中に壁時計が 1 時間を超えて飛んだ場合は、記録した時刻を同じだけずらして経過時間を保つ。取り直しを待つ内容がある間や記録が揃っていない間は、回収（REQ-0025）と同じく何もしない。期間は 1 日以上 3650 日以下で設定する。記録が空でない上流には index.redb にも印を残し、記録と写しが両方なくなっても空と扱わない（拒否の登録が、及ばない内容がありうることを知らせないまま成功しないため）
+      source: 2026-12-24 運用者の承認（Issue #43、既定 30 日で設定可能）
+      decided_at: 2026-12-24
+      alternatives_rejected:
+        - 期限切れの内容をすぐに回収する（ダイジェスト指定で使われている内容まで失う）
+        - 容量の圧迫時だけタグの記録を外す
+    measures:
+      - subject: storage.tag.retention_default
+        op: "=="
+        value: 30
+        unit: d
+    design_refs:
+      - https://github.com/windschord/oci-cache/issues/43
+    verification:
+      - kind: server-test
+        ref: tests/storage.rs::an_expired_tag_leaves_the_index_and_its_content_becomes_evictable
+      - kind: server-test
+        ref: tests/storage.rs::an_expired_tag_works_again_on_the_next_request
+      - kind: server-test
+        ref: tests/storage.rs::head_and_stale_requests_count_as_references
+      - kind: server-test
+        ref: tests/storage.rs::tag_reference_times_survive_a_restart
+      - kind: server-test
+        ref: tests/storage.rs::a_tag_without_a_reference_time_is_counted_from_when_it_is_found
+      - kind: server-test
+        ref: tests/storage.rs::a_clock_jump_does_not_change_the_age_of_tags
+      - kind: server-test
+        ref: tests/storage.rs::a_reference_time_in_the_future_is_counted_again_from_now
+      - kind: server-test
+        ref: tests/storage.rs::a_tag_referenced_while_it_is_being_removed_stays_recorded
+      - kind: server-test
+        ref: tests/storage.rs::records_of_denied_tags_and_repositories_are_not_removed
+      - kind: server-test
+        ref: tests/storage.rs::expiry_does_not_lift_a_denial_across_restart_and_rebuild
+      - kind: server-test
+        ref: tests/storage.rs::a_denial_registered_after_expiry_still_covers_the_stored_content
+      - kind: server-test
+        ref: tests/storage.rs::tags_are_not_removed_while_content_is_waiting_for_repair
+      - kind: server-test
+        ref: tests/storage.rs::an_unreadable_tag_index_is_left_alone
+      - kind: test
+        ref: tests/storage.rs::tag_retention_is_read_from_the_config_file
+      - kind: server-test
+        ref: tests/storage.rs::a_layer_shared_with_a_live_tag_is_kept_when_unreferenced_content_is_collected
+      - kind: server-test
+        ref: tests/storage.rs::records_of_an_expired_tag_are_removed_after_its_content_is_evicted
+      - kind: server-test
+        ref: tests/storage.rs::downtime_does_not_count_towards_the_retention
+      - kind: server-test
+        ref: tests/storage.rs::a_later_denial_covers_an_expired_image_index_without_its_revalidation_state
+      - kind: server-test
+        ref: tests/storage.rs::a_later_denial_covers_layers_whose_manifests_were_evicted
+      - kind: server-test
+        ref: tests/storage.rs::a_tag_denial_covers_content_the_tag_held_before_it_expired
+      - kind: server-test
+        ref: tests/storage.rs::a_tag_whose_reach_cannot_be_determined_is_kept
+      - kind: server-test
+        ref: tests/storage.rs::a_broken_record_of_expired_tags_is_rebuilt
+      - kind: test
+        ref: src/storage/access_index.rs::the_last_alive_time_does_not_cause_frequent_writes
+      - kind: server-test
+        ref: tests/storage.rs::a_reference_made_after_a_clock_change_keeps_its_time
+      - kind: server-test
+        ref: tests/storage.rs::a_clock_change_while_tags_are_judged_does_not_expire_a_recent_tag
+      - kind: server-test
+        ref: tests/storage.rs::collection_after_expiry_follows_the_tags_that_are_recorded
+      - kind: server-test
+        ref: tests/storage.rs::rebuilding_the_record_of_expired_tags_is_retried_at_the_next_start
+      - kind: server-test
+        ref: tests/storage.rs::a_denial_registered_after_damage_uses_the_copy_of_expired_tags
+      - kind: server-test
+        ref: tests/storage.rs::an_incomplete_record_of_expired_tags_is_reported_until_the_broken_file_is_removed
+      - kind: server-test
+        ref: tests/storage.rs::an_emptied_record_of_expired_tags_is_not_treated_as_damaged
+      - kind: server-test
+        ref: tests/storage.rs::a_lost_copy_of_expired_tags_is_written_again
+      - kind: server-test
+        ref: tests/storage.rs::losing_both_record_files_is_reported_until_acknowledged
+      - kind: server-test
+        ref: tests/storage.rs::record_files_lost_while_running_are_reported
+      - kind: server-test
+        ref: tests/storage.rs::a_removed_upstream_directory_is_not_taken_as_an_empty_record
+      - kind: test
+        ref: src/storage/expired_index.rs::the_mark_follows_whether_the_record_is_empty
+      - kind: server-test
+        ref: tests/storage.rs::content_is_not_committed_while_its_record_is_being_pruned
+      - kind: test
+        ref: src/storage/integrity.rs::a_quarantine_excludes_pruning_of_records
+      - kind: server-test
+        ref: tests/storage.rs::rebuilding_the_record_of_expired_tags_is_retried_while_running
+      - kind: server-test
+        ref: tests/storage.rs::a_record_damaged_while_running_is_repaired_without_a_request
+      - kind: server-test
+        ref: tests/storage.rs::a_denial_registered_during_damage_takes_effect_without_a_restart
+      - kind: server-test
+        ref: tests/storage.rs::a_failed_upstream_listing_is_not_taken_as_no_expired_tags
+      - kind: server-test
+        ref: tests/storage.rs::content_that_cannot_be_checked_is_not_taken_as_not_cached
+      - kind: test
+        ref: src/storage/expire.rs::the_alive_time_is_recorded_on_the_same_clock_as_the_reference_times
+      - kind: server-test
+        ref: tests/storage.rs::a_tag_index_damaged_while_running_is_left_for_the_next_start
+      - kind: test
+        ref: src/storage/repair.rs::a_failing_record_is_retried_only_by_a_retry_or_a_change
+      - kind: test
+        ref: src/storage/repair.rs::damage_is_found_by_file_information_or_by_the_full_read
 
   - id: REQ-0092
     title: 保存領域の空き容量の下限と中継のみの応答
@@ -546,7 +666,7 @@ requirements:
     terms: [上流レジストリ]
     tags: [storage]
     rationale:
-      why: 壊れたタグの記録が残ると、タグを記録できず、管理画面の一覧とタグの拒否が失敗し、退避と回収が止まって保存領域の上限が効かなくなる。運用者は手で直したくなく、起動し直せば直ることを求めている。退避先（index.json.broken）を 1 つに限り上書きするのは、原因の調査に直前の内容は要るが、写しが増え続けてはならないため。壊れた記録を置き換えるまで残すので、途中で停止しても次の起動でやり直せる。ハードリンクを作れないファイルシステムでは写して残す。読み取りの誤り（装置の一時的な不調など）は壊れた証拠ではないので、解析できない場合と区別して残す。mediaType は OCI Image Index で省略できるので、無くても解析できる記録として扱う。作り直しの元はタグの再検証状態（index.redb）で、指す内容が保存されているものと、有無を確かめられないもの（落とすと戻らないが、含めて内容が無ければ取り直せる）。再検証状態の無いタグは作り直せないが、次の要求で記録し直される。使えない間の退避は、タグの再検証状態が指すマニフェストを代わりに保護する（退避した内容は取り直せるが、退避を止めるとディスクを使い切る）。一方、回収は共有している層を消しうるので見送る。書き込みは、電源断で中身の欠けた記録が残らないように、一時ファイルを同期してから改名し、ディレクトリも同期する。改名の後の同期の失敗は、書けた内容を失敗として扱わないように警告にとどめる
+      why: 壊れたタグの記録が残ると、タグを記録できず、管理画面の一覧とタグの拒否が失敗し、退避と回収が止まって保存領域の上限が効かなくなる。運用者は手で直したくなく、起動し直せば直ることを求めている。退避先（index.json.broken）を 1 つに限り上書きするのは、原因の調査に直前の内容は要るが、写しが増え続けてはならないため。壊れた記録を置き換えるまで残すので、途中で停止しても次の起動でやり直せる。ハードリンクを作れないファイルシステムでは写して残す。読み取りの誤り（装置の一時的な不調など）は壊れた証拠ではないので、解析できない場合と区別して残す。起動の後に壊れた記録は、次の起動まで作り直さない。タグ索引には写しも不完全の印も無く、配信中に作り直すと再検証状態の無いタグが落ちたまま「読めない」の知らせが消え、後の拒否の登録が欠けを知らせずに成功するため。起動の時に使えなかった索引の再試行で作り直すのは、起動の時に使えなかった上流の分だけで、後で壊れた索引は対象にしない。作り直す時は、再検証状態を排他の中で読み、記録している最中のタグを落とさない。mediaType は OCI Image Index で省略できるので、無くても解析できる記録として扱う。作り直しの元はタグの再検証状態（index.redb）で、指す内容が保存されているものと、有無を確かめられないもの（落とすと戻らないが、含めて内容が無ければ取り直せる）。再検証状態の無いタグは作り直せないが、次の要求で記録し直される。使えない間の退避は、タグの再検証状態が指すマニフェストを代わりに保護する（退避した内容は取り直せるが、退避を止めるとディスクを使い切る）。一方、回収は共有している層を消しうるので見送る。書き込みは、電源断で中身の欠けた記録が残らないように、一時ファイルを同期してから改名し、ディレクトリも同期する。改名の後の同期の失敗は、書けた内容を失敗として扱わないように警告にとどめる
       source: 2026-12-22 運用者の指示（Issue 66）
       decided_at: 2026-12-22
       alternatives_rejected:
@@ -567,6 +687,8 @@ requirements:
       - kind: server-test
         ref: tests/access.rs::a_tag_index_without_a_media_type_is_accepted
       - kind: server-test
+        ref: tests/storage.rs::a_tag_index_damaged_while_running_is_left_for_the_next_start
+      - kind: server-test
         ref: tests/access.rs::rebuild_keeps_tags_whose_content_cannot_be_checked
       - kind: server-test
         ref: tests/access.rs::rebuild_keeps_a_tag_whose_discarded_content_waits_for_repair
@@ -578,7 +700,12 @@ requirements:
         ref: tests/access.rs::a_recovered_tag_index_is_checked_even_if_another_becomes_unreadable
       - kind: test
         ref: src/storage/tag_index.rs::preserving_falls_back_to_a_copy_when_links_are_unsupported
-
+      - kind: server-test
+        ref: tests/storage.rs::retrying_a_start_fault_leaves_an_index_damaged_later
+      - kind: test
+        ref: tests/storage.rs::a_failed_listing_during_a_retry_keeps_the_targets
+      - kind: test
+        ref: tests/storage.rs::a_listing_failure_at_start_checks_every_upstream_once_it_works
 
   - id: REQ-0099
     title: 壊れた保存内容の破棄と取り直し
@@ -763,6 +890,8 @@ requirements:
     design_refs:
       - https://github.com/windschord/oci-cache/pull/68
     verification:
+      - kind: test
+        ref: src/server/repair.rs::a_record_that_becomes_unreadable_again_is_reported_again
       - kind: server-test
         ref: tests/platform.rs::executable_repairs_broken_storage_and_logs_it_while_upstream_is_down
       - kind: server-test

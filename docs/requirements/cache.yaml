@@ -97,6 +97,12 @@ requirements:
         ref: tests/cache.rs::expired_tag_manifest_is_not_served_when_made_private_even_if_credentialed_head_matches
       - kind: server-test
         ref: tests/cache.rs::expired_tag_manifest_is_not_served_stale_when_denial_is_followed_by_throttling
+      - kind: server-test
+        ref: src/cache/blob.rs::credentials_are_used_when_nothing_is_redirected
+      - kind: server-test
+        ref: src/cache/blob.rs::credentials_are_not_used_after_a_redirected_check
+      - kind: server-test
+        ref: src/cache/blob.rs::a_redirected_fetch_with_credentials_is_repeated_anonymously
 
   - id: REQ-0014
     title: 上流障害時の保持内容による応答
@@ -363,6 +369,10 @@ requirements:
         ref: tests/storage.rs::restoring_a_taken_record_keeps_the_manifest_record
       - kind: test
         ref: tests/storage.rs::integrity_restore_keeps_the_manifest_record_when_removal_fails
+      - kind: test
+        ref: src/storage/access_index.rs::a_manifest_mark_is_never_separated_from_its_record_by_a_removal
+      - kind: test
+        ref: src/storage/access_index.rs::a_manifest_stored_again_during_removal_keeps_its_mark
 
   - id: REQ-0091
     title: 上流から同時に取得する blob の数の上限
@@ -436,3 +446,65 @@ requirements:
         ref: tests/cache.rs::a_socket_leader_that_never_reads_is_cut_off_and_the_follower_proceeds
       - kind: test
         ref: tests/cache.rs::blob_fetch_limit_is_fixed_at_32_by_default
+
+  - id: REQ-0108
+    title: 別の宛先へのリダイレクトを追わない
+    statement: システムは、存在確認・認証方式の確認・トークンの取得・マニフェストの取得において、上流の応答が示すリダイレクトを、転送先のホスト名・スキーム・ポートが問い合わせた先と同じ場合に限って追わなければならない。ただし、同じホスト名の HTTP の既定のポートから HTTPS の既定のポートへの転送は追う。それ以外の転送は追わず、その問い合わせを失敗したものとして扱わなければならない。blob の取得は対象外とする
+    type: constraint
+    status: active
+    priority: must
+    stories: [US-007]
+    depends_on: [REQ-0013]
+    terms: [上流レジストリ, blob, マニフェスト]
+    tags: [cache, routing, security]
+    rationale:
+      why: 接続と認証情報の送り先と、認可や内容の答えを受け取る先は、運用者が設定した取得元に限るべきである。同じホスト名・スキーム・ポートの中の転送は相手が変わらないので、拒むとパスを正規化するレジストリが使えなくなるだけである。別のポートは別の者が運用する別のサービスでありうるので追わない。サブドメインも、誰が運用するかを仮定できないので別のホストとする。HTTP の既定のポートから HTTPS の既定のポートへの転送は、同じ相手への通信を保護する側の移行なので追う。逆向きは認証情報を平文にさらすので、途中で HTTPS になった後は HTTP へ戻らない。トークン発行元の判定も同じ移行を認める（転送は追うのに発行元を拒むと、そのレジストリから取得できないため）。上流が HTTP の場合は、認証情報を使わない（REQ-0016）。blob を対象外とするのは、レジストリが別のホストから配り、内容はダイジェストで確かめられるため。トークンの取得のリダイレクトを追わなかった場合は、認可を確かめられないので、保存済みの内容があっても返さない（REQ-0014 の例外）。待ち時間が積み上がらないように、追うのは 5 段まで、追う場合に最初の応答より後にかける時間は本文の読み取りまで合わせて 30 秒までとする。問い合わせに指定した期限は、追う全ての段を合わせた期限とする。段の間で時間が尽きた場合は、上流の答えを得られていないので、3xx の応答（拒否と読まれる）ではなく通信の失敗とする。追った先の成功の応答は、求めた形（存在確認は JSON、マニフェストはその型かダイジェストを示すもの）の場合だけ受け入れる（同じホストの別のページを答えと扱わないため）。匿名で読めることの確認がリダイレクトを経た場合は、確かめたのが取得する場所そのものとは言えないので、運用者の認証情報を使わない（REQ-0013）。認証情報での取得がリダイレクトされた場合も、追わずに匿名で取り直す。この匿名の取り直しは、直接応答が返る場合も含めて、追う段と本文の読み取りまでを 30 秒までとする
+      source: 2026-12-24 Issue 48 L3 のレビューでの追加。追う範囲は 2026-12-25 の所有者の回答
+      decided_at: 2026-12-24
+    verification:
+      - kind: server-test
+        ref: tests/cache.rs::redirected_existence_check_falls_back_to_the_next_upstream
+      - kind: server-test
+        ref: tests/cache.rs::redirected_existence_check_is_an_error_and_is_not_cached_as_absent
+      - kind: server-test
+        ref: tests/cache.rs::redirected_token_during_existence_check_falls_back_to_the_next_upstream
+      - kind: server-test
+        ref: tests/cache.rs::redirected_token_for_a_manifest_is_an_error
+      - kind: server-test
+        ref: tests/cache.rs::redirected_auth_check_is_an_error_through_the_server
+      - kind: server-test
+        ref: tests/cache.rs::redirected_manifest_requests_are_not_followed
+      - kind: server-test
+        ref: tests/cache.rs::redirects_within_the_same_host_are_followed
+      - kind: server-test
+        ref: tests/cache.rs::a_redirect_chain_stops_before_another_host
+      - kind: server-test
+        ref: tests/cache.rs::a_redirect_loop_ends
+      - kind: server-test
+        ref: tests/cache.rs::another_port_is_not_followed
+      - kind: server-test
+        ref: tests/cache.rs::a_followed_redirect_to_another_page_is_not_success
+      - kind: server-test
+        ref: tests/cache.rs::an_auth_check_answered_after_a_redirect_is_not_remembered_as_anonymous
+      - kind: test
+        ref: src/registry_auth.rs::redirects_are_allowed_only_to_the_same_destination
+      - kind: test
+        ref: src/registry_auth.rs::a_realm_may_step_from_http_to_https_on_the_default_ports
+      - kind: server-test
+        ref: src/cache/blob.rs::credentials_are_used_when_nothing_is_redirected
+      - kind: server-test
+        ref: src/cache/blob.rs::credentials_are_not_used_after_a_redirected_check
+      - kind: server-test
+        ref: src/cache/blob.rs::a_redirected_fetch_with_credentials_is_repeated_anonymously
+      - kind: test
+        ref: src/cache/blob.rs::a_trickling_body_after_a_redirect_is_cut_off_and_answered_stale
+      - kind: test
+        ref: src/registry_auth.rs::the_callers_timeout_covers_all_hops
+      - kind: test
+        ref: src/registry_auth.rs::the_redirect_budget_covers_the_body
+      - kind: test
+        ref: src/registry_auth.rs::running_out_of_time_between_hops_is_a_failure
+      - kind: test
+        ref: src/cache/blob.rs::a_check_that_runs_out_of_time_is_not_a_refusal
+      - kind: test
+        ref: src/cache/blob.rs::the_anonymous_repeat_is_bounded_when_answered_directly

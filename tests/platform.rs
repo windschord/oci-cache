@@ -197,6 +197,88 @@ fn version_flag_prints_package_version() {
     );
 }
 
+/// 設定ファイルの内容・環境変数・表示に含まれるはずの文言。
+type LoadErrorCase = (
+    String,
+    &'static [(&'static str, &'static str)],
+    &'static str,
+);
+
+/// 設定の誤りの表示は、場所と項目と種類だけで、該当の行や値を含まない（トークンや
+/// パスワードでありうる）。
+#[test]
+fn config_load_errors_do_not_print_values() {
+    // 値には、どの表示にも現れないはずの印を含める
+    let auth = "[upstreams.\"docker.io\".auth]\nusername = \"u\"\n";
+    let cases: [LoadErrorCase; 8] = [
+        (
+            "[storage]\nfoo = 7777300000000000001\n".to_string(),
+            &[],
+            "項目 storage.foo: 知らない項目",
+        ),
+        (
+            "[admin]\ntoken = \"zqsecret0123456789\n".to_string(),
+            &[],
+            "line 2, column",
+        ),
+        (
+            "[admin]\ntoken = 7777300000000000001\n".to_string(),
+            &[],
+            "項目 admin.token: 型の誤り",
+        ),
+        (
+            format!("{auth}password = \"zqsecret0123456789\n"),
+            &[],
+            "line 3, column",
+        ),
+        (
+            format!("{auth}password = 7777300000000000001\n"),
+            &[],
+            "password: 型の誤り",
+        ),
+        (
+            "[upstreams.\"docker.io\"]\nauth = \"zqsecret0123456789\"\n".to_string(),
+            &[],
+            "auth: 型の誤り",
+        ),
+        (
+            String::new(),
+            &[("OCI_CACHE_ADMIN__TOKEN", "7777300000000000001")],
+            "項目 admin.token: 型の誤り",
+        ),
+        (
+            String::new(),
+            &[(
+                "OCI_CACHE_UPSTREAMS",
+                "{ghcr={auth={username=\"u\",password=7777300000000000001}}}",
+            )],
+            "password: 型の誤り",
+        ),
+    ];
+    for (body, envs, expected) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        std::fs::write(&config, &body).unwrap();
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_oci-cache"))
+            .arg("--config")
+            .arg(&config)
+            .envs(envs.iter().copied())
+            .current_dir(dir.path())
+            .output()
+            .expect("実行ファイルを起動できること");
+        let printed = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!output.status.success(), "{printed}");
+        assert!(printed.contains(expected), "{expected}: {printed}");
+        for secret in ["zqsecret", "77773"] {
+            assert!(!printed.contains(secret), "値が出ている: {printed}");
+        }
+    }
+}
+
 /// 短縮形 `-V` も `--version` と同じ表示になる（REQ-0053）。
 #[test]
 fn short_version_flag_prints_package_version() {
@@ -1049,7 +1131,8 @@ async fn tls_h2_large_in_memory_response_read_slowly_is_delivered_in_full() {
         },
         &[b"h2"],
     );
-    let (conn_task, mut bodies) = h2_client_requesting_big(&fixture, "/mem", 1 << 20, 1).await;
+    // 窓を小さくして、本文を渡し終えた後の送信が、読む速さに待たされる状態を通す
+    let (conn_task, mut bodies) = h2_client_requesting_big(&fixture, "/mem", 1 << 16, 1).await;
     let mut body = bodies.pop().unwrap();
     let mut flow = body.flow_control().clone();
     let mut total = 0usize;
@@ -1594,4 +1677,121 @@ async fn executable_repairs_broken_storage_and_logs_it_while_upstream_is_down() 
     }
     assert!(data.join("upstreams/ghcr.io/index.json.broken").exists());
     assert!(!file.exists(), "壊れた内容が残っている");
+}
+
+// ---------------------------------------------------------------------------
+// Issue 48（情報）: 保存先の権限と、秘密を含む設定ファイルの権限
+// ---------------------------------------------------------------------------
+
+/// このプログラムが作る保存先は、所有者だけが読める（0700）。既にあるディレクトリ
+/// （コンテナのボリュームなど）の権限は変えない。
+#[cfg(unix)]
+#[tokio::test]
+async fn created_storage_directory_is_private_and_existing_one_is_left_alone() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode =
+        |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let dir = tempfile::tempdir().unwrap();
+
+    let created = dir.path().join("parent").join("data");
+    AppState::try_new(RoutingConfig::default(), &created).unwrap();
+    assert_eq!(mode(&created), 0o700);
+
+    let existing = dir.path().join("volume");
+    std::fs::create_dir(&existing).unwrap();
+    std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o755)).unwrap();
+    AppState::try_new(RoutingConfig::default(), &existing).unwrap();
+    assert_eq!(mode(&existing), 0o755);
+}
+
+/// 秘密（管理用トークン・上流の認証情報）を書いた設定ファイルを、他の利用者が
+/// 読める時だけ知らせる。
+#[cfg(unix)]
+#[test]
+fn config_with_secrets_readable_by_others_is_reported() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let exposed = |body: &str, mode: u32| {
+        let path = write_config(dir.path(), body);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        Config::load(&path).unwrap().secrets_exposed
+    };
+    let token = "[admin]\ntoken = \"0123456789abcdef\"\n";
+    let auth = "[upstreams.\"docker.io\".auth]\nusername = \"u\"\npassword = \"p\"\n";
+
+    assert!(exposed(token, 0o644));
+    assert!(exposed(auth, 0o604));
+    assert!(!exposed(token, 0o640));
+    assert!(!exposed("[cache]\n", 0o644));
+
+    // TLS の秘密鍵も同じ基準で知らせる（証明書は公開の情報なので見ない）
+    let key = dir.path().join("key.pem");
+    let body = format!(
+        "[server]\ntls_cert = \"cert.pem\"\ntls_key = \"{}\"\n",
+        key.display()
+    );
+    std::fs::write(&key, "key").unwrap();
+    for (mode, expected) in [(0o644, true), (0o640, false)] {
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(mode)).unwrap();
+        let config = Config::load(&write_config(dir.path(), &body)).unwrap();
+        assert_eq!(config.tls_key_exposed, expected, "{mode:o}");
+    }
+}
+
+/// ファイルだけでは解釈できず、環境変数で直したり補ったりして読める設定でも、ファイルの
+/// 秘密を他の利用者が読めることを知らせる。
+#[test]
+#[cfg(unix)]
+fn exposed_secrets_are_reported_when_the_environment_completes_the_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let cases: [(&str, &str, &str); 3] = [
+        // トークンの型の誤りを、環境変数が直す
+        (
+            "[server]\nlisten = \"127.0.0.1:0\"\n[admin]\nlisten = \"127.0.0.1:0\"\ntoken = 7777300000000000001\n",
+            "OCI_CACHE_ADMIN__TOKEN",
+            "zqsecret-0123456789",
+        ),
+        // 認証情報に足りない項目を、環境変数が補う
+        (
+            "[server]\nlisten = \"127.0.0.1:0\"\n[upstreams.\"ghcr.io\".auth]\nusername = \"zqsecret-user\"\n",
+            "OCI_CACHE_UPSTREAMS",
+            "{\"ghcr.io\"={auth={password=\"zqsecret-password\"}}}",
+        ),
+        // 秘密でない項目の型の誤りを、環境変数が直す
+        (
+            "[server]\nlisten = \"127.0.0.1:0\"\nmax_connections = \"many\"\n[admin]\nlisten = \"127.0.0.1:0\"\ntoken = \"zqsecret-0123456789\"\n",
+            "OCI_CACHE_SERVER__MAX_CONNECTIONS",
+            "10",
+        ),
+    ];
+    for (body, name, value) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let config = write_config(dir.path(), body);
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let log = dir.path().join("log");
+        let mut child = KillOnDrop(
+            std::process::Command::new(env!("CARGO_BIN_EXE_oci-cache"))
+                .arg("--config")
+                .arg(&config)
+                .current_dir(dir.path())
+                .env(name, value)
+                .env_remove("RUST_LOG")
+                .stdout(std::fs::File::create(&log).unwrap())
+                .stderr(std::fs::File::options().append(true).open(&log).unwrap())
+                .spawn()
+                .unwrap(),
+        );
+        let warning = "トークンや認証情報を含む設定ファイルを、他の利用者も読めます";
+        let mut printed = String::new();
+        for _ in 0..200 {
+            printed = std::fs::read_to_string(&log).unwrap();
+            if printed.contains(warning) || child.0.try_wait().unwrap().is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(printed.contains(warning), "{name}: {printed}");
+        assert!(!printed.contains("zqsecret"), "値が出ている: {printed}");
+        assert!(!printed.contains("77773"), "値が出ている: {printed}");
+    }
 }

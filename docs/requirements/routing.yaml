@@ -345,3 +345,23 @@ requirements:
         ref: tests/routing.rs::routing_memo_is_discarded_on_restart_when_upstream_order_changed
       - kind: test
         ref: tests/routing.rs::discarded_routing_memo_entry_stays_discarded_after_restart
+
+  - id: REQ-0095
+    title: ネガティブキャッシュの件数の上限
+    statement: システムはネガティブキャッシュの記録の件数を設定された上限（既定 10,000 件）以下に保ち、上限を超える時は古いものから捨てなければならない
+    type: quality
+    status: active
+    priority: should
+    stories: [US-004]
+    depends_on: [REQ-0004]
+    terms: [ネガティブキャッシュ, リポジトリ参照]
+    tags: [routing]
+    rationale:
+      why: 不存在の記録は有効期間の間だけ保持されるが、件数に上限が無いと、存在しないリポジトリ参照を次々に要求されるだけで主記憶の使用が増え続けるため。古いものから捨てるのは、有効期間が共通なので古い記録ほど早く失効し、捨てても次の要求で探し直すだけで済むため。既定の 10,000 件は、通常の利用で不存在になる参照の数より十分に大きく、主記憶の使用は数 MiB に収まる
+      source: 2026-12-21 運用者の承認（Issue 48 L5）
+      decided_at: 2026-12-21
+    verification:
+      - kind: server-test
+        ref: tests/routing.rs::negative_cache_drops_the_oldest_record_beyond_the_configured_limit
+      - kind: test
+        ref: tests/routing.rs::negative_cache_limit_defaults_to_10000_and_rejects_invalid_values

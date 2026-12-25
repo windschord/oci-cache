@@ -56,8 +56,8 @@ async fn main() -> ExitCode {
         Ok(config) => config,
         Err(err) => {
             eprintln!("oci-cache: 設定の読み込みに失敗しました: {err}");
-            // `ConfigError::Load` が保持する `figment::Error`（構文エラーや
-            // 型の不一致の詳細）は `source()` を辿らないと出力されない。
+            // `ConfigError::Load` の原因（構文エラーや型の不一致の場所・項目・
+            // 種類。値は含まない）は `source()` を辿らないと出力されない。
             // これを出さないと、設定ファイルのどこが悪いのか運用者に
             // 伝わらない（CodeRabbit レビュー指摘）。
             let mut cause = std::error::Error::source(&err);
@@ -68,6 +68,19 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+
+    if config.secrets_exposed {
+        tracing::warn!(
+            path = %config_path.display(),
+            "トークンや認証情報を含む設定ファイルを、他の利用者も読めます。権限を 0600 か 0640 にしてください"
+        );
+    }
+
+    if config.tls_key_exposed {
+        tracing::warn!(
+            "TLS の秘密鍵のファイルを、他の利用者も読めます。権限を 0600 か 0640 にしてください"
+        );
+    }
 
     match run(config).await {
         Ok(()) => ExitCode::SUCCESS,

@@ -10,11 +10,10 @@ on:
   pull_request:
     paths:
       - "ui-admin/**"
-      - "src/server/admin.rs"
-      - "src/storage/deny_index.rs"
+      - "src/server/**"
+      - "src/storage/**"
       - "src/ui/mod.rs"
       - "ui/style.css"
-      - "src/server/mod.rs"
       - "src/config.rs"
       - "src/main.rs"
       - "Cargo.toml"
@@ -25,11 +24,10 @@ on:
     branches: [main]
     paths:
       - "ui-admin/**"
-      - "src/server/admin.rs"
-      - "src/storage/deny_index.rs"
+      - "src/server/**"
+      - "src/storage/**"
       - "src/ui/mod.rs"
       - "ui/style.css"
-      - "src/server/mod.rs"
       - "src/config.rs"
       - "src/main.rs"
       - "Cargo.toml"

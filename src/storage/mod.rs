@@ -19,6 +19,8 @@
 
 mod access_index;
 mod deny_index;
+mod expire;
+mod expired_index;
 mod integrity;
 mod maintenance;
 mod prune;
@@ -29,11 +31,12 @@ pub use access_index::{AccessIndex, AccessRecord, StoredRouting, StoredTagState,
 pub use deny_index::{
     canonical_repository, tag_ref, validate_value, DenyEntry, DenyError, DenyIndex, DenyKind,
 };
+pub use expire::{TagGuard, DEFAULT_TAG_RETENTION};
 pub use integrity::{IntegrityHook, IntegrityReport, IntegrityStage, INTEGRITY_SAMPLE_BYTES};
 pub use maintenance::{spawn_maintenance, MaintenanceSchedule};
 pub use prune::{PruneHook, PruneReport, PruneStage, RouteRecords, TagStateKey, TagStateRecords};
-pub(crate) use repair::LocalManifest;
 pub use repair::{DamagedManifest, ManifestSource};
+pub(crate) use repair::{ExpiredCheck, LocalManifest};
 pub use tag_index::{ReadFault, TagIndex};
 
 use std::collections::HashSet;
@@ -91,6 +94,14 @@ pub struct Layout {
     /// 整理（REQ-0082）の対象にする記録の置き場。組み立ての時に登録する。
     tag_state_records: Option<Arc<dyn TagStateRecords>>,
     route_records: Option<Arc<dyn RouteRecords>>,
+    /// タグの記録を保持する期間（REQ-0094）。
+    tag_retention: std::time::Duration,
+    /// 記録を外してはならないタグの判定。
+    tag_guard: Option<TagGuard>,
+    /// 時刻の飛びを見分ける基準（壁時計のミリ秒と単調時計）。
+    clock_anchor: std::sync::Mutex<(u64, std::time::Instant)>,
+    /// 壁時計のずれ（テスト用）。
+    clock_shift_ms: std::sync::atomic::AtomicI64,
     /// 整理の節目で呼ぶ関数（テスト用）。
     prune_hook: Option<PruneHook>,
     /// 参照を辿るために読み込むマニフェストの最大の大きさ（バイト。REQ-0087）。
@@ -102,8 +113,12 @@ pub struct Layout {
     /// 読み取りを失敗させる差し込み口（テスト用）。
     read_fault: Option<ReadFault>,
     remove_fault: Option<ReadFault>,
+    /// 上流の一覧の取得を失敗させる差し込み口（テスト用）。
+    list_fault: Option<ReadFault>,
     /// 使えないタグ索引について知らせた（上流, 状態）。
     index_reports: std::sync::Mutex<HashSet<(String, &'static str)>>,
+    /// 稼働中の記録の見張り（[`Layout::check_records`]）。
+    record_watch: AsyncMutex<repair::RecordWatch>,
 }
 
 impl Layout {
@@ -140,7 +155,7 @@ impl Layout {
         for algorithm in BLOB_ALGORITHMS {
             remove_stale_temp_files(&root.join("blobs").join(algorithm))?;
         }
-        Ok(Self {
+        let layout = Self {
             blobs: BlobCache::new(root.clone(), source)
                 .with_fetch_limit(MAX_CONCURRENT_BLOB_FETCHES),
             root,
@@ -157,13 +172,21 @@ impl Layout {
             tag_state_records: None,
             route_records: None,
             prune_hook: None,
+            tag_retention: DEFAULT_TAG_RETENTION,
+            tag_guard: None,
+            clock_anchor: Self::new_clock_anchor(),
+            clock_shift_ms: Default::default(),
             max_manifest_bytes: crate::cache::DEFAULT_MAX_MANIFEST_BYTES,
             known_missing: Default::default(),
             repair_pass: AsyncMutex::new(()),
             read_fault: None,
             remove_fault: None,
+            list_fault: None,
             index_reports: Default::default(),
-        })
+            record_watch: Default::default(),
+        };
+        layout.resume_tag_clock();
+        Ok(layout)
     }
 
     /// アクセス記録の索引（`index.redb`）。ルーティングメモとタグの再検証状態
@@ -252,6 +275,12 @@ impl Layout {
         self.blobs.in_flight_requests(digest)
     }
 
+    /// 期限切れの記録の整理が終わるのを待っている、保存の確定の数（テスト用）。
+    #[doc(hidden)]
+    pub fn waiting_commits_for_test(&self) -> usize {
+        self.blobs.commit_gate().waiting_commits()
+    }
+
     /// 上流から同時に取得する blob の数の上限を差し替える（テスト用。本番は REQ-0091 の
     /// 固定値）。組み立ての途中で呼ぶこと。
     #[doc(hidden)]
@@ -302,7 +331,14 @@ impl Layout {
                 .await
                 .map_err(BlobFetchError::Io)?
                 .len();
-            self.access.touch(digest, size);
+            // 大きさを調べた後に消えた内容は記録しない。呼び出し側は、大きさを
+            // 調べる前に消えた時と同じく取り直す。
+            if !self
+                .access
+                .touch_stored(digest, size, &self.blobs.blob_path(digest)?)
+            {
+                return Err(BlobFetchError::Io(std::io::ErrorKind::NotFound.into()));
+            }
         }
         self.request_maintenance_if_over_capacity();
         Ok(())
@@ -332,8 +368,8 @@ impl Layout {
                 Ok(path) => tokio::fs::try_exists(&path).await.unwrap_or(false),
                 Err(_) => false,
             };
-            if exists {
-                self.access.touch(digest, size);
+            if let (true, Ok(path)) = (exists, self.blobs.blob_path(digest)) {
+                self.access.touch_stored(digest, size, &path);
             }
         }
         self.request_maintenance_if_over_capacity();
@@ -369,11 +405,19 @@ impl Layout {
     /// 主記憶上のアクセス記録を永続化する（まとめて 1 回の書き込み）。
     /// redb の書き込みは fsync を伴いスレッドを塞ぐため、専用のスレッドで行う。
     pub async fn flush_access(&self) -> Result<(), BlobFetchError> {
+        self.note_alive();
         let access = Arc::clone(&self.access);
         tokio::task::spawn_blocking(move || access.flush())
             .await
             .map_err(|err| BlobFetchError::Io(std::io::Error::other(err)))?
             .map_err(redb_to_blob_error)
+    }
+
+    /// 通常の停止の前の書き出し。動いていた時刻も書き出す（REQ-0094）。
+    pub async fn flush_for_shutdown(&self) -> Result<(), BlobFetchError> {
+        self.note_alive();
+        self.access.require_alive_write();
+        self.flush_access().await
     }
 
     /// 維持管理のうち短い周期で行うもの（REQ-0074）。起動後の最初の呼び出しでは、
@@ -395,6 +439,7 @@ impl Layout {
     /// 別の周期で、次を行う。
     /// - タグから外れたマニフェストと、それが参照していたものの回収（REQ-0025）
     /// - 取得途中の残骸（古い一時ファイル）の削除
+    /// - 長く参照されないタグの記録の削除（REQ-0094）
     /// - 保存内容が残っていないタグの再検証状態・ルーティングメモの削除（REQ-0082）
     /// - 索引ファイルの最適化
     ///
@@ -407,6 +452,11 @@ impl Layout {
         let temp_files_removed = self.remove_old_temp_files(STALE_TEMP_FILE_AGE).await;
         // 最適化の失敗は、回収・残骸の削除の結果を失わせない（ログに残して続ける）。
         let access = Arc::clone(&self.access);
+        // タグの記録の期限切れ（REQ-0094）。整理より前に行う。
+        let expired_tags = self.expire_tags().await;
+        if expired_tags > 0 {
+            tracing::info!(expired_tags, "長く参照されないタグの記録を外しました");
+        }
         // 記録の整理（REQ-0082）は索引の最適化より前に行う（減らした分を詰められる）。
         let pruned = self.prune_records().await;
         if pruned.tag_states > 0 || pruned.routes > 0 {
@@ -434,6 +484,7 @@ impl Layout {
             index_compacted: compacted,
             pruned_tag_states: pruned.tag_states,
             pruned_routes: pruned.routes,
+            expired_tags,
             ..Default::default()
         })
     }
@@ -594,7 +645,12 @@ impl Layout {
             }
         }
         for (digest, size) in &on_disk {
-            self.access.register_untracked(digest, *size);
+            // 一覧を作った後に消えたものは、記録に残さない。
+            if self.access.register_untracked(digest, *size) {
+                if let Ok(path) = self.blobs.blob_path(digest) {
+                    self.access.forget_if_absent(digest, &path);
+                }
+            }
         }
         Ok(())
     }
@@ -684,11 +740,13 @@ impl Layout {
     /// 実体を削除する。実体があって削除したら `true`。
     async fn unlink_blob(&self, digest: &str) -> Result<bool, BlobFetchError> {
         let path = self.blobs.blob_path(digest)?;
-        match tokio::fs::remove_file(&path).await {
-            Ok(()) => Ok(true),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(err) => Err(BlobFetchError::Io(err)),
-        }
+        let removed = match tokio::fs::remove_file(&path).await {
+            Ok(()) => true,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => return Err(BlobFetchError::Io(err)),
+        };
+        self.access.forget_if_absent(digest, &path);
+        Ok(removed)
     }
 
     /// `upstream_id` のタグ情報ディレクトリを用意し、このディレクトリ単体が
@@ -776,6 +834,9 @@ impl Layout {
         if let Some(previous) = previous {
             self.defer_collection(previous);
         }
+        // REQ-0094: 要求のたびにここを通る。排他の中で記録するので、期限切れの判定と
+        // 競合しない。
+        self.record_tag_use(upstream_id, repository, tag);
         Ok(true)
     }
 
@@ -875,6 +936,13 @@ impl Layout {
     /// 上流ごとに読むために使う。
     async fn list_upstream_ids(&self) -> Result<Vec<String>, BlobFetchError> {
         let upstreams_dir = self.root.join("upstreams");
+        if let Some(err) = self
+            .list_fault
+            .as_ref()
+            .and_then(|fault| fault(&upstreams_dir))
+        {
+            return Err(BlobFetchError::Io(err));
+        }
         let mut upstream_ids = Vec::new();
         match tokio::fs::read_dir(&upstreams_dir).await {
             Ok(mut entries) => {
@@ -891,6 +959,18 @@ impl Layout {
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => return Err(BlobFetchError::Io(err)),
+        }
+        Ok(upstream_ids)
+    }
+
+    /// 期限切れの記録を確かめる対象の上流。ディレクトリがある上流と、記録の印が
+    /// ある上流（ディレクトリごと失われた記録を、空としない）。
+    async fn list_record_upstream_ids(&self) -> Result<Vec<String>, BlobFetchError> {
+        let mut upstream_ids = self.list_upstream_ids().await?;
+        for marked in self.access.expired_marks() {
+            if !upstream_ids.contains(&marked) {
+                upstream_ids.push(marked);
+            }
         }
         Ok(upstream_ids)
     }
@@ -943,6 +1023,7 @@ impl Layout {
             unreadable.push(UnreadableRecord {
                 upstream: None,
                 error,
+                incomplete: false,
             });
             Vec::new()
         });
@@ -958,25 +1039,70 @@ impl Layout {
                         label: format!("{repository}:{tag}"),
                         digest,
                         indexed: true,
+                        recorded_blobs: Vec::new(),
                     }),
                     Ok(None) => {}
                     Err(error) => {
                         unreadable.push(UnreadableRecord {
                             upstream: Some(upstream_id.clone()),
                             error,
+                            incomplete: false,
                         });
                         break;
                     }
                 }
             }
         }
-        let revalidated = self.revalidated_tag_roots(repositories, tag);
-        let cached = !roots.is_empty()
-            || revalidated.iter().any(|root| {
-                self.blobs
-                    .blob_path(&root.digest)
-                    .is_ok_and(|path| path.exists())
+        let mut expired = Vec::new();
+        // 2 回目の取得も、失敗を「記録が無い」とは扱わない。
+        let upstream_ids = self
+            .list_record_upstream_ids()
+            .await
+            .unwrap_or_else(|error| {
+                unreadable.push(UnreadableRecord {
+                    upstream: None,
+                    error,
+                    incomplete: false,
+                });
+                Vec::new()
             });
+        for upstream_id in upstream_ids {
+            match self.expired_roots(&upstream_id).await {
+                Ok((found, incomplete)) => {
+                    expired.extend(
+                        found
+                            .into_iter()
+                            .filter(|(repository, root)| {
+                                repositories.contains(&repository.as_str())
+                                    && root.label == format!("{repository}:{tag}")
+                            })
+                            .map(|(_, root)| root),
+                    );
+                    if incomplete {
+                        unreadable.push(UnreadableRecord::incomplete(upstream_id));
+                    }
+                }
+                Err(error) => unreadable.push(UnreadableRecord {
+                    upstream: Some(upstream_id),
+                    error,
+                    incomplete: false,
+                }),
+            }
+        }
+        let revalidated = self.revalidated_tag_roots(repositories, tag);
+        // 期限切れの記録は、保存されなくなった分を定期メンテナンスで落とす。
+        let cached = !roots.is_empty()
+            || expired
+                .iter()
+                .any(|root| self.is_held_content(&root.digest))
+            || expired
+                .iter()
+                .flat_map(|root| &root.recorded_blobs)
+                .any(|digest| self.is_held_content(digest))
+            || revalidated
+                .iter()
+                .any(|root| self.is_held_content(&root.digest));
+        roots.extend(expired);
         roots.extend(revalidated);
         (roots, unreadable, cached)
     }
@@ -996,6 +1122,7 @@ impl Layout {
                 label: format!("{}:{}", state.repository, state.tag),
                 digest: state.digest,
                 indexed: false,
+                recorded_blobs: Vec::new(),
             })
             .collect()
     }
@@ -1032,20 +1159,38 @@ impl Layout {
         let mut unreadable = Vec::new();
         {
             let _guard = self.tag_write_lock.lock().await;
-            let upstream_ids = self.list_upstream_ids().await.unwrap_or_else(|error| {
-                unreadable.push(UnreadableRecord {
-                    upstream: None,
-                    error,
+            let upstream_ids = self
+                .list_record_upstream_ids()
+                .await
+                .unwrap_or_else(|error| {
+                    unreadable.push(UnreadableRecord {
+                        upstream: None,
+                        error,
+                        incomplete: false,
+                    });
+                    Vec::new()
                 });
-                Vec::new()
-            });
             for upstream_id in upstream_ids {
+                match self.expired_roots(&upstream_id).await {
+                    Ok((expired, incomplete)) => {
+                        roots.extend(expired);
+                        if incomplete {
+                            unreadable.push(UnreadableRecord::incomplete(upstream_id.clone()));
+                        }
+                    }
+                    Err(error) => unreadable.push(UnreadableRecord {
+                        upstream: Some(upstream_id.clone()),
+                        error,
+                        incomplete: false,
+                    }),
+                }
                 let entries = match self.upstream_catalog(&upstream_id).await {
                     Ok(entries) => entries,
                     Err(error) => {
                         unreadable.push(UnreadableRecord {
                             upstream: Some(upstream_id),
                             error,
+                            incomplete: false,
                         });
                         continue;
                     }
@@ -1056,6 +1201,7 @@ impl Layout {
                         label: format!("{}:{}", entry.repository, entry.tag),
                         digest: entry.digest,
                         indexed: true,
+                        recorded_blobs: Vec::new(),
                     };
                     roots.push((entry.repository, root));
                 }
@@ -1068,6 +1214,7 @@ impl Layout {
                     label: format!("{}:{}", state.repository, state.tag),
                     digest: state.digest,
                     indexed: false,
+                    recorded_blobs: Vec::new(),
                 };
                 roots.push((state.repository, root));
             }
@@ -1102,6 +1249,10 @@ impl Layout {
             std::collections::BTreeSet<ManifestSource>,
         > = Default::default();
         for root in roots {
+            if root.digest.is_empty() {
+                blobs.extend(root.recorded_blobs);
+                continue;
+            }
             sources
                 .entry(root.digest.clone())
                 .or_default()
@@ -1245,6 +1396,27 @@ impl Layout {
         }
         if let Some(records) = &self.tag_state_records {
             roots.extend(records.tag_states().into_iter().map(|key| key.digest));
+        }
+        // 期限切れのタグが辿っていたマニフェストも記録し直す。
+        for upstream_id in self.list_record_upstream_ids().await? {
+            match self.expired_roots(&upstream_id).await {
+                // 不完全な記録でも、ある分は記録し直す（回収は止めない）。
+                Ok((expired, _)) => {
+                    self.clear_index_report(&upstream_id, "expired-backfill");
+                    roots.extend(
+                        expired
+                            .into_iter()
+                            .map(|(_, root)| root.digest)
+                            .filter(|digest| !digest.is_empty()),
+                    );
+                }
+                Err(err) => {
+                    complete = false;
+                    if self.first_index_report(&upstream_id, "expired-backfill") {
+                        tracing::warn!(upstream = %upstream_id, %err, "期限切れのタグの記録を読めません");
+                    }
+                }
+            }
         }
         let mut seen = HashSet::new();
         let mut queue: Vec<String> = roots
@@ -1573,6 +1745,8 @@ pub struct MaintenanceReport {
     pub temp_files_removed: usize,
     /// 索引ファイルの最適化で領域を詰めたか。
     pub index_compacted: bool,
+    /// 長く参照されず、タグ索引から外したタグの数（REQ-0094）。
+    pub expired_tags: usize,
     /// 整理で削除したタグの再検証状態の件数（REQ-0082）。
     pub pruned_tag_states: usize,
     /// 整理で削除したルーティングメモの件数（REQ-0082）。
@@ -1621,12 +1795,27 @@ pub struct UnreadableRecord {
     pub upstream: Option<String>,
     /// 原因。内部のパスを含みうるので、応答には出さずログにだけ残す。
     pub error: BlobFetchError,
+    /// 読めてはいるが、期限切れのタグの記録が不完全（REQ-0094）。
+    pub incomplete: bool,
 }
 
 impl UnreadableRecord {
+    fn incomplete(upstream_id: String) -> Self {
+        Self {
+            upstream: Some(upstream_id),
+            error: BlobFetchError::Io(std::io::Error::other(
+                "期限切れのタグの記録が不完全です。確認して expired.json.broken を消すと終わります",
+            )),
+            incomplete: true,
+        }
+    }
+
     /// 応答にも出せる呼び名。
     pub fn label(&self) -> String {
         match &self.upstream {
+            Some(upstream) if self.incomplete => {
+                format!("上流 {upstream} の期限切れのタグの記録（不完全）")
+            }
             Some(upstream) => format!("上流 {upstream} のタグの記録"),
             None => "上流のタグの記録の一覧".to_string(),
         }
@@ -1663,8 +1852,11 @@ pub struct TagRoot {
     /// `リポジトリ参照:タグ`。読めない時の知らせに使う。
     pub label: String,
     pub digest: String,
-    /// タグ索引に載っているか（`false` は再検証状態だけ）。
+    /// タグ索引に載っているか（`false` は再検証状態か、期限切れの記録）。
     pub indexed: bool,
+    /// マニフェストを読まずに分かる config と層（期限切れの記録。REQ-0094）。この根は
+    /// `digest` が空で、マニフェストを持たない。
+    pub recorded_blobs: Vec<String>,
 }
 
 /// [`Layout::tag_contents`] の戻り値。
@@ -1698,27 +1890,6 @@ pub fn free_space_floor(capacity_bytes: u64) -> u64 {
 pub fn filesystem_capacity(path: &Path) -> std::io::Result<u64> {
     let stat = rustix::fs::statvfs(path).map_err(std::io::Error::from)?;
     Ok(stat.f_blocks * stat.f_frsize)
-}
-
-/// 共有 blob ストア（`<root>/blobs/sha256/` と `blobs/sha512/`）が実際に使っている容量
-/// （バイト）。REQ-0042 の保存領域の使用量表示に使う。`AccessIndex`
-/// の合計（`touch` された blob だけを数える）とは異なり、ディスク上の
-/// 実体をそのまま数える。`crate::cache` 経由の取得（`Layout` を経由
-/// しない）で保存された blob も正しく数えるため。
-pub async fn blobs_disk_usage(root: &Path) -> std::io::Result<u64> {
-    let mut total = 0u64;
-    for algorithm in BLOB_ALGORITHMS {
-        let blobs_dir = root.join("blobs").join(algorithm);
-        let mut entries = match tokio::fs::read_dir(&blobs_dir).await {
-            Ok(entries) => entries,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(err),
-        };
-        while let Some(entry) = entries.next_entry().await? {
-            total += entry.metadata().await?.len();
-        }
-    }
-    Ok(total)
 }
 
 /// REQ-0026: 既定の上限はファイルシステム全容量の50%。
@@ -1756,4 +1927,40 @@ fn redb_to_io(err: redb::Error) -> std::io::Error {
 
 fn redb_to_blob_error(err: redb::Error) -> BlobFetchError {
     BlobFetchError::Io(redb_to_io(err))
+}
+
+#[cfg(test)]
+mod removal_tests {
+    /// REQ-0042: 実体を消している間に作られた記録は、使用量に残さない。
+    #[tokio::test]
+    async fn removing_content_leaves_no_record_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = super::Layout::new(dir.path(), None).unwrap();
+        let digest = format!("sha256:{}", "a".repeat(64));
+        // 削除の側が記録を外した後で、記録が作られた状態。
+        layout.access.touch(&digest, 10);
+
+        layout.unlink_blob(&digest).await.unwrap();
+
+        assert_eq!(layout.stored_bytes(), 0);
+    }
+
+    /// REQ-0042: 大きさを調べた後に消えた内容は、記録せず取り直しに回す。
+    #[tokio::test]
+    async fn content_removed_after_it_is_measured_is_not_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = super::Layout::new(dir.path(), None).unwrap();
+        let digest = format!("sha256:{}", "a".repeat(64));
+        // 大きさは調べられたが、記録する時には保存先に無い状態。
+        let measured = dir.path().join("measured");
+        std::fs::write(&measured, b"x").unwrap();
+
+        let result = layout.record_access(&digest, &measured).await;
+
+        assert!(matches!(
+            result,
+            Err(super::BlobFetchError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound
+        ));
+        assert_eq!(layout.stored_bytes(), 0);
+    }
 }

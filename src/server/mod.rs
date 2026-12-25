@@ -38,6 +38,7 @@ pub mod admin_guard;
 pub mod fd_limit;
 mod repair;
 mod repository_denial;
+mod security_headers;
 mod tls;
 
 pub use admin::{build_admin_router, build_admin_router_with_sources};
@@ -85,14 +86,15 @@ const NOSNIFF: &str = "nosniff";
 pub struct AppState {
     router: UpstreamRouter<HttpUpstreamProbe, Arc<InMemoryRoutingMemo>>,
     upstreams: RoutingConfig,
+    /// `router` が使うルーティングメモ。件数の上限（REQ-0095）を設定するために持つ。
+    memo: Arc<InMemoryRoutingMemo>,
     manifest_cache: ManifestCache,
     layout: Arc<Layout>,
     /// REQ-0093 / 0061 / 0062: 運用者が登録した拒否リスト。
-    deny: DenyIndex,
+    deny: Arc<DenyIndex>,
     stats: CacheStats,
     refresh_gate: RefreshGate,
     prometheus_handle: PrometheusHandle,
-    root: PathBuf,
     fail_second_denial_write: bool,
     panic_in_denial_extend: bool,
     repository_denial_hook: Option<RepositoryDenialHook>,
@@ -119,6 +121,22 @@ pub enum StartupError {
         #[source]
         source: crate::storage::DenyError,
     },
+}
+
+/// 保存先のディレクトリを作る。ここで作る場合は、所有者だけが読める権限（0700）に
+/// する。既にあるディレクトリ（コンテナのボリュームや、運用者が用意した場所）の
+/// 権限は変えない。途中の親ディレクトリは通常の権限で作る。
+fn create_private_dir(root: &Path) -> std::io::Result<()> {
+    if let Some(parent) = root.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    match builder.create(root) {
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && root.is_dir() => Ok(()),
+        result => result,
+    }
 }
 
 /// 拒否リストは最初に開くので、保存先そのものの問題もここで分かる（REQ-0105）。
@@ -161,7 +179,7 @@ impl AppState {
         let source = Arc::new(OciBlobSource::with_timeouts(timeouts));
         // 拒否リストを先に開く。開いている間は他のプロセスが開けないので、同じ
         // 保存先の索引を 2 つのプロセスが同時に作り直さない（REQ-0105）。
-        std::fs::create_dir_all(&root).map_err(|source| StartupError::Storage {
+        create_private_dir(&root).map_err(|source| StartupError::Storage {
             path: root.clone(),
             source,
         })?;
@@ -185,17 +203,23 @@ impl AppState {
         let router = UpstreamRouter::new(config.clone(), probe, Arc::clone(&memo));
         let manifest_cache = ManifestCache::new(root.clone(), source).with_persistence(index);
         // REQ-0082: 定期メンテナンスが、保存内容の残っていない記録を整理できるようにする。
-        layout.set_record_stores(manifest_cache.tag_state_records(), memo);
+        layout.set_record_stores(manifest_cache.tag_state_records(), Arc::clone(&memo) as _);
+        // REQ-0094: 拒否しているリポジトリ参照・タグの記録は、期限が過ぎても外さない。
+        let deny = Arc::new(deny);
+        let guarded = Arc::clone(&deny);
+        layout.set_tag_guard(Arc::new(move |repository, tag| {
+            guarded.is_repository_denied(repository) || guarded.is_tag_denied(repository, tag)
+        }));
         Ok(Self {
             router,
             upstreams: config,
+            memo,
             manifest_cache,
             layout: Arc::new(layout),
             deny,
             stats: CacheStats::default(),
             refresh_gate: RefreshGate::default(),
             prometheus_handle: crate::ui::prometheus_handle(),
-            root,
             repository_denial_hook: None,
             tag_denial_hook: None,
             repair_hook: Default::default(),
@@ -217,11 +241,19 @@ impl AppState {
         )?
         .with_tag_manifest_ttl(config.tag_manifest_ttl)
         .with_refresh_cooldown(config.force_refresh_cooldown)
-        .with_max_manifest_size(config.max_manifest_size);
+        .with_tag_retention(config.tag_retention)
+        .with_max_manifest_size(config.max_manifest_size)
+        .with_negative_cache_max_entries(config.negative_cache_max_entries);
         if let Some(capacity) = config.storage_capacity {
             state = state.with_storage_capacity(capacity);
         }
         Ok(state)
+    }
+
+    /// REQ-0095: ネガティブキャッシュの件数の上限を、運用者が設定した値にする。
+    pub fn with_negative_cache_max_entries(self, limit: usize) -> Self {
+        self.memo.set_negative_limit(limit);
+        self
     }
 
     /// REQ-0046: 既定値ではなく運用者が設定した抑止時間を使う
@@ -236,6 +268,15 @@ impl AppState {
     /// （作り直すと取得元の認証状態を共有できなくなる）。
     pub fn with_tag_manifest_ttl(mut self, ttl: std::time::Duration) -> Self {
         self.manifest_cache.set_tag_ttl(ttl);
+        self
+    }
+
+    /// REQ-0094: 既定値（30 日）ではなく、運用者が設定した、タグの記録を保持する期間を
+    /// 使う。組み立ての途中で呼ぶこと。
+    pub fn with_tag_retention(mut self, retention: std::time::Duration) -> Self {
+        Arc::get_mut(&mut self.layout)
+            .expect("組み立ての途中で保存領域が共有されている")
+            .set_tag_retention(retention);
         self
     }
 
@@ -261,9 +302,14 @@ impl AppState {
     /// 上流へは問い合わせない。取り直しは [`AppState::spawn_repair`] が行う。
     /// 配信を始める前に、[`AppState::backfill_manifest_records`] より先に呼ぶ。
     pub async fn repair_storage(&self) {
-        self.layout.rebuild_broken_tag_indexes().await;
+        self.layout.rebuild_broken_tag_indexes(None).await;
         let faulty = self.layout.faulty_tag_indexes().await;
         self.repairs.set_faulty_indexes(faulty.upstream_ids);
+        self.discard_damaged().await;
+    }
+
+    /// 壊れたマニフェストを捨てて、取り直しの対象にする（REQ-0099）。
+    async fn discard_damaged(&self) {
         let denied: Vec<String> = self
             .deny
             .list()
@@ -306,6 +352,15 @@ impl AppState {
         Arc::get_mut(&mut self.layout)
             .expect("組み立ての途中で呼ぶ")
             .set_remove_fault(fault);
+        self
+    }
+
+    /// 上流の一覧の取得を失敗させる（テスト用）。
+    #[doc(hidden)]
+    pub fn with_list_fault_for_test(mut self, fault: crate::storage::ReadFault) -> Self {
+        Arc::get_mut(&mut self.layout)
+            .expect("組み立ての途中で呼ぶ")
+            .set_list_fault(fault);
         self
     }
 
@@ -505,7 +560,7 @@ impl AppState {
     /// （SIGTERM / Ctrl-C）の前に呼び、定期の書き出しの間に溜まった変更を
     /// 失わないようにする（REQ-0106 / REQ-0107）。
     pub async fn flush_pending(&self) -> Result<(), crate::cache::BlobFetchError> {
-        self.layout.flush_access().await
+        self.layout.flush_for_shutdown().await
     }
 
     /// 記録の整理（REQ-0082）の節目で呼ぶ関数を差し込む（テスト用）。
@@ -532,10 +587,6 @@ impl AppState {
     pub(crate) fn prometheus_handle(&self) -> &PrometheusHandle {
         &self.prometheus_handle
     }
-
-    pub(crate) fn root(&self) -> &Path {
-        &self.root
-    }
 }
 
 /// アプリケーションを組み立てる。REQ-0006: `/v2/<repository>/...` に上流を
@@ -551,9 +602,8 @@ pub fn build_router(state: AppState) -> AxumRouter {
 /// `build_router` と同じだが、管理用待ち受け（`build_admin_router`）と
 /// 状態を共有できるよう `Arc` で受け取る。
 pub fn build_router_shared(state: Arc<AppState>) -> AxumRouter {
-    AxumRouter::new()
-        .route("/v2/", get(handle_base_check))
-        .route("/v2/{*rest}", get(handle_v2_request))
+    // 画面と API（`/v2/` 以外）。応答にセキュリティ関係のヘッダを付ける。
+    let web = AxumRouter::new()
         // REQ-0040〜0047 / REQ-0017 / REQ-0044: Web UI と観測。
         // `crate::ui` が実装を持つ（`crate::server` は OCI のエンドポイント
         // に専念させる）。
@@ -564,6 +614,11 @@ pub fn build_router_shared(state: Arc<AppState>) -> AxumRouter {
         // REQ-0043: 埋め込んだ Web UI の静的資産。上記以外の経路すべてを
         // 受け、`/` は `index.html` に読み替える。
         .fallback(get(crate::ui::serve_asset))
+        .layer(axum::middleware::map_response(security_headers::add));
+    AxumRouter::new()
+        .route("/v2/", get(handle_base_check))
+        .route("/v2/{*rest}", get(handle_v2_request))
+        .merge(web)
         .with_state(state)
 }
 

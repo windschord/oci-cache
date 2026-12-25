@@ -517,9 +517,20 @@ impl ManifestCache {
     }
 
     /// REQ-0088: マニフェストとして保存した内容として記録する。
-    fn record(&self, digest: &str) {
+    fn record(&self, digest: &str, size: usize) {
         match &self.persist {
-            Some(index) => index.record_manifest(digest),
+            Some(index) => {
+                // 使用量の表示（REQ-0042）は索引の合計を使うので、保存した内容を
+                // 配信しない場合もサイズを記録する。保存したばかりの内容は、最も
+                // 新しい参照として扱う（REQ-0023）。
+                // 印と合わせて 1 回で記録し、実体が既に無ければ両方を外す。
+                match self.digest_store.blob_path(digest) {
+                    Ok(path) => {
+                        index.record_stored_manifest(digest, size as u64, &path);
+                    }
+                    Err(_) => index.record_manifest(digest),
+                }
+            }
             None => {
                 self.local_records
                     .lock()
@@ -884,7 +895,7 @@ impl ManifestCache {
             Ok((content, digest)) => {
                 self.digest_store.store(&digest, &content).await?;
                 // REQ-0088: マニフェストとして保存した内容として記録する。
-                self.record(&digest);
+                self.record(&digest, content.len());
                 self.put_tag_state(
                     key,
                     TagState {
@@ -1150,7 +1161,7 @@ impl ManifestCache {
         if !self.digest_store.replace(digest, &content, permit).await? {
             return Ok(None);
         }
-        self.record(digest);
+        self.record(digest, content.len());
         Ok(Some(content.len() as u64))
     }
 
@@ -1192,7 +1203,7 @@ impl ManifestCache {
             .fetch_by_digest(upstream, repository, digest)
             .await?;
         self.digest_store.store(digest, &content).await?;
-        self.record(digest);
+        self.record(digest, content.len());
         Ok(content.to_vec())
     }
 }
@@ -1281,6 +1292,23 @@ fn is_unauthorized_or_denied(err: &OciDistributionError) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// REQ-0042: 記録するまでの間に退避された内容は、使用量に数えない。
+    #[tokio::test]
+    async fn a_manifest_removed_before_it_is_recorded_is_not_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = std::sync::Arc::new(
+            crate::storage::AccessIndex::open(dir.path().join("index.redb")).unwrap(),
+        );
+        let source = crate::cache::OciBlobSource::new();
+        let cache = super::ManifestCache::new(dir.path(), source).with_persistence(index.clone());
+        let digest = format!("sha256:{}", "a".repeat(64));
+
+        cache.record(&digest, 10);
+
+        assert_eq!(index.total_size(), 0);
+        assert!(!index.is_manifest(&digest));
+    }
+
     use super::*;
 
     // `client.auth()` に `RegistryAuth::Bearer` を渡す現在の呼び方では

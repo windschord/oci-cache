@@ -26,7 +26,7 @@ pub enum BlobFetchError {
     AuthProbe {
         upstream: String,
         #[source]
-        source: reqwest::Error,
+        source: registry_auth::FollowError,
     },
     #[error(
         "上流レジストリ '{upstream}' の認証方式の確認で予期しない応答（HTTP {status}）を受け取りました"
@@ -166,7 +166,26 @@ enum AuthShape {
     Bearer {
         realm: String,
         service: Option<String>,
+        /// この確認がリダイレクトを経た。
+        redirected: bool,
     },
+}
+
+/// [`OciBlobSource::resolve_auth`] の結果。
+pub(crate) struct ResolvedAuth {
+    pub auth: RegistryAuth,
+    /// `auth` が運用者の認証情報で得たトークンの時の、匿名のトークン。
+    /// そのトークンの要求がリダイレクトされたら、こちらで取り直す。
+    anonymous: Option<String>,
+}
+
+impl ResolvedAuth {
+    fn anonymous(auth: RegistryAuth) -> Self {
+        Self {
+            auth,
+            anonymous: None,
+        }
+    }
 }
 
 /// `oci-client` の `pull_blob_stream` による実際の取得。
@@ -182,11 +201,16 @@ pub struct OciBlobSource {
     auth_shapes: Mutex<HashMap<String, AuthShape>>,
     /// REQ-0090: 上流との通信の期限。
     timeouts: Option<UpstreamTimeouts>,
+    /// マニフェストとトークンの問い合わせでリダイレクトを追う時間の上限（REQ-0108）。
+    redirect_budget: Duration,
+    /// 確認がリダイレクトされて認証情報を使わないことを、知らせた上流。
+    unused_credentials_reported: Mutex<std::collections::HashSet<String>>,
     /// 認証方式の確認（`GET /v2/`）専用のクライアント。設定済みの
     /// `Upstream.base_url` へ問い合わせるとはいえ、応答がリダイレクトを
     /// 返す場合に無条件で追従すると、悪意ある（または乗っ取られた）上流の
     /// 設定1つで任意の宛先へリクエストさせられる（SSRF）ため、
-    /// `token_client` と同様にリダイレクトを追わない。
+    /// `token_client` と同様に自分ではリダイレクトを追わず、追う時は
+    /// `registry_auth::send_following` を通す（REQ-0108）。
     probe_client: reqwest::Client,
     /// トークン取得専用のクライアント（SSRF 対策）。詳細は
     /// `registry_auth::new_token_client` を参照。
@@ -223,6 +247,8 @@ impl OciBlobSource {
             clients: Mutex::new(HashMap::new()),
             auth_shapes: Mutex::new(HashMap::new()),
             timeouts,
+            redirect_budget: registry_auth::REDIRECT_BUDGET,
+            unused_credentials_reported: Mutex::default(),
             probe_client: registry_auth::new_token_client_with(timeouts),
             token_client: registry_auth::new_token_client_with(timeouts),
         }
@@ -264,12 +290,12 @@ impl OciBlobSource {
         }
 
         let url = format!("{}/v2/", upstream.base_url);
-        let response = self.probe_client.get(&url).send().await.map_err(|source| {
-            BlobFetchError::AuthProbe {
+        let (response, followed) = registry_auth::send_following(self.probe_client.get(&url))
+            .await
+            .map_err(|source| BlobFetchError::AuthProbe {
                 upstream: upstream.id.clone(),
                 source,
-            }
-        })?;
+            })?;
         let status = response.status();
         // 成功応答だけを匿名と見なし、401 は有効な Bearer challenge が
         // 付いている場合に限って扱う。5xx・429・リダイレクトやパース不能な
@@ -289,6 +315,7 @@ impl OciBlobSource {
                 Some(challenge) => AuthShape::Bearer {
                     realm: challenge.realm,
                     service: challenge.service,
+                    redirected: followed,
                 },
                 None => {
                     return Err(BlobFetchError::UnexpectedAuthProbeStatus {
@@ -303,10 +330,14 @@ impl OciBlobSource {
                 status: status.as_u16(),
             });
         };
-        self.auth_shapes
-            .lock()
-            .unwrap()
-            .insert(upstream.id.clone(), shape.clone());
+        // リダイレクトを追った先の成功応答は、認証の要らないレジストリの答えとは
+        // 限らないので、匿名であることを覚えずに次も確かめる。
+        if !(followed && matches!(shape, AuthShape::Anonymous)) {
+            self.auth_shapes
+                .lock()
+                .unwrap()
+                .insert(upstream.id.clone(), shape.clone());
+        }
         Ok(shape)
     }
 
@@ -347,10 +378,14 @@ impl OciBlobSource {
         repository: &str,
         object_path: &str,
         accept: Option<&[&str]>,
-    ) -> Result<RegistryAuth, BlobFetchError> {
+    ) -> Result<ResolvedAuth, BlobFetchError> {
         match self.auth_shape(upstream).await? {
-            AuthShape::Anonymous => Ok(RegistryAuth::Anonymous),
-            AuthShape::Bearer { realm, service } => {
+            AuthShape::Anonymous => Ok(ResolvedAuth::anonymous(RegistryAuth::Anonymous)),
+            AuthShape::Bearer {
+                realm,
+                service,
+                redirected,
+            } => {
                 // `scope` はリポジトリごとに異なるため、キャッシュ済みの
                 // `realm` / `service` に対して呼び出しのたびに組み立てる
                 // (oci_client 自身も challenge の scope は使わず、こう
@@ -367,11 +402,12 @@ impl OciBlobSource {
                     });
                 }
 
-                let anonymous_token = registry_auth::request_bearer_token(
+                let (anonymous_token, token_redirected) = registry_auth::request_bearer_token(
                     &self.token_client,
                     upstream,
                     &challenge,
                     None,
+                    self.redirect_budget,
                 )
                 .await
                 .map_err(|failure| {
@@ -411,20 +447,21 @@ impl OciBlobSource {
                 // してしまい、運用者が認証情報を設定した意味（REQ-0016）が
                 // まさにその場面で無くなる。実機で確認済み: 匿名 HEAD が
                 // 429 を受け取る）。
-                let outcome = match access_claim_grants_pull(&anonymous_token, repository) {
-                    Some(true) => AnonymousAccessOutcome::Allowed,
-                    Some(false) => AnonymousAccessOutcome::Denied,
-                    None => {
-                        self.verify_anonymous_access(
-                            upstream,
-                            repository,
-                            object_path,
-                            &anonymous_token,
-                            accept,
-                        )
-                        .await
-                    }
-                };
+                let (outcome, check_redirected) =
+                    match access_claim_grants_pull(&anonymous_token, repository) {
+                        Some(true) => (AnonymousAccessOutcome::Allowed, false),
+                        Some(false) => (AnonymousAccessOutcome::Denied, false),
+                        None => {
+                            self.verify_anonymous_access(
+                                upstream,
+                                repository,
+                                object_path,
+                                &anonymous_token,
+                                accept,
+                            )
+                            .await
+                        }
+                    };
                 // 応答は4通りに分ける（Opus によるセキュリティレビュー
                 // 2回目の指摘）。401/403（または JWT の `access` が空）は
                 // 明確な拒否として扱い（stale フォールバックもしない。
@@ -465,22 +502,87 @@ impl OciBlobSource {
                 // 情報が無ければ、上で確認した匿名トークンをそのまま使う
                 // （scope・realm は同一なので、もう一度問い合わせる必要が
                 // ない）。
-                let token = match upstream.credentials.as_ref() {
-                    Some(credentials) => registry_auth::fetch_bearer_token(
+                //
+                // REQ-0013: 確認のどこかがリダイレクトを経た時は、同じホストの
+                // 別の場所が読めることしか分からないので、認証情報を使わない
+                // （匿名で取得できた内容だけを扱う）。
+                let redirected = redirected || token_redirected || check_redirected;
+                if redirected
+                    && upstream.credentials.is_some()
+                    && self
+                        .unused_credentials_reported
+                        .lock()
+                        .unwrap()
+                        .insert(upstream.id.clone())
+                {
+                    tracing::warn!(
+                        upstream = %upstream.id,
+                        "匿名で読めることの確認がリダイレクトされたため、認証情報を使いません。要求回数の制限の緩和は効きません"
+                    );
+                }
+                let credentials = upstream.credentials.as_ref().filter(|_| !redirected);
+                match credentials {
+                    Some(credentials) => registry_auth::request_bearer_token(
                         &self.token_client,
                         upstream,
                         &challenge,
                         Some(credentials),
+                        self.redirect_budget,
                     )
                     .await
-                    .ok_or_else(|| BlobFetchError::UntrustedRealm {
+                    .map_err(|_| BlobFetchError::UntrustedRealm {
                         upstream: upstream.id.clone(),
                         realm: challenge.realm.clone(),
-                    })?,
-                    None => anonymous_token,
-                };
-                Ok(RegistryAuth::Bearer(token))
+                    })
+                    .map(|(token, _)| ResolvedAuth {
+                        auth: RegistryAuth::Bearer(token),
+                        anonymous: Some(anonymous_token),
+                    }),
+                    None => Ok(ResolvedAuth::anonymous(RegistryAuth::Bearer(
+                        anonymous_token,
+                    ))),
+                }
             }
+        }
+    }
+
+    /// マニフェストの要求を送る。運用者の認証情報で得たトークンの要求は追わず、
+    /// リダイレクトされたら匿名のトークンで送り直す（REQ-0013: 認証情報で
+    /// 取得してよいのは、匿名で読めることを確かめた場所の内容だけ）。
+    async fn send_manifest(
+        &self,
+        request: reqwest::RequestBuilder,
+        resolved: &ResolvedAuth,
+    ) -> Result<(reqwest::Response, bool), registry_auth::FollowError> {
+        let RegistryAuth::Bearer(token) = &resolved.auth else {
+            return registry_auth::send_following_within(request, self.redirect_budget).await;
+        };
+        let Some(anonymous) = &resolved.anonymous else {
+            return registry_auth::send_following_within(
+                request.bearer_auth(token),
+                self.redirect_budget,
+            )
+            .await;
+        };
+        let retry = request.try_clone();
+        let started = tokio::time::Instant::now();
+        let response = request.bearer_auth(token).send().await?;
+        match retry {
+            Some(retry) if response.status().is_redirection() => {
+                let (client, retry) = retry.bearer_auth(anonymous).build_split();
+                let mut retry = retry?;
+                // 取り直しは、直接の応答でも、追う段と本文まで含めて 1 つの上限に
+                // 収める。呼び出し元の期限があれば、その残りを超えない。
+                let limit = retry.timeout().map_or(self.redirect_budget, |timeout| {
+                    self.redirect_budget
+                        .min(timeout.saturating_sub(started.elapsed()))
+                });
+                // 全体の期限として指定するので、中の呼び出しで新しい上限は始まらない。
+                *retry.timeout_mut() = Some(limit);
+                let retry = reqwest::RequestBuilder::from_parts(client, retry);
+                registry_auth::send_following_within(retry, limit).await
+            }
+            _ => Ok((response, false)),
         }
     }
 
@@ -500,19 +602,16 @@ impl OciBlobSource {
         upstream: &Upstream,
         repository: &str,
         tag: &str,
-        auth: &RegistryAuth,
+        auth: &ResolvedAuth,
         accept: &[&str],
     ) -> Option<String> {
         let url = format!("{}/v2/{repository}/manifests/{tag}", upstream.base_url);
-        let mut request = self
+        let request = self
             .probe_client
             .head(&url)
             .header(reqwest::header::ACCEPT, accept.join(","))
             .timeout(ANONYMOUS_ACCESS_PROBE_TIMEOUT);
-        if let RegistryAuth::Bearer(token) = auth {
-            request = request.bearer_auth(token);
-        }
-        let response = request.send().await.ok()?;
+        let (response, _) = self.send_manifest(request, auth).await.ok()?;
         if !response.status().is_success() {
             return None;
         }
@@ -535,7 +634,7 @@ impl OciBlobSource {
     /// 上流のエラー応答と受信内容のダイジェスト検証は、`oci-client` の
     /// `pull_manifest_raw` と同じ誤りの型（[`OciDistributionError`]）で返す。
     /// 認可の拒否・不存在・ダイジェストの不一致（REQ-0013 / REQ-0076）の判定が
-    /// その型に基づくため。リダイレクトは追わない（`probe_client`。SSRF 対策）。
+    /// その型に基づくため。リダイレクトは同じ宛先の間だけ追う（REQ-0108）。
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn get_manifest_capped(
         &self,
@@ -543,7 +642,7 @@ impl OciBlobSource {
         repository: &str,
         reference: &str,
         reference_digest: Option<&str>,
-        auth: &RegistryAuth,
+        auth: &ResolvedAuth,
         accept: &[&str],
         max_bytes: u64,
     ) -> Result<(bytes::Bytes, String), BlobFetchError> {
@@ -555,18 +654,23 @@ impl OciBlobSource {
             upstream: upstream.id.clone(),
             source,
         };
-        let mut request = self
+        let request = self
             .probe_client
             .get(&url)
             .header(reqwest::header::ACCEPT, accept.join(","));
-        if let RegistryAuth::Bearer(token) = auth {
-            request = request.bearer_auth(token);
-        }
-        let mut response = request
-            .send()
-            .await
-            .map_err(|err| pull_err(OciDistributionError::RequestError(err)))?;
+        let (mut response, followed) = self.send_manifest(request, auth).await.map_err(|err| {
+            pull_err(match err {
+                registry_auth::FollowError::Request(err) => OciDistributionError::RequestError(err),
+                // 通信の失敗として扱う（認可の拒否にも不存在にもしない）。
+                out_of_time => OciDistributionError::GenericError(Some(out_of_time.to_string())),
+            })
+        })?;
         let status = response.status();
+        if followed && status.is_success() && !is_manifest_answer(&response, accept) {
+            return Err(pull_err(OciDistributionError::SpecViolationError(
+                "リダイレクトの先の応答がマニフェストではありません".to_string(),
+            )));
+        }
         let digest_header = response
             .headers()
             .get("docker-content-digest")
@@ -612,22 +716,22 @@ impl OciBlobSource {
     /// 匿名トークンで、取得しようとしている対象（`object_path`）へ実際に
     /// 到達できるかを `HEAD` で確認する。`GET` ではなく `HEAD` を使うのは
     /// 本文を転送せずに済むうえ、ghcr.io は `GET` にだけリダイレクト
-    /// （307）を返し `HEAD` は直接 200 を返すため（実機で確認。
-    /// `probe_client` はリダイレクトを追わない SSRF 対策を持つので、
-    /// `GET` だと誤って失敗扱いになる）。distribution spec 上
-    /// `HEAD`/`GET` は同じ `pull` 権限で判定される。
+    /// （307）を返し `HEAD` は直接 200 を返すため（実機で確認。転送先は
+    /// 別のホストで追わないので、`GET` だと誤って失敗扱いになる）。
+    /// distribution spec 上 `HEAD`/`GET` は同じ `pull` 権限で判定される。
     ///
-    /// 302/303/307（ストレージ層への一時的なリダイレクト）は、blob の
-    /// 取得（`accept: None`）に限り「許可」として扱う（実際には追わない。
-    /// Opus によるセキュリティレビュー2回目の指摘: `is_success` だけで
+    /// blob の確認（`accept: None`）はリダイレクトを追わない（REQ-0108 の対象外）。
+    /// 302/303/307（ストレージ層への一時的なリダイレクト）は「許可」として扱う
+    /// （Opus によるセキュリティレビュー2回目の指摘: `is_success` だけで
     /// 判定すると、リダイレクトを返す上流の公開対象まで誤って拒否して
     /// しまう）。301/308（恒久的なリダイレクト）はスキームやパスの正規化
-    /// 等、認可と無関係な理由でも起こりうるため対象に含めない。また、
-    /// 対応する3上流はいずれもマニフェストをリダイレクトしないため、
-    /// マニフェストの確認（`accept: Some`）では 3xx を一律「拒否」とする
-    /// （前段のプロキシ等が未認証の要求をログインページへ 302 する場合、
-    /// それを「許可」と誤認すると認証情報での取得・キャッシュへ進んで
-    /// しまう。Opus によるセキュリティレビュー3回目の指摘）。
+    /// 等、認可と無関係な理由でも起こりうるため対象に含めない。
+    ///
+    /// マニフェストの確認（`accept: Some`）は同じ宛先の間だけ追う（REQ-0108）。
+    /// 追わない 3xx は「拒否」とし、追った先の 2xx はマニフェストの応答だけを
+    /// 「許可」とする。前段のプロキシ等が未認証の要求をログインページへ
+    /// 302 する場合に、それを「許可」と誤認すると認証情報での取得・キャッシュへ
+    /// 進んでしまうため（Opus によるセキュリティレビュー3回目の指摘）。
     async fn verify_anonymous_access(
         &self,
         upstream: &Upstream,
@@ -635,7 +739,7 @@ impl OciBlobSource {
         object_path: &str,
         anonymous_token: &str,
         accept: Option<&[&str]>,
-    ) -> AnonymousAccessOutcome {
+    ) -> (AnonymousAccessOutcome, bool) {
         let url = format!("{}/v2/{repository}/{object_path}", upstream.base_url);
         let mut request = self
             .probe_client
@@ -655,8 +759,17 @@ impl OciBlobSource {
         if let Some(media_types) = accept {
             request = request.header(reqwest::header::ACCEPT, media_types.join(","));
         }
-        let Ok(response) = request.send().await else {
-            return AnonymousAccessOutcome::Unavailable;
+        let answer = match accept {
+            Some(_) => registry_auth::send_following_within(request, self.redirect_budget).await,
+            // blob の確認は追わない（REQ-0108 の対象外）。
+            None => request
+                .send()
+                .await
+                .map(|response| (response, false))
+                .map_err(Into::into),
+        };
+        let Ok((response, followed)) = answer else {
+            return (AnonymousAccessOutcome::Unavailable, false);
         };
         let status = response.status();
         let is_trusted_redirect = accept.is_none()
@@ -666,7 +779,12 @@ impl OciBlobSource {
                     | reqwest::StatusCode::SEE_OTHER
                     | reqwest::StatusCode::TEMPORARY_REDIRECT
             );
-        if status.is_success() || is_trusted_redirect {
+        let other_page = followed
+            && status.is_success()
+            && !is_manifest_answer(&response, accept.unwrap_or_default());
+        let outcome = if other_page {
+            AnonymousAccessOutcome::Denied
+        } else if status.is_success() || is_trusted_redirect {
             AnonymousAccessOutcome::Allowed
         } else if status.is_redirection() {
             AnonymousAccessOutcome::Denied
@@ -681,8 +799,26 @@ impl OciBlobSource {
             // 可能性があり、非公開化（Denied）と区別する
             // （セキュリティレビュー2回目の指摘）。
             AnonymousAccessOutcome::Unavailable
-        }
+        };
+        (outcome, followed)
     }
+}
+
+/// 応答がマニフェストのものか（要求した型か、ダイジェストを示している）。
+/// リダイレクトを追った先の 2xx を確かめる（同じホストのログイン画面などを
+/// マニフェストと扱わない）。
+fn is_manifest_answer(response: &reqwest::Response, accept: &[&str]) -> bool {
+    let header = |name: &str| {
+        response
+            .headers()
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+    };
+    let media_type = header("content-type")
+        .and_then(|value| value.split(';').next())
+        .map(str::trim);
+    header("docker-content-digest").is_some()
+        || media_type.is_some_and(|value| accept.contains(&value))
 }
 
 /// 匿名トークンが Docker Registry v2 トークン仕様の JWT（`access`
@@ -695,7 +831,7 @@ impl OciBlobSource {
 /// 署名は検証しない。この関数が読むのは、既に `realm_is_trusted` で検証
 /// 済みの発行元へ、このプロセス自身が直接問い合わせて得た応答そのもの
 /// であり、不特定の第三者から受け取ったアサーションではない。ただし
-/// `realm_is_trusted` はスキームの一致しか見ないため、上流が `http://` の
+/// `realm_is_trusted` は HTTPS を要求しないため、上流が `http://` の
 /// 場合はこの問い合わせ自体が平文で、経路上の第三者がトークンの中身を
 /// 書き換えられる可能性は残る（Opus によるセキュリティレビュー4回目の
 /// 指摘）。それでも安全なのは、ここで偽って `access` を「許可」に見せ
@@ -868,7 +1004,8 @@ impl BlobOpener for OciBlobSource {
         let object_path = format!("blobs/{digest}");
         let auth = self
             .resolve_auth(upstream, repository, &object_path, None)
-            .await?;
+            .await?
+            .auth;
         let (client, registry) = self.client_and_registry(upstream)?;
         let reference =
             Reference::with_digest(registry, repository.to_string(), digest.to_string());
@@ -1153,6 +1290,9 @@ fn registry_error(status: reqwest::StatusCode, body: &[u8], url: &str) -> OciDis
 /// 受信したマニフェスト本文のダイジェストを検証して返す（`oci-client` の
 /// `validate_digest` と同じ規則）。上流が付けた `Docker-Content-Digest` と要求の
 /// ダイジェストの双方があれば両方と照合し、どちらも無ければ sha256 を計算する。
+/// 受け付けるのは、保存と取得の経路が扱う sha256 / sha512 だけ（`crate::names::is_valid_digest`。
+/// 他の名前で保存すると、退避の対象から漏れる）。上流の sha384 を拒むのは意図した
+/// もので、取得の失敗になる（保存済みのタグがあれば stale、無ければ 502）。
 fn validate_manifest_digest(
     body: &[u8],
     header: Option<&str>,
@@ -1167,7 +1307,6 @@ fn validate_manifest_digest(
             .ok_or(DigestError::MissingAlgorithm)?;
         let calculated = match algorithm {
             "sha256" => hex::encode(sha2::Sha256::digest(body)),
-            "sha384" => hex::encode(sha2::Sha384::digest(body)),
             "sha512" => hex::encode(sha2::Sha512::digest(body)),
             other => return Err(DigestError::UnsupportedAlgorithm(other.to_string())),
         };
@@ -1219,6 +1358,7 @@ pub struct BlobCache<S> {
     fetch_limit: Option<usize>,
     /// 保存先ファイルシステムの空き容量（REQ-0092）。テストで差し替える。
     free_space: FreeSpaceFn,
+    commit_gate: Arc<CommitGate>,
     /// 取得中の保存が、これから書く見込みの量の合計（REQ-0092）。ファイルシステムの
     /// 空きには、まだ書かれていない分が反映されないため、判定で別に引く。
     reserved_bytes: Arc<AtomicU64>,
@@ -1228,6 +1368,64 @@ pub struct BlobCache<S> {
     space_lock: Arc<std::sync::Mutex<()>>,
     /// 中継のみに切り替えた警告を最後に記録した時刻（頻発しても記録があふれないように）。
     last_relay_warning: Mutex<Option<std::time::Instant>>,
+}
+
+/// 内容を保存先の名前にする操作と、「保存されていない」という確認をもとに記録を
+/// 書き換える操作を排他にする（REQ-0094）。同じ保存先の [`BlobCache`] は共有する。
+/// 持つのは改名の間だけで、取得の間は持たない（REQ-0051）。持ったまま他の錠を
+/// 待たないこと。
+#[derive(Default)]
+pub(crate) struct CommitGate {
+    lock: Arc<tokio::sync::RwLock<()>>,
+    /// 記録の書き換えが終わるのを待っている確定の数（テスト用）。
+    waiting: std::sync::atomic::AtomicUsize,
+}
+
+impl CommitGate {
+    fn of(root: &Path) -> Arc<Self> {
+        static GATES: std::sync::Mutex<Vec<(PathBuf, std::sync::Weak<CommitGate>)>> =
+            std::sync::Mutex::new(Vec::new());
+        let mut gates = GATES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        gates.retain(|(_, gate)| gate.strong_count() > 0);
+        if let Some(gate) = gates
+            .iter()
+            .find(|(path, _)| path == root)
+            .and_then(|(_, gate)| gate.upgrade())
+        {
+            return gate;
+        }
+        let gate = Arc::new(Self::default());
+        gates.push((root.to_path_buf(), Arc::downgrade(&gate)));
+        gate
+    }
+
+    /// 内容を保存先の名前にする間、または一時的に外して戻す間、持つ。
+    pub(crate) async fn commit(&self) -> tokio::sync::OwnedRwLockReadGuard<()> {
+        if let Ok(guard) = Arc::clone(&self.lock).try_read_owned() {
+            return guard;
+        }
+        self.waiting.fetch_add(1, Ordering::SeqCst);
+        let guard = Arc::clone(&self.lock).read_owned().await;
+        self.waiting.fetch_sub(1, Ordering::SeqCst);
+        guard
+    }
+
+    /// 有無の確認から記録の書き換えまで持つ。
+    pub(crate) async fn exclude_commits(&self) -> tokio::sync::OwnedRwLockWriteGuard<()> {
+        Arc::clone(&self.lock).write_owned().await
+    }
+
+    /// 今すぐ確定を止められるか（テスト用）。
+    #[cfg(test)]
+    pub(crate) fn try_exclude_commits(&self) -> bool {
+        self.lock.try_write().is_ok()
+    }
+
+    pub(crate) fn waiting_commits(&self) -> usize {
+        self.waiting.load(Ordering::SeqCst)
+    }
 }
 
 /// 保存先ファイルシステムの空き容量（バイト。特権の無い利用者が使える量）を返す関数。
@@ -1466,8 +1664,10 @@ impl Drop for TmpFileGuard {
 
 impl<S> BlobCache<S> {
     pub fn new(root: impl Into<PathBuf>, source: S) -> Self {
+        let root = root.into();
         Self {
-            root: root.into(),
+            commit_gate: CommitGate::of(&root),
+            root,
             source,
             in_flight: Arc::new(Mutex::new(HashMap::new())),
             relay_wait_limit: RELAY_WAIT_LIMIT,
@@ -1584,6 +1784,10 @@ impl<S> BlobCache<S> {
         }
     }
 
+    pub(crate) fn commit_gate(&self) -> &CommitGate {
+        &self.commit_gate
+    }
+
     /// `manifest` モジュールが、既知のダイジェストから保存済みの内容を
     /// 読み戻すために使うため `pub(crate)`。
     pub(crate) fn blob_path(&self, digest: &str) -> Result<PathBuf, BlobFetchError> {
@@ -1668,7 +1872,7 @@ where
         self.source
             .fetch_into(upstream, repository, digest, &mut writer)
             .await?;
-        finalize_tmp_file(&mut tmp, writer, path).await
+        finalize_tmp_file(&mut tmp, writer, path, &self.commit_gate).await
     }
 }
 
@@ -1772,7 +1976,7 @@ where
         }
         drop(space);
         drop(slot);
-        let stored = finalize_tmp_file(&mut tmp, writer, &path).await?;
+        let stored = finalize_tmp_file(&mut tmp, writer, &path, &self.commit_gate).await?;
         drop(guard);
         Ok(BlobSupply::Stored(stored))
     }
@@ -1914,7 +2118,7 @@ impl<S> BlobCache<S> {
         write_all_and_flush(&mut writer, content)
             .await
             .map_err(BlobFetchError::Io)?;
-        finalize_tmp_file(&mut tmp, writer, path).await
+        finalize_tmp_file(&mut tmp, writer, path, &self.commit_gate).await
     }
 }
 
@@ -1939,6 +2143,7 @@ async fn finalize_tmp_file(
     tmp: &mut TmpFileGuard,
     writer: BufWriter<tokio::fs::File>,
     path: &Path,
+    gate: &Arc<CommitGate>,
 ) -> Result<PathBuf, BlobFetchError> {
     writer
         .get_ref()
@@ -1946,9 +2151,16 @@ async fn finalize_tmp_file(
         .await
         .map_err(BlobFetchError::Io)?;
     drop(writer);
-    tokio::fs::rename(tmp.path(), path)
-        .await
-        .map_err(BlobFetchError::Io)?;
+    let shared = gate.commit().await;
+    let (from, to) = (tmp.path().to_path_buf(), path.to_path_buf());
+    // 呼び出し元が破棄されても改名は走りきるので、排他は改名の側が持つ。
+    tokio::task::spawn_blocking(move || {
+        let _shared = shared;
+        std::fs::rename(from, to)
+    })
+    .await
+    .map_err(|err| BlobFetchError::Io(std::io::Error::other(err)))?
+    .map_err(BlobFetchError::Io)?;
     // 確定した。以降は blob そのもので、一時ファイルとして消してはならない。
     tmp.disarm();
     if let Some(parent) = path.parent() {
@@ -2255,5 +2467,302 @@ mod access_claim_tests {
     fn decode_base64url_does_not_drop_trailing_byte_on_exact_groups() {
         let encoded = base64url_encode(b"abc"); // 3バイト = 4文字ちょうど
         assert_eq!(decode_base64url(&encoded).unwrap(), b"abc");
+    }
+}
+
+/// 運用者の認証情報を使う経路のリダイレクト（REQ-0013 / REQ-0108）。認証情報は
+/// HTTPS の上流にしか使わないため、テスト用の上流（HTTP）で通せるようにして、
+/// サーバを通して確かめる。
+#[cfg(test)]
+mod credential_redirect_tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use tower::ServiceExt;
+    use wiremock::matchers::{header, header_exists, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use crate::registry_auth::PLAINTEXT_CREDENTIALS_FOR_TEST;
+    use crate::routing::{RoutingConfig, Upstream, UpstreamCredentials};
+    use crate::server::{build_router_shared, AppState};
+
+    const MANIFEST: &str = "/v2/library/app/manifests/latest";
+
+    fn manifest() -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_raw(
+            br#"{"schemaVersion":2}"#.to_vec(),
+            "application/vnd.oci.image.manifest.v1+json",
+        )
+    }
+
+    fn moved_to(location: &str) -> ResponseTemplate {
+        ResponseTemplate::new(302).insert_header("Location", location)
+    }
+
+    async fn mount(server: &MockServer, verb: &str, at: &str, response: ResponseTemplate) {
+        Mock::given(method(verb))
+            .and(path(at))
+            .respond_with(response)
+            .mount(server)
+            .await;
+    }
+
+    /// 認証情報つきのトークン要求には `operator`、無ければ `anon` を返す上流。
+    /// `redirect` の問い合わせは 1 段移す。
+    async fn upstream(redirect: &str) -> MockServer {
+        let server = MockServer::start().await;
+        let challenge = format!(r#"Bearer realm="{}/token""#, server.uri());
+        mount(
+            &server,
+            "GET",
+            "/v2/library/app/tags/list",
+            ResponseTemplate::new(200),
+        )
+        .await;
+        let check =
+            ResponseTemplate::new(401).insert_header("WWW-Authenticate", challenge.as_str());
+        if redirect == "auth-check" {
+            mount(&server, "GET", "/v2/", moved_to("/moved/v2")).await;
+            mount(&server, "GET", "/moved/v2", check).await;
+        } else {
+            mount(&server, "GET", "/v2/", check).await;
+        }
+        Mock::given(method("GET"))
+            .and(path("/token"))
+            .and(header_exists("authorization"))
+            .respond_with(token("operator"))
+            .mount(&server)
+            .await;
+        if redirect == "token" {
+            mount(&server, "GET", "/token", moved_to("/moved/token")).await;
+            mount(&server, "GET", "/moved/token", token("anon")).await;
+        } else {
+            mount(&server, "GET", "/token", token("anon")).await;
+        }
+        for verb in ["HEAD", "GET"] {
+            let moved = redirect == "check" && verb == "HEAD";
+            if redirect == "fetch" && verb == "GET" {
+                // 認証情報のトークンだけが移される場所と、匿名の場所。
+                Mock::given(method("GET"))
+                    .and(path(MANIFEST))
+                    .and(header("authorization", "Bearer operator"))
+                    .respond_with(moved_to("/moved/private"))
+                    .mount(&server)
+                    .await;
+                mount(&server, "GET", MANIFEST, moved_to("/moved/m")).await;
+            } else if moved {
+                mount(&server, verb, MANIFEST, moved_to("/moved/m")).await;
+            } else {
+                mount(&server, verb, MANIFEST, manifest()).await;
+            }
+            mount(&server, verb, "/moved/m", manifest()).await;
+        }
+        server
+    }
+
+    fn token(value: &str) -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_json(serde_json::json!({ "token": value }))
+    }
+
+    /// 認証情報を付けて取得した場所と、状態コードを返す。
+    async fn fetched_with_credentials(server: &MockServer) -> (u16, Vec<String>) {
+        fetched_from("docker.io", server).await
+    }
+
+    async fn fetched_from(id: &str, server: &MockServer) -> (u16, Vec<String>) {
+        PLAINTEXT_CREDENTIALS_FOR_TEST.with(|flag| flag.set(true));
+        let mut upstream = Upstream::new(id, server.uri());
+        upstream.credentials = Some(UpstreamCredentials::new("user", "secret"));
+        let dir = tempfile::tempdir().unwrap();
+        let config = RoutingConfig {
+            upstreams: vec![upstream],
+            probe_timeout: Duration::from_secs(2),
+            ..Default::default()
+        };
+        let state = AppState::new(config, dir.path()).with_tag_manifest_ttl(Duration::ZERO);
+        let app = build_router_shared(Arc::new(state));
+        let mut status = 0;
+        // 2 回目は再検証（`HEAD`）。
+        for _ in 0..2 {
+            let request = axum::http::Request::builder()
+                .uri(MANIFEST)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            status = app
+                .clone()
+                .oneshot(request)
+                .await
+                .unwrap()
+                .status()
+                .as_u16();
+        }
+        let used = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| {
+                request
+                    .headers
+                    .get("authorization")
+                    .is_some_and(|value| value == "Bearer operator")
+            })
+            .map(|request| format!("{} {}", request.method, request.url.path()))
+            .collect();
+        (status, used)
+    }
+
+    /// リダイレクトが無ければ、認証情報で取得する。
+    #[tokio::test]
+    async fn credentials_are_used_when_nothing_is_redirected() {
+        let server = upstream("").await;
+        let (status, used) = fetched_with_credentials(&server).await;
+        assert_eq!(status, 200);
+        assert!(used.contains(&format!("GET {MANIFEST}")), "{used:?}");
+    }
+
+    /// REQ-0013: 匿名の確認のどこかがリダイレクトを経たら、認証情報で取得しない。
+    #[tokio::test]
+    async fn credentials_are_not_used_after_a_redirected_check() {
+        for redirect in ["check", "token", "auth-check"] {
+            let server = upstream(redirect).await;
+            let (status, used) = fetched_with_credentials(&server).await;
+            assert_eq!(status, 200, "{redirect}");
+            assert!(used.is_empty(), "{redirect}: {used:?}");
+        }
+    }
+
+    /// REQ-0108: 追った先の本文が少しずつ届き続けても、上限で打ち切り、保存済みの
+    /// 内容を stale で返す（REQ-0014）。
+    #[tokio::test]
+    async fn a_trickling_body_after_a_redirect_is_cut_off_and_answered_stale() {
+        let base = crate::registry_auth::trickle::server().await;
+        let source = super::OciBlobSource {
+            redirect_budget: Duration::from_secs(2),
+            ..super::OciBlobSource::new()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let cache = crate::cache::ManifestCache::with_tag_ttl(dir.path(), source, Duration::ZERO);
+        let upstream = Upstream::new("docker.io", base);
+        let reference = crate::cache::ManifestReference::Tag("latest".to_string());
+        let first = cache.get(&upstream, "library/app", &reference).await;
+        assert!(!first.unwrap().stale);
+
+        // 遅い実行環境でも落ちないよう、待つ上限は打ち切りより十分に長くする。
+        let second = tokio::time::timeout(
+            Duration::from_secs(20),
+            cache.get(&upstream, "library/app", &reference),
+        )
+        .await
+        .expect("打ち切られません");
+
+        assert!(second.unwrap().stale);
+    }
+
+    /// このテストバイナリの記録を 1 か所へ集める（スレッドごとの購読者は、並列に
+    /// 動くテストと競合して取りこぼすことがある）。
+    fn captured_log() -> &'static std::sync::Mutex<Vec<u8>> {
+        struct Sink(&'static std::sync::Mutex<Vec<u8>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        static LOG: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+        static INSTALL: std::sync::Once = std::sync::Once::new();
+        INSTALL.call_once(|| {
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(|| Sink(&LOG))
+                .with_ansi(false)
+                .finish();
+            tracing::subscriber::set_global_default(subscriber).unwrap();
+        });
+        &LOG
+    }
+
+    /// 匿名で読めることの確認が、段の間で時間切れになった場合は、拒否ではなく
+    /// 「確かめられなかった」にする（REQ-0108）。
+    #[tokio::test]
+    async fn a_check_that_runs_out_of_time_is_not_a_refusal() {
+        let server = upstream("check").await;
+        let source = super::OciBlobSource {
+            redirect_budget: Duration::ZERO,
+            ..super::OciBlobSource::new()
+        };
+
+        let (outcome, _) = source
+            .verify_anonymous_access(
+                &Upstream::new("docker.io", server.uri()),
+                "library/app",
+                "manifests/latest",
+                "anon",
+                Some(&["application/vnd.oci.image.manifest.v1+json"]),
+            )
+            .await;
+
+        assert!(matches!(
+            outcome,
+            super::AnonymousAccessOutcome::Unavailable
+        ));
+    }
+
+    /// 認証情報を使わないことは、上流ごとに 1 回だけ、秘密を含めずに知らせる。
+    #[tokio::test]
+    async fn unused_credentials_are_reported_once() {
+        let log = captured_log();
+        for redirect in ["check", "token", "auth-check"] {
+            let server = upstream(redirect).await;
+            let id = format!("once-{redirect}");
+            fetched_from(&id, &server).await;
+
+            let text = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+            let lines: Vec<&str> = text
+                .lines()
+                .filter(|line| line.contains(&id) && line.contains("認証情報を使いません"))
+                .collect();
+            assert_eq!(lines.len(), 1, "{redirect}: {lines:?}");
+            for secret in ["secret", "operator", "anon", "?", "http://"] {
+                assert!(!lines[0].contains(secret), "{}", lines[0]);
+            }
+        }
+    }
+
+    /// REQ-0013: 認証情報の取得がリダイレクトされたら追わず、匿名で取り直す。
+    #[tokio::test]
+    async fn a_redirected_fetch_with_credentials_is_repeated_anonymously() {
+        let server = upstream("fetch").await;
+        let (status, used) = fetched_with_credentials(&server).await;
+        assert_eq!(status, 200);
+        assert!(!used.is_empty());
+        assert!(used.iter().all(|at| !at.contains("/moved/")), "{used:?}");
+    }
+
+    /// 認証情報のトークンがリダイレクトされた後の匿名の取り直しは、直接応答が
+    /// 返る場合も、本文の読み取りまで上限で打ち切る（REQ-0108）。
+    #[tokio::test]
+    async fn the_anonymous_repeat_is_bounded_when_answered_directly() {
+        let base = crate::registry_auth::trickle::server().await;
+        let mut source = super::OciBlobSource::new();
+        source.redirect_budget = Duration::from_secs(2);
+        let resolved = super::ResolvedAuth {
+            auth: oci_client::secrets::RegistryAuth::Bearer("operator".to_string()),
+            anonymous: Some("anon".to_string()),
+        };
+        let request = source.probe_client.get(format!("{base}/private"));
+        let (mut response, followed) = source.send_manifest(request, &resolved).await.unwrap();
+        assert!(!followed && response.status().is_success());
+
+        let read = tokio::time::timeout(Duration::from_secs(20), async {
+            while response.chunk().await?.is_some() {}
+            Ok::<_, reqwest::Error>(())
+        })
+        .await
+        .expect("打ち切られません");
+
+        assert!(read.unwrap_err().is_timeout());
     }
 }

@@ -12,6 +12,6 @@ mod probe;
 mod router;
 
 pub use config::{RoutingConfig, Upstream, UpstreamCredentials};
-pub use memo::{InMemoryRoutingMemo, RoutingMemoStore};
+pub use memo::{InMemoryRoutingMemo, RoutingMemoStore, DEFAULT_NEGATIVE_CACHE_MAX_ENTRIES};
 pub use probe::{HttpUpstreamProbe, ProbeOutcome, UpstreamProbe};
 pub use router::{Resolution, ResolutionSource, Router, RoutingError};

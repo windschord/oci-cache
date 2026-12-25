@@ -41,8 +41,8 @@ use super::repository_denial::{extend_repository, extend_tag, stored_names};
 use super::{upstream_error_status, AppState};
 use crate::cache::BlobFetchError;
 use crate::storage::{
-    validate_value, DenyEntry, DenyError, DenyKind, LocalManifest, ManifestSource, TagContents,
-    TagRoot, Walk,
+    validate_value, DenyEntry, DenyError, DenyKind, ExpiredCheck, LocalManifest, ManifestSource,
+    TagContents, TagRoot, Walk,
 };
 use oci_client::errors::OciDistributionError;
 
@@ -198,6 +198,8 @@ pub(crate) struct Repairs {
     registration_wait: Mutex<Option<Duration>>,
     /// 直前の登録の待ちが時間切れになり、その後の巡回がまだ終わっていない。
     upstream_slow: AtomicBool,
+    /// 期限切れの記録を直した後、次の巡回で内容を確かめる。
+    expired_repaired: AtomicBool,
     /// 使えないタグの記録がある上流。空でなければ裏でやり直す。
     faulty_indexes: Mutex<BTreeSet<String>>,
     wake: Notify,
@@ -258,6 +260,14 @@ impl Repairs {
     /// 最後の巡回か登録で、読めないタグの記録があったか。
     pub(crate) fn has_unreadable_records(&self) -> bool {
         self.unreadable_records.lock().unwrap().1
+    }
+
+    /// 記録を全て読み直す間隔（再試行の間隔の上限と同じ）。
+    fn full_check_interval(&self) -> Duration {
+        self.retry_interval
+            .lock()
+            .unwrap()
+            .unwrap_or(RepairSchedule::default().max_backoff)
     }
 
     pub(crate) fn wake(&self) {
@@ -501,8 +511,15 @@ pub(crate) async fn derive_denials(state: &Arc<AppState>) -> Derivation {
     if !unreadable_records.is_empty() {
         state.repairs.set_unreadable_records(read, true);
     }
+    // 読めるようになった後に、また読めなくなったら改めて知らせる。
+    if unreadable_records.is_empty() {
+        state.repairs.forget_reports_under(RECORD_REPORT);
+    }
     for record in &unreadable_records {
-        if state.repairs.first_time(record.label()) {
+        if state
+            .repairs
+            .first_time(format!("{RECORD_REPORT}{}", record.label()))
+        {
             tracing::error!(record = %record.label(), error = %record.error, "タグの記録を読めません。拒否した内容は、別の名前での取得を止め切れていない可能性があります");
         }
     }
@@ -844,6 +861,9 @@ fn deferred(state: &AppState) -> HashSet<String> {
         .collect()
 }
 
+/// 読めないタグの記録を知らせた印の接頭辞。
+const RECORD_REPORT: &str = "record:";
+
 /// 読めなかったタグの記録が読めるようになっていれば、起動時の検査をやり直す。
 /// 使えない記録がまだあれば `false`。
 async fn retry_tag_indexes(state: &Arc<AppState>) -> bool {
@@ -851,25 +871,64 @@ async fn retry_tag_indexes(state: &Arc<AppState>) -> bool {
     if before.is_empty() {
         return true;
     }
+    // 対象は起動の時に使えなかった上流だけ。後で壊れた索引は作り直さず、知らせ続ける
+    // （作り直すと、欠けを知らせないまま一部のタグが落ちる）。空文字列は、起動の時に
+    // 上流の一覧そのものを読めなかったことを示し、一覧を初めて読めた時に全ての上流を
+    // 調べて、その時点で使えないものを以後の対象にする。
+    let only = (!before.contains("")).then_some(&before);
+    let still_faulty = || async {
+        let mut faulty = state.layout().faulty_tag_indexes().await;
+        // 一覧を読めない時は、どれが使えないかは分からない（無いとはしない）。
+        if faulty.upstream_ids.contains("") {
+            return None;
+        }
+        faulty
+            .upstream_ids
+            .retain(|id| only.is_none_or(|only| only.contains(id)));
+        Some(faulty)
+    };
+    // 対象は変えずに、後でやり直す。
+    let Some(found) = still_faulty().await else {
+        return false;
+    };
     // 解析できないもの（作り直しに失敗した分を含む）は、作り直しをやり直す。
-    let rebuilt = if state.layout().faulty_tag_indexes().await.broken > 0 {
-        state.layout().rebuild_broken_tag_indexes().await
+    let rebuilt = if found.broken > 0 {
+        state.layout().rebuild_broken_tag_indexes(only).await
     } else {
         0
     };
-    let now = state.layout().faulty_tag_indexes().await.upstream_ids;
+    let Some(now) = still_faulty().await.map(|faulty| faulty.upstream_ids) else {
+        return false;
+    };
     // 使えるようになった記録が無ければ、検査はやり直さない（同じ内容を何度も
     // 知らせる）。数ではなく上流で比べる（1 つ直って別の 1 つが壊れることがある）。
-    if rebuilt == 0 && before.is_subset(&now) {
-        state.repairs.set_faulty_indexes(now);
+    let unchanged = rebuilt == 0 && before.is_subset(&now);
+    state.repairs.set_faulty_indexes(now);
+    if unchanged {
         return false;
     }
     tracing::warn!("タグの記録を使えるようになったため、起動時の検査をやり直します");
-    state.repair_storage().await;
+    state.discard_damaged().await;
     if let Err(err) = state.backfill_manifest_records().await {
         tracing::warn!(%err, "保存済みのマニフェストを記録できませんでした");
     }
     state.repairs.faulty_indexes.lock().unwrap().is_empty()
+}
+
+/// 期限切れの記録を確かめて直す。直したものがあれば、次の巡回に内容を確かめさせる。
+async fn repair_expired(
+    state: &AppState,
+    full_after: Duration,
+    retry_failed: bool,
+) -> ExpiredCheck {
+    let check = state
+        .layout()
+        .repair_expired_records(full_after, retry_failed)
+        .await;
+    if check.repaired {
+        state.repairs.expired_repaired.store(true, Ordering::SeqCst);
+    }
+    check
 }
 
 /// 修復と導出を 1 回巡回する。`attempted` は、間を置かない巡回の中ですでに修復
@@ -935,6 +994,19 @@ async fn pass(state: &Arc<AppState>, attempted: &HashSet<String>) -> RepairRepor
     let mut report = RepairReport::default();
     let started = state.repairs.now();
     let indexes_readable = retry_tag_indexes(state).await;
+    // 拒否が記録を読めなかった時は、待たずに全て読み直す。
+    let full_after = if state.repairs.has_unreadable_records() {
+        Duration::ZERO
+    } else {
+        state.repairs.full_check_interval()
+    };
+    let expired = repair_expired(state, full_after, true).await;
+    // 直せない間は、間隔を延ばしながら（最長 1 時間）巡回を繰り返す。
+    report.waiting += usize::from(expired.failing);
+    if state.repairs.expired_repaired.swap(false, Ordering::SeqCst) {
+        // 直した記録から辿れる内容も確かめる。
+        state.discard_damaged().await;
+    }
     let mut failed = false;
     let mut derived = derive_again(state, &mut failed).await;
     queue_discarded(state).await;
@@ -1394,20 +1466,38 @@ pub(crate) fn spawn(
             if backoff.is_none() {
                 delay = schedule.initial_backoff;
             }
-            let Some(wait) = wait_before_next(&report, backoff, schedule.initial_backoff) else {
-                state.repairs.wake.notified().await;
-                continue;
-            };
-            tokio::select! {
-                () = tokio::time::sleep(wait) => {
-                    if backoff == Some(wait) {
-                        delay = (delay * 2).min(schedule.max_backoff);
+            let wait = wait_before_next(&report, backoff, schedule.initial_backoff);
+            let deadline = wait.map(|wait| Instant::now() + wait);
+            loop {
+                tokio::select! {
+                    () = sleep_until_some(deadline) => {
+                        if backoff == wait {
+                            delay = (delay * 2).min(schedule.max_backoff);
+                        }
+                        break;
+                    }
+                    () = state.repairs.wake.notified() => break,
+                    // 稼働中に壊れた記録は、合図が無くても見つける。
+                    () = tokio::time::sleep(schedule.initial_backoff) => {
+                        let full_after = state.repairs.full_check_interval();
+                        let check = repair_expired(&state, full_after, false).await;
+                        // 直したか、直せない記録が増えたら、すぐに巡回する。
+                        if check.repaired || check.newly_faulty {
+                            break;
+                        }
                     }
                 }
-                () = state.repairs.wake.notified() => {}
             }
         }
     })
+}
+
+/// `deadline` まで待つ。無ければ終わらない。
+async fn sleep_until_some(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
 }
 
 #[cfg(test)]
@@ -1429,6 +1519,28 @@ mod tests {
             BTreeMap::from([(digest.clone(), vec![source("b"), source("c")])]),
         );
         assert_eq!(targets[&digest], ["a", "b", "c"].map(source));
+    }
+
+    /// REQ-0100: 読めないタグの記録は、直った後にまた起きれば改めて知らせる。
+    #[tokio::test]
+    async fn a_record_that_becomes_unreadable_again_is_reported_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::new(Default::default(), dir.path()));
+        state
+            .deny()
+            .add_repository("library/a", &[], &[], false, "")
+            .unwrap();
+        let upstream = dir.path().join("upstreams/docker.io");
+        std::fs::create_dir_all(&upstream).unwrap();
+        let record = upstream.join("index.json");
+        let key = format!("{RECORD_REPORT}上流 docker.io のタグの記録");
+
+        std::os::unix::fs::symlink(&record, &record).unwrap();
+        derive_denials(&state).await;
+        assert!(!state.repairs.first_time(key.clone()));
+        std::fs::remove_file(&record).unwrap();
+        derive_denials(&state).await;
+        assert!(state.repairs.first_time(key));
     }
 
     /// REQ-0101: 取り直した後の最後の導出が成功したら、次の失敗は改めて知らせる。

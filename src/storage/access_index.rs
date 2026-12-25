@@ -34,6 +34,8 @@ const ROUTING_TABLE: TableDefinition<&str, &str> = TableDefinition::new("routing
 /// ルーティングメモを記録した時の設定順序の指紋など、単独の値。
 const META_TABLE: TableDefinition<&str, &str> = TableDefinition::new("meta");
 const ROUTING_FINGERPRINT_KEY: &str = "routing_order_fingerprint";
+/// 動いていた最後の時刻（UNIX 時刻・ミリ秒。REQ-0094 の停止時間の判定に使う）。
+const LAST_ALIVE_KEY: &str = "last_alive_unix_ms";
 /// 作り直した索引で、マニフェストの記録がまだ揃っていない印（REQ-0105）。値は使わない。
 const RECORDS_PENDING_KEY: &str = "manifest_records_pending";
 /// タグの再検証状態（REQ-0107）。`上流 NUL リポジトリ NUL タグ` → (ダイジェスト, 最終再検証の UNIX 時刻（ミリ秒）)。
@@ -43,7 +45,12 @@ const RECORDS_PENDING_KEY: &str = "manifest_records_pending";
 const TAG_TABLE: TableDefinition<&str, (&str, u64)> = TableDefinition::new("tag_state_ms");
 /// マニフェストとして取得し保存したダイジェスト（REQ-0088）。値は使わない。
 const MANIFEST_TABLE: TableDefinition<&str, u8> = TableDefinition::new("manifest_digests");
+/// タグが最後に参照された時刻（REQ-0094）。`上流 NUL リポジトリ NUL タグ` → UNIX 時刻（ミリ秒）。
+const TAG_USE_TABLE: TableDefinition<&str, u64> = TableDefinition::new("tag_last_used");
 /// 旧形式（秒）の表。起動時に捨てる（期限切れ扱いで再検証される）。
+/// 空でない期限切れのタグの記録（`expired.json`）がある上流の印（REQ-0094）。
+/// 記録と写しが両方なくなった場合に、空の記録と見分ける。
+const EXPIRED_MARK_TABLE: TableDefinition<&str, u8> = TableDefinition::new("expired_record_marks");
 const LEGACY_TAG_TABLE: TableDefinition<&str, (&str, u64)> = TableDefinition::new("tag_state");
 
 /// 永続化されたタグの再検証状態の 1 件。
@@ -135,10 +142,20 @@ struct State {
     /// 永続化されていない、設定順序の指紋の更新。
     routing_fingerprint: Option<String>,
     tags: Pending<(String, u64)>,
+    /// タグが最後に参照された時刻（REQ-0094）。全件を主記憶にも持つ。
+    tag_uses: HashMap<String, u64>,
+    /// 永続化されていない、参照時刻の変更。
+    tag_use_ops: Pending<u64>,
+    /// 動いていた最後の時刻、永続化した値、それだけでも書き出す必要があるか。
+    last_alive: Option<u64>,
+    alive_persisted: Option<u64>,
+    alive_dirty: bool,
     /// マニフェストとして保存したダイジェスト（REQ-0088）。
     manifests: HashSet<String>,
     /// 永続化されていない、マニフェストの記録の変更（`None` は削除）。
     manifest_ops: HashMap<String, Option<u8>>,
+    /// 期限切れの記録の印。永続化した分だけを持つ。
+    expired_marks: HashSet<String>,
 }
 
 impl State {
@@ -174,7 +191,18 @@ impl State {
     }
 }
 
-fn tag_key(upstream: &str, repository: &str, tag: &str) -> String {
+/// 他に書き出す変更が無い時に、動いていた時刻だけを書き直す間隔。停止時間の判定は
+/// 日単位の保持期間に対するものなので、粗くてよい。
+const ALIVE_WRITE_INTERVAL_MS: u64 = 60 * 60 * 1000;
+
+fn shift(state: &mut State, delta_ms: i64, now_unix_ms: u64) {
+    for (key, used) in &mut state.tag_uses {
+        *used = used.saturating_add_signed(delta_ms).min(now_unix_ms);
+        state.tag_use_ops.ops.insert(key.clone(), Some(*used));
+    }
+}
+
+pub(super) fn tag_key(upstream: &str, repository: &str, tag: &str) -> String {
     format!("{upstream}\0{repository}\0{tag}")
 }
 
@@ -275,6 +303,8 @@ impl AccessIndex {
             write_txn.open_table(META_TABLE)?;
             write_txn.open_table(TAG_TABLE)?;
             write_txn.open_table(MANIFEST_TABLE)?;
+            write_txn.open_table(TAG_USE_TABLE)?;
+            write_txn.open_table(EXPIRED_MARK_TABLE)?;
         }
         // 秒で保存していた旧形式の表は読み捨てる。
         write_txn.delete_table(LEGACY_TAG_TABLE)?;
@@ -299,10 +329,27 @@ impl AccessIndex {
             state.manifests.insert(key.value().to_string());
         }
         drop(manifests);
-        let records_pending = read_txn
-            .open_table(META_TABLE)?
-            .get(RECORDS_PENDING_KEY)?
-            .is_some();
+        let marks = read_txn.open_table(EXPIRED_MARK_TABLE)?;
+        for item in marks.iter()? {
+            let (key, _) = item?;
+            state.expired_marks.insert(key.value().to_string());
+        }
+        drop(marks);
+        let tag_uses = read_txn.open_table(TAG_USE_TABLE)?;
+        for item in tag_uses.iter()? {
+            let (key, value) = item?;
+            state
+                .tag_uses
+                .insert(key.value().to_string(), value.value());
+        }
+        drop(tag_uses);
+        let meta = read_txn.open_table(META_TABLE)?;
+        let records_pending = meta.get(RECORDS_PENDING_KEY)?.is_some();
+        state.last_alive = meta
+            .get(LAST_ALIVE_KEY)?
+            .and_then(|value| value.value().parse().ok());
+        state.alive_persisted = state.last_alive;
+        drop(meta);
         drop(read_txn);
 
         Ok(Self {
@@ -335,7 +382,7 @@ impl AccessIndex {
         if empty && has_stored_content(path.parent().unwrap_or(Path::new(".")))? {
             tracing::warn!(
                 path = %path.display(),
-                "索引（index.redb）がありません。保存内容があるため作り直します。最後に参照した順序、ルーティングメモ、タグの再検証の時刻は引き継げません"
+                "索引（index.redb）がありません。保存内容があるため作り直します。最後に参照した順序、ルーティングメモ、タグを参照した時刻、タグの再検証の時刻は引き継げません"
             );
             Self::create_pending(&new)?;
             std::fs::rename(&new, path)?;
@@ -359,7 +406,7 @@ impl AccessIndex {
         sync_parent(path);
         tracing::warn!(
             kept = %broken.display(),
-            "索引を作り直しました。使用量とマニフェストの記録は保存内容とタグの記録から作り直します。最後に参照した順序、ルーティングメモ、タグの再検証の時刻は失われました"
+            "索引を作り直しました。使用量とマニフェストの記録は保存内容とタグの記録から作り直します。最後に参照した順序、ルーティングメモ、タグを参照した時刻、タグの再検証の時刻は失われました"
         );
         Self::open(path)
     }
@@ -401,6 +448,49 @@ impl AccessIndex {
         Ok(())
     }
 
+    /// 空でない期限切れの記録がある（はずの）上流か。
+    pub(super) fn has_expired_mark(&self, upstream_id: &str) -> bool {
+        self.lock().expired_marks.contains(upstream_id)
+    }
+
+    pub(super) fn expired_marks(&self) -> Vec<String> {
+        self.lock().expired_marks.iter().cloned().collect()
+    }
+
+    /// 期限切れの記録の印を付け外しする。まとめて書き出さず、戻る前に永続化する
+    /// （タグを索引から外す前に残っている必要がある）。呼び出し側はタグ索引の排他を
+    /// 持つこと。
+    pub(super) fn set_expired_mark(
+        &self,
+        upstream_id: &str,
+        marked: bool,
+    ) -> Result<(), redb::Error> {
+        if self.has_expired_mark(upstream_id) == marked {
+            return Ok(());
+        }
+        let db = self
+            .db
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let write_txn = db.begin_write()?;
+        {
+            let mut marks = write_txn.open_table(EXPIRED_MARK_TABLE)?;
+            if marked {
+                marks.insert(upstream_id, 1)?;
+            } else {
+                marks.remove(upstream_id)?;
+            }
+        }
+        write_txn.commit()?;
+        let mut state = self.lock();
+        if marked {
+            state.expired_marks.insert(upstream_id.to_string());
+        } else {
+            state.expired_marks.remove(upstream_id);
+        }
+        Ok(())
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         // 保持中に panic しても、記録自体は壊れない（単純な表の更新だけ）。
         self.state
@@ -409,12 +499,69 @@ impl AccessIndex {
     }
 
     /// `digest` を参照済みとして記録する。既存の記録があれば上書きする。
-    pub fn touch(&self, digest: &str, size: u64) {
+    pub fn touch(&self, digest: &str, size: u64) -> u64 {
         let mut state = self.lock();
         // 連番はロックの中で採る。外で採ると、同じダイジェストへの並行した
         // 参照で、古い連番が後から書き込まれて順序が後退する。
         let seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
         state.insert(digest, Entry { size, seq });
+        seq
+    }
+
+    /// 保存内容の `digest` を参照済みとして記録し、実体（`path`）が既に無ければ記録を
+    /// 取り消して `false` を返す（実体の無い記録は、使用量を実際より大きくする）。
+    /// 有無を確かめられない（I/O の誤り）時は、あるとみなして記録を残す。
+    ///
+    /// 削除の側は実体を消した後に [`AccessIndex::forget_if_absent`] を呼ぶ。記録して
+    /// から確かめ、消してから確かめるので、どちらが先でも記録は残らず、排他は要らない。
+    pub(crate) fn touch_stored(&self, digest: &str, size: u64, path: &Path) -> bool {
+        self.touch(digest, size);
+        if matches!(path.try_exists(), Ok(false)) {
+            self.forget_if_absent(digest, path);
+            return false;
+        }
+        true
+    }
+
+    /// マニフェストの印（REQ-0088）とサイズの記録を、1 回の操作で付ける。実体が既に
+    /// 無ければ両方を取り消して `false` を返す（[`AccessIndex::touch_stored`]）。
+    ///
+    /// 別々に付けると、間に入った削除が片方だけを外し、実体があるのに印の無い記録が
+    /// 残る。連番を進めるのと同じ排他で付けるので、削除の側の確認の後に保存し直した
+    /// 内容は、印ごと残る。
+    pub(crate) fn record_stored_manifest(&self, digest: &str, size: u64, path: &Path) -> bool {
+        {
+            let mut state = self.lock();
+            if state.manifests.insert(digest.to_string()) {
+                state.manifest_ops.insert(digest.to_string(), Some(1));
+            }
+            let seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
+            state.insert(digest, Entry { size, seq });
+        }
+        if matches!(path.try_exists(), Ok(false)) {
+            self.forget_if_absent(digest, path);
+            return false;
+        }
+        true
+    }
+
+    /// 実体（`path`）を消した後に呼び、消している間に作られた記録を取り消す。
+    pub(crate) fn forget_if_absent(&self, digest: &str, path: &Path) {
+        self.forget_while_absent(digest, || path.try_exists());
+    }
+
+    /// 連番を読んでから実体を確かめ、無ければ、連番が同じ間に取り消す。連番が
+    /// 変わっていたら読み直す。保存し直された内容は、連番を読んだ後の確認で「ある」に
+    /// なるので、記録が残る。繰り返すのは確認と取り消しの間に参照が入った時だけで、
+    /// 実体の無い内容への参照は、消える前に開いた処理の分しか無いので終わる。
+    fn forget_while_absent(&self, digest: &str, mut exists: impl FnMut() -> std::io::Result<bool>) {
+        loop {
+            let seq = self.lock().entries.get(digest).map(|entry| entry.seq);
+            let Some(seq) = seq else { return };
+            if !matches!(exists(), Ok(false)) || self.remove_if_unchanged(digest, seq) {
+                return;
+            }
+        }
     }
 
     /// 既に記録のある `digest` の連番だけを進める（配信の命中の経路）。
@@ -434,11 +581,14 @@ impl AccessIndex {
 
     /// 記録が無い `digest` を、最も古い参照として登録する（起動時に実体から
     /// 索引を再構成する時に使う）。記録があれば何もしない。
-    pub fn register_untracked(&self, digest: &str, size: u64) {
+    /// 登録したかを返す。
+    pub fn register_untracked(&self, digest: &str, size: u64) -> bool {
         let mut state = self.lock();
-        if !state.entries.contains_key(digest) {
+        let new = !state.entries.contains_key(digest);
+        if new {
             state.insert(digest, Entry { size, seq: 0 });
         }
+        new
     }
 
     /// 記録が無い `digest` を、元の連番のまま登録し直す。退避で消せなかった候補を、
@@ -604,6 +754,72 @@ impl AccessIndex {
             .insert(tag_key(upstream, repository, tag), None);
     }
 
+    /// タグの参照時刻を記録する（REQ-0094）。`key` は [`tag_key`]。次の `flush` で
+    /// 永続化する。
+    pub(super) fn record_tag_use(&self, key: String, unix_ms: u64) {
+        let mut state = self.lock();
+        state.tag_uses.insert(key.clone(), unix_ms);
+        state.tag_use_ops.ops.insert(key, Some(unix_ms));
+    }
+
+    pub(super) fn tag_use(&self, key: &str) -> Option<u64> {
+        self.lock().tag_uses.get(key).copied()
+    }
+
+    pub(super) fn forget_tag_use(&self, key: &str) {
+        let mut state = self.lock();
+        if state.tag_uses.remove(key).is_some() {
+            state.tag_use_ops.ops.insert(key.to_string(), None);
+        }
+    }
+
+    /// `keep` に無いタグの参照時刻を捨てる。
+    pub(super) fn retain_tag_uses(&self, keep: &HashSet<String>) {
+        let mut state = self.lock();
+        let gone: Vec<String> = state
+            .tag_uses
+            .keys()
+            .filter(|key| !keep.contains(*key))
+            .cloned()
+            .collect();
+        for key in gone {
+            state.tag_uses.remove(&key);
+            state.tag_use_ops.ops.insert(key, None);
+        }
+    }
+
+    /// 全ての参照時刻を `delta_ms` だけずらす（経過に数えない時間を打ち消す）。
+    /// `now_unix_ms` より後にはしない。
+    pub(super) fn shift_tag_uses(&self, delta_ms: i64, now_unix_ms: u64) {
+        shift(&mut self.lock(), delta_ms, now_unix_ms);
+    }
+
+    pub(super) fn last_alive(&self) -> Option<u64> {
+        self.lock().last_alive
+    }
+
+    /// 動いていた時刻を記録する。永続化は他の変更の書き出しに合わせ、それだけなら
+    /// [`ALIVE_WRITE_INTERVAL_MS`] ごとにする。`shift_ms` があれば、参照時刻も同じ
+    /// 排他の中でずらし、次の書き出しで両方を一緒に永続化する（片方だけ残ると、次の
+    /// 起動で二重にずれる）。
+    pub(super) fn note_alive(&self, now_unix_ms: u64, shift_ms: Option<i64>) {
+        let mut state = self.lock();
+        if let Some(delta) = shift_ms {
+            shift(&mut state, delta, now_unix_ms);
+        }
+        state.last_alive = Some(now_unix_ms);
+        let stale = state
+            .alive_persisted
+            .is_none_or(|last| now_unix_ms.abs_diff(last) >= ALIVE_WRITE_INTERVAL_MS);
+        state.alive_dirty |= stale || shift_ms.is_some();
+    }
+
+    /// 次の `flush` で、動いていた時刻を必ず書き出す（通常の停止の時）。
+    pub(super) fn require_alive_write(&self) {
+        let mut state = self.lock();
+        state.alive_dirty = state.last_alive.is_some();
+    }
+
     /// 永続化されていない変更があるか。
     pub fn has_unflushed_changes(&self) -> bool {
         let state = self.lock();
@@ -612,6 +828,8 @@ impl AccessIndex {
             || !state.routing.is_empty()
             || state.routing_fingerprint.is_some()
             || !state.tags.is_empty()
+            || !state.tag_use_ops.is_empty()
+            || state.alive_dirty
             || !state.manifest_ops.is_empty()
     }
 
@@ -647,13 +865,15 @@ impl AccessIndex {
             .flush_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (upserts, removals, routing, fingerprint, tags, manifest_ops) = {
+        let (upserts, removals, routing, fingerprint, tags, tag_uses, alive, manifest_ops) = {
             let mut state = self.lock();
             if state.dirty.is_empty()
                 && state.removed.is_empty()
                 && state.routing.is_empty()
                 && state.routing_fingerprint.is_none()
                 && state.tags.is_empty()
+                && state.tag_use_ops.is_empty()
+                && !state.alive_dirty
                 && state.manifest_ops.is_empty()
             {
                 return Ok(());
@@ -661,6 +881,10 @@ impl AccessIndex {
             let routing = std::mem::take(&mut state.routing);
             let fingerprint = state.routing_fingerprint.take();
             let tags = std::mem::take(&mut state.tags);
+            let tag_uses = std::mem::take(&mut state.tag_use_ops);
+            // 他の書き出しがある時は、動いていた時刻も同じ書き込みに含める。
+            state.alive_dirty = false;
+            let alive = state.last_alive;
             let manifest_ops = std::mem::take(&mut state.manifest_ops);
             let dirty = std::mem::take(&mut state.dirty);
             let removed = std::mem::take(&mut state.removed);
@@ -668,7 +892,16 @@ impl AccessIndex {
                 .into_iter()
                 .filter_map(|digest| state.entries.get(&digest).map(|entry| (digest, *entry)))
                 .collect();
-            (upserts, removed, routing, fingerprint, tags, manifest_ops)
+            (
+                upserts,
+                removed,
+                routing,
+                fingerprint,
+                tags,
+                tag_uses,
+                alive,
+                manifest_ops,
+            )
         };
 
         let result = (|| -> Result<(), redb::Error> {
@@ -717,6 +950,17 @@ impl AccessIndex {
                         None => tag_table.remove(key.as_str())?,
                     };
                 }
+                if let Some(alive) = alive {
+                    let mut meta = write_txn.open_table(META_TABLE)?;
+                    meta.insert(LAST_ALIVE_KEY, alive.to_string().as_str())?;
+                }
+                let mut tag_use_table = write_txn.open_table(TAG_USE_TABLE)?;
+                for (key, value) in &tag_uses.ops {
+                    match value {
+                        Some(used) => tag_use_table.insert(key.as_str(), *used)?,
+                        None => tag_use_table.remove(key.as_str())?,
+                    };
+                }
                 let mut manifest_table = write_txn.open_table(MANIFEST_TABLE)?;
                 for (digest, value) in &manifest_ops {
                     match value {
@@ -728,6 +972,9 @@ impl AccessIndex {
             write_txn.commit()?;
             Ok(())
         })();
+        if result.is_ok() {
+            self.lock().alive_persisted = alive;
+        }
 
         if result.is_err() {
             // 書けなかった分を戻す。その間に更新・削除されたものは、新しい
@@ -748,6 +995,8 @@ impl AccessIndex {
                 state.routing_fingerprint = fingerprint;
             }
             state.tags.restore(tags);
+            state.tag_use_ops.restore(tag_uses);
+            state.alive_dirty |= alive != state.alive_persisted;
             // 書けなかった分を戻す。その間に変更されたものは、新しい状態を優先する。
             for (digest, value) in manifest_ops {
                 state.manifest_ops.entry(digest).or_insert(value);
@@ -787,9 +1036,133 @@ impl AccessIndex {
 
 #[cfg(test)]
 mod tests {
-    use std::io::{Error as IoError, ErrorKind};
+    /// 重なりを起こすために繰り返す回数。
+    const ROUNDS: usize = 20_000;
 
-    use super::{preserve, proves_corruption, AccessIndex};
+    use std::io::{Error as IoError, ErrorKind};
+    use std::sync::atomic::Ordering;
+
+    use super::{preserve, proves_corruption, AccessIndex, ALIVE_WRITE_INTERVAL_MS};
+
+    /// REQ-0094: 動いていた時刻は他の書き出しに合わせ、それだけの書き込みは間隔を空ける。
+    #[test]
+    fn the_last_alive_time_does_not_cause_frequent_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.redb");
+        let index = AccessIndex::open(&path).unwrap();
+        let start = 1_000_000_000;
+        index.note_alive(start, None);
+        assert!(index.has_unflushed_changes());
+        index.flush().unwrap();
+        index.note_alive(start + ALIVE_WRITE_INTERVAL_MS - 1, None);
+        assert!(!index.has_unflushed_changes(), "これだけでは書かない");
+        index.touch("sha256:aa", 1);
+        index.flush().unwrap();
+        drop(index);
+        let index = AccessIndex::open(&path).unwrap();
+        assert_eq!(
+            index.last_alive(),
+            Some(start + ALIVE_WRITE_INTERVAL_MS - 1),
+            "他の書き出しに含める"
+        );
+        index.note_alive(start + 2 * ALIVE_WRITE_INTERVAL_MS, None);
+        assert!(index.has_unflushed_changes(), "間隔が空けば書く");
+        index.flush().unwrap();
+        index.note_alive(start + 2 * ALIVE_WRITE_INTERVAL_MS + 5, None);
+        index.require_alive_write();
+        index.flush().unwrap();
+        drop(index);
+        assert_eq!(
+            AccessIndex::open(&path).unwrap().last_alive(),
+            Some(start + 2 * ALIVE_WRITE_INTERVAL_MS + 5),
+            "通常の停止では書く"
+        );
+    }
+
+    /// REQ-0042: 取り消す間に参照されても、実体の無い記録は残らない。
+    #[test]
+    fn a_reference_during_removal_does_not_keep_a_record_without_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = AccessIndex::open(dir.path().join("index.redb")).unwrap();
+        index.touch("sha256:aa", 10);
+        let mut referenced = false;
+        index.forget_while_absent("sha256:aa", || {
+            if !referenced {
+                referenced = index.touch_known("sha256:aa");
+            }
+            Ok(false)
+        });
+        assert!(referenced);
+        assert_eq!(index.total_size(), 0);
+    }
+
+    /// REQ-0042: 取り消す間に保存し直された内容の記録は残る。
+    #[test]
+    fn a_record_of_content_stored_again_during_removal_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = AccessIndex::open(dir.path().join("index.redb")).unwrap();
+        index.touch("sha256:aa", 10);
+        let mut stored_again = false;
+        index.forget_while_absent("sha256:aa", || {
+            if stored_again {
+                return Ok(true);
+            }
+            // 「無い」と確かめた直後に、保存と記録が入る。
+            stored_again = true;
+            index.touch("sha256:aa", 10);
+            Ok(false)
+        });
+        assert_eq!(index.total_size(), 10);
+    }
+
+    /// REQ-0088: 印とサイズの記録は、削除と重なっても、片方だけにはならない。
+    #[test]
+    fn a_manifest_mark_is_never_separated_from_its_record_by_a_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = AccessIndex::open(dir.path().join("index.redb")).unwrap();
+        let path = dir.path().join("content");
+        std::fs::write(&path, b"manifest").unwrap();
+        let finished = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            // 記録がある限り、外し続ける。外れる記録には、必ず印が付いている。
+            let remover = scope.spawn(|| {
+                let mut unmarked = 0;
+                while !finished.load(Ordering::SeqCst) {
+                    if let Some(record) = index.take("sha256:aa") {
+                        unmarked += usize::from(!record.manifest);
+                    }
+                    std::hint::spin_loop();
+                }
+                unmarked
+            });
+            for _ in 0..ROUNDS {
+                index.record_stored_manifest("sha256:aa", 8, &path);
+            }
+            finished.store(true, Ordering::SeqCst);
+            assert_eq!(remover.join().unwrap(), 0, "印の無い記録が残りました");
+        });
+    }
+
+    /// REQ-0088: 削除の側が「無い」と確かめた後に保存し直した内容は、印ごと残る。
+    #[test]
+    fn a_manifest_stored_again_during_removal_keeps_its_mark() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = AccessIndex::open(dir.path().join("index.redb")).unwrap();
+        let path = dir.path().join("content");
+        std::fs::write(&path, b"manifest").unwrap();
+        assert!(index.record_stored_manifest("sha256:aa", 8, &path));
+        let mut stored_again = false;
+        index.forget_while_absent("sha256:aa", || {
+            if stored_again {
+                return Ok(true);
+            }
+            stored_again = true;
+            index.record_stored_manifest("sha256:aa", 8, &path);
+            Ok(false)
+        });
+        assert!(index.is_manifest("sha256:aa"));
+        assert_eq!(index.total_size(), 8);
+    }
 
     /// REQ-0105: 作り直すのは、壊れていると言える誤りだけ。
     #[test]
