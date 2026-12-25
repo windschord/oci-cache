@@ -851,4 +851,35 @@ mod tests {
             assert!(is_json(&record));
         }
     }
+
+    /// 稼働中の破損は、ファイルの情報の変化か、間隔の長い全件の読み直しで見つける。
+    #[tokio::test]
+    async fn damage_is_found_by_file_information_or_by_the_full_read() {
+        // ファイルの情報の変化（全件の読み直しはしない）。
+        let (_dir, layout, record) = layout_with_broken_record();
+        assert!(layout.repair_expired_records(HOUR, false).await.repaired);
+        std::fs::write(&record, b"{broken").unwrap();
+        assert!(layout.repair_expired_records(HOUR, false).await.repaired);
+        assert!(is_json(&record));
+
+        // 情報が変わらない破損（覚えている情報を破損後のものにする）。
+        std::fs::write(&record, b"{broken").unwrap();
+        let stamps = layout.expired_stamps("docker.io").await;
+        let seen = (stamps, true);
+        layout
+            .record_watch
+            .lock()
+            .await
+            .records
+            .insert("docker.io".to_string(), seen);
+        assert!(!layout.repair_expired_records(HOUR, false).await.repaired);
+        assert!(!is_json(&record));
+        assert!(
+            layout
+                .repair_expired_records(Duration::ZERO, false)
+                .await
+                .repaired
+        );
+        assert!(is_json(&record));
+    }
 }
