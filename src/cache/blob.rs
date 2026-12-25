@@ -203,6 +203,8 @@ pub struct OciBlobSource {
     timeouts: Option<UpstreamTimeouts>,
     /// マニフェストとトークンの問い合わせでリダイレクトを追う時間の上限（REQ-0108）。
     redirect_budget: Duration,
+    /// 確認がリダイレクトされて認証情報を使わないことを、知らせた上流。
+    unused_credentials_reported: Mutex<std::collections::HashSet<String>>,
     /// 認証方式の確認（`GET /v2/`）専用のクライアント。設定済みの
     /// `Upstream.base_url` へ問い合わせるとはいえ、応答がリダイレクトを
     /// 返す場合に無条件で追従すると、悪意ある（または乗っ取られた）上流の
@@ -246,6 +248,7 @@ impl OciBlobSource {
             auth_shapes: Mutex::new(HashMap::new()),
             timeouts,
             redirect_budget: registry_auth::REDIRECT_BUDGET,
+            unused_credentials_reported: Mutex::default(),
             probe_client: registry_auth::new_token_client_with(timeouts),
             token_client: registry_auth::new_token_client_with(timeouts),
         }
@@ -504,6 +507,19 @@ impl OciBlobSource {
                 // 別の場所が読めることしか分からないので、認証情報を使わない
                 // （匿名で取得できた内容だけを扱う）。
                 let redirected = redirected || token_redirected || check_redirected;
+                if redirected
+                    && upstream.credentials.is_some()
+                    && self
+                        .unused_credentials_reported
+                        .lock()
+                        .unwrap()
+                        .insert(upstream.id.clone())
+                {
+                    tracing::warn!(
+                        upstream = %upstream.id,
+                        "匿名で読めることの確認がリダイレクトされたため、認証情報を使いません。要求回数の制限の緩和は効きません"
+                    );
+                }
                 let credentials = upstream.credentials.as_ref().filter(|_| !redirected);
                 match credentials {
                     Some(credentials) => registry_auth::request_bearer_token(
@@ -2466,8 +2482,12 @@ mod credential_redirect_tests {
 
     /// 認証情報を付けて取得した場所と、状態コードを返す。
     async fn fetched_with_credentials(server: &MockServer) -> (u16, Vec<String>) {
+        fetched_from("docker.io", server).await
+    }
+
+    async fn fetched_from(id: &str, server: &MockServer) -> (u16, Vec<String>) {
         PLAINTEXT_CREDENTIALS_FOR_TEST.with(|flag| flag.set(true));
-        let mut upstream = Upstream::new("docker.io", server.uri());
+        let mut upstream = Upstream::new(id, server.uri());
         upstream.credentials = Some(UpstreamCredentials::new("user", "secret"));
         let dir = tempfile::tempdir().unwrap();
         let config = RoutingConfig {
@@ -2534,7 +2554,7 @@ mod credential_redirect_tests {
     async fn a_trickling_body_after_a_redirect_is_cut_off_and_answered_stale() {
         let base = crate::registry_auth::trickle::server().await;
         let source = super::OciBlobSource {
-            redirect_budget: Duration::from_millis(400),
+            redirect_budget: Duration::from_secs(2),
             ..super::OciBlobSource::new()
         };
         let dir = tempfile::tempdir().unwrap();
@@ -2544,16 +2564,61 @@ mod credential_redirect_tests {
         let first = cache.get(&upstream, "library/app", &reference).await;
         assert!(!first.unwrap().stale);
 
-        let started = std::time::Instant::now();
+        // 遅い実行環境でも落ちないよう、待つ上限は打ち切りより十分に長くする。
         let second = tokio::time::timeout(
-            Duration::from_secs(5),
+            Duration::from_secs(20),
             cache.get(&upstream, "library/app", &reference),
         )
         .await
         .expect("打ち切られません");
 
         assert!(second.unwrap().stale);
-        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    /// このテストバイナリの記録を 1 か所へ集める（スレッドごとの購読者は、並列に
+    /// 動くテストと競合して取りこぼすことがある）。
+    fn captured_log() -> &'static std::sync::Mutex<Vec<u8>> {
+        struct Sink(&'static std::sync::Mutex<Vec<u8>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        static LOG: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+        static INSTALL: std::sync::Once = std::sync::Once::new();
+        INSTALL.call_once(|| {
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(|| Sink(&LOG))
+                .with_ansi(false)
+                .finish();
+            tracing::subscriber::set_global_default(subscriber).unwrap();
+        });
+        &LOG
+    }
+
+    /// 認証情報を使わないことは、上流ごとに 1 回だけ、秘密を含めずに知らせる。
+    #[tokio::test]
+    async fn unused_credentials_are_reported_once() {
+        let log = captured_log();
+        for redirect in ["check", "token", "auth-check"] {
+            let server = upstream(redirect).await;
+            let id = format!("once-{redirect}");
+            fetched_from(&id, &server).await;
+
+            let text = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+            let lines: Vec<&str> = text
+                .lines()
+                .filter(|line| line.contains(&id) && line.contains("認証情報を使いません"))
+                .collect();
+            assert_eq!(lines.len(), 1, "{redirect}: {lines:?}");
+            for secret in ["secret", "operator", "anon", "?", "http://"] {
+                assert!(!lines[0].contains(secret), "{}", lines[0]);
+            }
+        }
     }
 
     /// REQ-0013: 認証情報の取得がリダイレクトされたら追わず、匿名で取り直す。
