@@ -26,7 +26,7 @@ pub enum BlobFetchError {
     AuthProbe {
         upstream: String,
         #[source]
-        source: reqwest::Error,
+        source: registry_auth::FollowError,
     },
     #[error(
         "上流レジストリ '{upstream}' の認証方式の確認で予期しない応答（HTTP {status}）を受け取りました"
@@ -553,7 +553,7 @@ impl OciBlobSource {
         &self,
         request: reqwest::RequestBuilder,
         resolved: &ResolvedAuth,
-    ) -> reqwest::Result<(reqwest::Response, bool)> {
+    ) -> Result<(reqwest::Response, bool), registry_auth::FollowError> {
         let RegistryAuth::Bearer(token) = &resolved.auth else {
             return registry_auth::send_following_within(request, self.redirect_budget).await;
         };
@@ -658,10 +658,13 @@ impl OciBlobSource {
             .probe_client
             .get(&url)
             .header(reqwest::header::ACCEPT, accept.join(","));
-        let (mut response, followed) = self
-            .send_manifest(request, auth)
-            .await
-            .map_err(|err| pull_err(OciDistributionError::RequestError(err)))?;
+        let (mut response, followed) = self.send_manifest(request, auth).await.map_err(|err| {
+            pull_err(match err {
+                registry_auth::FollowError::Request(err) => OciDistributionError::RequestError(err),
+                // 通信の失敗として扱う（認可の拒否にも不存在にもしない）。
+                out_of_time => OciDistributionError::GenericError(Some(out_of_time.to_string())),
+            })
+        })?;
         let status = response.status();
         if followed && status.is_success() && !is_manifest_answer(&response, accept) {
             return Err(pull_err(OciDistributionError::SpecViolationError(
@@ -757,9 +760,13 @@ impl OciBlobSource {
             request = request.header(reqwest::header::ACCEPT, media_types.join(","));
         }
         let answer = match accept {
-            Some(_) => registry_auth::send_following(request).await,
+            Some(_) => registry_auth::send_following_within(request, self.redirect_budget).await,
             // blob の確認は追わない（REQ-0108 の対象外）。
-            None => request.send().await.map(|response| (response, false)),
+            None => request
+                .send()
+                .await
+                .map(|response| (response, false))
+                .map_err(Into::into),
         };
         let Ok((response, followed)) = answer else {
             return (AnonymousAccessOutcome::Unavailable, false);
@@ -2602,6 +2609,32 @@ mod credential_redirect_tests {
             tracing::subscriber::set_global_default(subscriber).unwrap();
         });
         &LOG
+    }
+
+    /// 匿名で読めることの確認が、段の間で時間切れになった場合は、拒否ではなく
+    /// 「確かめられなかった」にする（REQ-0108）。
+    #[tokio::test]
+    async fn a_check_that_runs_out_of_time_is_not_a_refusal() {
+        let server = upstream("check").await;
+        let source = super::OciBlobSource {
+            redirect_budget: Duration::ZERO,
+            ..super::OciBlobSource::new()
+        };
+
+        let (outcome, _) = source
+            .verify_anonymous_access(
+                &Upstream::new("docker.io", server.uri()),
+                "library/app",
+                "manifests/latest",
+                "anon",
+                Some(&["application/vnd.oci.image.manifest.v1+json"]),
+            )
+            .await;
+
+        assert!(matches!(
+            outcome,
+            super::AnonymousAccessOutcome::Unavailable
+        ));
     }
 
     /// 認証情報を使わないことは、上流ごとに 1 回だけ、秘密を含めずに知らせる。

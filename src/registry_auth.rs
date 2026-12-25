@@ -216,6 +216,17 @@ const MAX_REDIRECTS: usize = 5;
 /// ようにする）。
 pub(crate) const REDIRECT_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// [`send_following`] の失敗。
+#[derive(Debug, thiserror::Error)]
+pub enum FollowError {
+    #[error(transparent)]
+    Request(#[from] reqwest::Error),
+    /// 次の段へ進む前に時間が尽きた。上流の答えは得られていないので、3xx の応答は
+    /// 返さず、通信の失敗として扱う。
+    #[error("リダイレクトを追う時間の上限を超えました")]
+    OutOfTime,
+}
+
 /// `next` へのリダイレクトを追ってよいか（REQ-0108）。`first` は最初に問い合わせた
 /// URL、`from` は直前の URL。ホスト名の全体と、スキームとポートが最初と同じ場合だけ
 /// 追う。例外は、HTTP の既定のポートから HTTPS の既定のポートへの転送。HTTPS に
@@ -249,7 +260,7 @@ fn redirect_is_allowed(first: &Url, from: &Url, next: &Url) -> bool {
 /// （`timeout`）は全ての段を合わせた期限とする。
 pub(crate) async fn send_following(
     builder: reqwest::RequestBuilder,
-) -> reqwest::Result<(reqwest::Response, bool)> {
+) -> Result<(reqwest::Response, bool), FollowError> {
     send_following_within(builder, REDIRECT_BUDGET).await
 }
 
@@ -257,7 +268,7 @@ pub(crate) async fn send_following(
 pub(crate) async fn send_following_within(
     builder: reqwest::RequestBuilder,
     budget: std::time::Duration,
-) -> reqwest::Result<(reqwest::Response, bool)> {
+) -> Result<(reqwest::Response, bool), FollowError> {
     let (client, request) = builder.build_split();
     let mut request = request?;
     let original = request.try_clone();
@@ -295,7 +306,7 @@ pub(crate) async fn send_following_within(
         *request.url_mut() = next.clone();
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
-            break;
+            return Err(FollowError::OutOfTime);
         }
         // 追った段の期限は、本文の読み取りまで含む。
         *request.timeout_mut() = Some(remaining);
@@ -535,7 +546,23 @@ mod tests {
 
         let result = send_following(request).await;
 
-        assert!(result.unwrap_err().is_timeout());
+        assert!(match result.unwrap_err() {
+            FollowError::Request(err) => err.is_timeout(),
+            FollowError::OutOfTime => true,
+        });
+    }
+
+    /// 段の間で時間が尽きた場合は、3xx の応答ではなく失敗にする（REQ-0108）。
+    #[tokio::test]
+    async fn running_out_of_time_between_hops_is_a_failure() {
+        let base = trickle::server().await;
+        let client = new_token_client_with(None);
+
+        let result =
+            send_following_within(client.get(format!("{base}/hop")), std::time::Duration::ZERO)
+                .await;
+
+        assert!(matches!(result, Err(FollowError::OutOfTime)));
     }
 
     /// 追う段と本文の読み取りは、合わせて上限で打ち切る（REQ-0108）。
