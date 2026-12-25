@@ -340,6 +340,7 @@ pub(crate) mod trickle {
 
     /// `/v2/library/app/manifests/latest` の 1 回目はマニフェストを返し、以後は
     /// `/slow` へ移す。`/slow` は本文を終わらせない。`/hop` は 200ms 後に自身へ移す。
+    /// `/private` は認証情報のトークンだけを移し、他は `/slow` と同じに返す。
     pub(crate) async fn server() -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -371,7 +372,12 @@ pub(crate) mod trickle {
                             tokio::time::sleep(Duration::from_millis(200)).await;
                             moved("/hop")
                         }
-                        (_, "/slow") => {
+                        (_, "/private")
+                            if request.to_ascii_lowercase().contains("bearer operator") =>
+                        {
+                            moved("/elsewhere")
+                        }
+                        (_, "/slow" | "/private") => {
                             let start = head(
                                 "200 OK",
                                 &format!("Content-Type: {TYPE}\r\nTransfer-Encoding: chunked\r\n"),

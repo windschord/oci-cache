@@ -571,12 +571,16 @@ impl OciBlobSource {
             Some(retry) if response.status().is_redirection() => {
                 let (client, retry) = retry.bearer_auth(anonymous).build_split();
                 let mut retry = retry?;
-                // 呼び出し元の期限は、取り直しを合わせた期限。
-                if let Some(timeout) = retry.timeout_mut() {
-                    *timeout = timeout.saturating_sub(started.elapsed());
-                }
+                // 取り直しは、直接の応答でも、追う段と本文まで含めて 1 つの上限に
+                // 収める。呼び出し元の期限があれば、その残りを超えない。
+                let limit = retry.timeout().map_or(self.redirect_budget, |timeout| {
+                    self.redirect_budget
+                        .min(timeout.saturating_sub(started.elapsed()))
+                });
+                // 全体の期限として指定するので、中の呼び出しで新しい上限は始まらない。
+                *retry.timeout_mut() = Some(limit);
                 let retry = reqwest::RequestBuilder::from_parts(client, retry);
-                registry_auth::send_following_within(retry, self.redirect_budget).await
+                registry_auth::send_following_within(retry, limit).await
             }
             _ => Ok((response, false)),
         }
@@ -2629,5 +2633,30 @@ mod credential_redirect_tests {
         assert_eq!(status, 200);
         assert!(!used.is_empty());
         assert!(used.iter().all(|at| !at.contains("/moved/")), "{used:?}");
+    }
+
+    /// 認証情報のトークンがリダイレクトされた後の匿名の取り直しは、直接応答が
+    /// 返る場合も、本文の読み取りまで上限で打ち切る（REQ-0108）。
+    #[tokio::test]
+    async fn the_anonymous_repeat_is_bounded_when_answered_directly() {
+        let base = crate::registry_auth::trickle::server().await;
+        let mut source = super::OciBlobSource::new();
+        source.redirect_budget = Duration::from_secs(2);
+        let resolved = super::ResolvedAuth {
+            auth: oci_client::secrets::RegistryAuth::Bearer("operator".to_string()),
+            anonymous: Some("anon".to_string()),
+        };
+        let request = source.probe_client.get(format!("{base}/private"));
+        let (mut response, followed) = source.send_manifest(request, &resolved).await.unwrap();
+        assert!(!followed && response.status().is_success());
+
+        let read = tokio::time::timeout(Duration::from_secs(20), async {
+            while response.chunk().await?.is_some() {}
+            Ok::<_, reqwest::Error>(())
+        })
+        .await
+        .expect("打ち切られません");
+
+        assert!(read.unwrap_err().is_timeout());
     }
 }
