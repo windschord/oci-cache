@@ -5,7 +5,7 @@
 //! させられる（SSRF）。`routing::probe`（存在確認）と `cache::blob`
 //! （blob 本体の取得）の双方がこの検証を必要とするため、ここに集約する。
 
-use reqwest::header::{AUTHORIZATION, LOCATION};
+use reqwest::header::LOCATION;
 use reqwest::Url;
 use serde::Deserialize;
 
@@ -194,32 +194,35 @@ const MAX_REDIRECTS: usize = 5;
 const REDIRECT_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// `next` へのリダイレクトを追ってよいか（REQ-0108）。`first` は最初に問い合わせた
-/// URL、`from` は直前の URL。ホスト名の全体が最初と同じ場合だけ追い、HTTPS から
-/// HTTP へは変えない。ポートは問わない。
+/// URL、`from` は直前の URL。ホスト名の全体と、スキームとポートが最初と同じ場合だけ
+/// 追う。例外は、HTTP の既定のポートから HTTPS の既定のポートへの転送。HTTPS に
+/// なった後は HTTP へ戻らない。
 fn redirect_is_allowed(first: &Url, from: &Url, next: &Url) -> bool {
     // 大文字小文字と IP アドレスの表記は `Url` が揃える。末尾の `.` は同じ名前。
     let host = |url: &Url| {
         url.host_str()
             .map(|host| host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase())
     };
-    let downgrade =
-        next.scheme() == "http" && (first.scheme() == "https" || from.scheme() == "https");
+    let same_scheme_and_port = next.scheme() == first.scheme()
+        && next.port_or_known_default() == first.port_or_known_default();
+    // `port` は既定のポートなら `None`。
+    let upgrade = first.scheme() == "http"
+        && first.port().is_none()
+        && next.scheme() == "https"
+        && next.port().is_none();
+    let downgrade = from.scheme() == "https" && next.scheme() == "http";
     matches!(next.scheme(), "http" | "https")
+        && (same_scheme_and_port || upgrade)
         && !downgrade
         && host(next).is_some()
         && host(next) == host(first)
 }
 
-/// 認証情報を送ってよい同じ宛先（スキーム・ホスト・ポート）か。
-fn same_origin(a: &Url, b: &Url) -> bool {
-    a.origin() == b.origin()
-}
-
-/// 問い合わせを送り、同じホストのリダイレクトを追う（REQ-0108）。戻り値の `bool` は
+/// 問い合わせを送り、同じ宛先のリダイレクトを追う（REQ-0108）。戻り値の `bool` は
 /// リダイレクトを追ったか。追わないリダイレクトは、3xx の応答のまま返す。
 ///
 /// クライアントは自分では追わないもの（[`new_token_client_with`]）を渡すこと。
-/// `Authorization` は、最初の宛先と同じスキーム・ホスト・ポートの段にだけ付ける。
+/// 追う段には、最初の問い合わせと同じヘッダを付ける。
 pub(crate) async fn send_following(
     builder: reqwest::RequestBuilder,
 ) -> reqwest::Result<(reqwest::Response, bool)> {
@@ -233,8 +236,6 @@ pub(crate) async fn send_following(
         return Ok((response, false));
     };
     let deadline = tokio::time::Instant::now() + REDIRECT_BUDGET;
-    // 認証情報を外すことになった段のリダイレクト応答。
-    let mut withheld = None;
     let mut followed = false;
     for _ in 0..MAX_REDIRECTS {
         if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
@@ -255,25 +256,15 @@ pub(crate) async fn send_following(
             break;
         };
         request = cloned;
-        let drop_credentials =
-            !same_origin(&first, &next) && request.headers_mut().remove(AUTHORIZATION).is_some();
         *request.url_mut() = next.clone();
         let Ok(answer) = tokio::time::timeout_at(deadline, client.execute(request)).await else {
             break;
         };
-        let previous = std::mem::replace(&mut response, answer?);
-        if drop_credentials && withheld.is_none() {
-            withheld = Some(previous);
-        }
+        response = answer?;
         from = next;
         followed = true;
     }
-    // 認証情報を外した後は、成功の応答だけを答えとする。それ以外（401 や 404 など）は
-    // 対象についての答えとは限らないので、追わなかったリダイレクトと同じに扱う。
-    match withheld {
-        Some(redirect) if !response.status().is_success() => Ok((redirect, followed)),
-        _ => Ok((response, followed)),
-    }
+    Ok((response, followed))
 }
 
 /// 上流への確認と取得に使う reqwest クライアントを作る。自分ではリダイレクトを
@@ -316,37 +307,41 @@ mod tests {
         assert!(!uses_https(&http_upstream, "http://auth.docker.io/token"));
     }
 
-    /// REQ-0108: 追うのはホスト名の全体が同じ宛先だけで、HTTPS から HTTP へは
-    /// 変えない。
+    /// REQ-0108: 追うのはホスト名・スキーム・ポートが同じ宛先と、HTTP の既定の
+    /// ポートから HTTPS の既定のポートへの転送だけ。
     #[test]
-    fn redirects_are_allowed_only_within_the_same_host() {
+    fn redirects_are_allowed_only_to_the_same_destination() {
         let allowed = |first: &str, from: &str, next: &str| {
             let url = |value| Url::parse(value).unwrap();
             redirect_is_allowed(&url(first), &url(from), &url(next))
         };
         let same = |first, next| allowed(first, first, next);
         let base = "https://registry.example.com/v2/";
+        let plain = "http://registry.example.com/v2/";
 
         assert!(same(base, "https://registry.example.com/v2"));
         assert!(same(base, "https://REGISTRY.Example.COM./v2/"));
-        assert!(same(base, "https://registry.example.com:8443/v2/"));
-        assert!(same("http://registry.example.com/", base));
-        assert!(same("http://127.0.0.1:5000/", "http://127.1:5001/"));
-        assert!(same("http://[::1]:5000/", "http://[0:0:0:0:0:0:0:1]/"));
+        assert!(same(base, "https://registry.example.com:443/a"));
+        assert!(same(plain, base));
+        assert!(same("http://registry.example.com:80/", base));
+        assert!(same("http://127.0.0.1:5000/", "http://127.1:5000/a"));
+        assert!(same("http://[::1]:5000/", "http://[0:0:0:0:0:0:0:1]:5000/"));
+        assert!(allowed(plain, base, "https://registry.example.com/a"));
 
-        assert!(!same(base, "http://registry.example.com/v2/"));
+        assert!(!same(base, "https://registry.example.com:8443/v2/"));
+        assert!(!same(plain, "http://registry.example.com:8080/v2/"));
+        assert!(!same(plain, "https://registry.example.com:8443/v2/"));
+        assert!(!same("http://registry.example.com:5000/", base));
+        assert!(!same(base, plain));
+        assert!(!same(base, "http://registry.example.com:443/v2/"));
         assert!(!same(base, "ftp://registry.example.com/v2/"));
         assert!(!same(base, "https://cdn.registry.example.com/v2/"));
         assert!(!same(base, "https://example.com/v2/"));
         assert!(!same(base, "https://evilregistry.example.com/v2/"));
         assert!(!same(base, "https://registry.example.com.evil.test/v2/"));
         assert!(!same("http://localhost/", "http://127.0.0.1/"));
-        // 途中で HTTPS になった後の HTTP も追わない
-        assert!(!allowed(
-            "http://registry.example.com/",
-            base,
-            "http://registry.example.com/"
-        ));
+        // HTTPS になった後は、最初と同じ HTTP へも戻らない
+        assert!(!allowed(plain, base, plain));
     }
 
     /// REQ-0016 / CodeRabbit レビュー指摘（CWE-319）: 認証情報が設定されて
@@ -411,55 +406,5 @@ mod tests {
 
         assert!(oversized.is_none(), "上限を超える応答からトークンを得た");
         assert_eq!(normal.as_deref(), Some("t"));
-    }
-
-    /// REQ-0108: 認証情報（`Basic`）は、別のポートへ移った後の段には付けない。
-    /// REQ-0016 の認証情報は `https` の上流にだけ使うため、ここは送り方を直接
-    /// 確かめる。
-    #[tokio::test]
-    async fn basic_credentials_are_not_sent_to_another_port() {
-        let server = MockServer::start().await;
-        let other = MockServer::start().await;
-        let moved = |location: String| {
-            ResponseTemplate::new(307).insert_header("Location", location.as_str())
-        };
-        Mock::given(path("/token"))
-            .respond_with(moved("/same".to_string()))
-            .mount(&server)
-            .await;
-        Mock::given(path("/same"))
-            .respond_with(moved(format!("{}/a", other.uri())))
-            .mount(&server)
-            .await;
-        Mock::given(path("/a"))
-            .respond_with(moved("/b".to_string()))
-            .mount(&other)
-            .await;
-        Mock::given(path("/b"))
-            .respond_with(ResponseTemplate::new(200))
-            .mount(&other)
-            .await;
-        let client = new_token_client_with(None);
-        let request = client
-            .get(format!("{}/token", server.uri()))
-            .basic_auth("user", Some("secret"));
-
-        let (response, followed) = send_following(request).await.unwrap();
-
-        assert!(followed && response.status().is_success());
-        let authorized = |requests: Vec<wiremock::Request>| {
-            requests
-                .iter()
-                .map(|r| r.headers.contains_key("authorization"))
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(
-            authorized(server.received_requests().await.unwrap()),
-            [true, true]
-        );
-        assert_eq!(
-            authorized(other.received_requests().await.unwrap()),
-            [false, false]
-        );
     }
 }

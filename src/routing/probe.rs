@@ -51,7 +51,7 @@ impl HttpUpstreamProbe {
     /// 存在確認全体の待ち時間（REQ-0057 / REQ-0059 の `probe_timeout`）は
     /// 呼び出し側が別に課すため、ここの期限はそれより長い通信の停滞を防ぐ備え。
     pub fn with_timeouts(timeouts: registry_auth::UpstreamTimeouts) -> Self {
-        // リダイレクトは同じホストの間だけ追う（REQ-0108）。追わなかった 3xx は
+        // リダイレクトは同じ宛先の間だけ追う（REQ-0108）。追わなかった 3xx は
         // `Denied` になる。
         let client = registry_auth::new_token_client_with(Some(timeouts));
         Self::with_client(client, Some(timeouts))

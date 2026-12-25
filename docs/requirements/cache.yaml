@@ -442,8 +442,8 @@ requirements:
         ref: tests/cache.rs::blob_fetch_limit_is_fixed_at_32_by_default
 
   - id: REQ-0108
-    title: 別のホストへのリダイレクトを追わない
-    statement: システムは、存在確認・認証方式の確認・トークンの取得・マニフェストの取得において、上流の応答が示すリダイレクトを、転送先のホスト名が問い合わせた先と同じ場合に限って追わなければならない。ホスト名が異なる場合と、HTTPS から HTTP へ変わる場合は追わず、その問い合わせを失敗したものとして扱わなければならない。追う場合も、認証情報は、問い合わせた先とスキーム・ホスト名・ポートがすべて同じ宛先にだけ送らなければならない。blob の取得は対象外とする
+    title: 別の宛先へのリダイレクトを追わない
+    statement: システムは、存在確認・認証方式の確認・トークンの取得・マニフェストの取得において、上流の応答が示すリダイレクトを、転送先のホスト名・スキーム・ポートが問い合わせた先と同じ場合に限って追わなければならない。ただし、同じホスト名の HTTP の既定のポートから HTTPS の既定のポートへの転送は追う。それ以外の転送は追わず、その問い合わせを失敗したものとして扱わなければならない。blob の取得は対象外とする
     type: constraint
     status: active
     priority: must
@@ -452,7 +452,7 @@ requirements:
     terms: [上流レジストリ, blob, マニフェスト]
     tags: [cache, routing, security]
     rationale:
-      why: 接続と認証情報の送り先は、運用者が設定した取得元に限るべきである。同じホスト名の中の転送は、運用者が選んだ相手の範囲にとどまるので、拒むとパスを正規化するレジストリが使えなくなるだけである。一方、別のポートは別のサービスでありうるので、認証情報は送らず、認証情報を外した後の成功でない応答は、対象についての答えとせず追わなかったものとして扱う。サブドメインは、誰が運用するかを仮定できないので別のホストとする。HTTPS から HTTP への転送は認証情報を平文にさらす。blob を対象外とするのは、レジストリが別のホストから配り、内容はダイジェストで確かめられるため。トークンの取得のリダイレクトを追わなかった場合は、認可を確かめられないので、保存済みの内容があっても返さない（REQ-0014 の例外）。待ち時間が積み上がらないように、追うのは 5 段まで、最初の応答より後は合わせて 30 秒までとする。追った先の成功の応答は、求めた形（存在確認は JSON、マニフェストはその型かダイジェストを示すもの）の場合だけ受け入れる（同じホストの別のページを答えと扱わないため）
+      why: 接続と認証情報の送り先と、認可や内容の答えを受け取る先は、運用者が設定した取得元に限るべきである。同じホスト名・スキーム・ポートの中の転送は相手が変わらないので、拒むとパスを正規化するレジストリが使えなくなるだけである。別のポートは別の者が運用する別のサービスでありうるので追わない。サブドメインも、誰が運用するかを仮定できないので別のホストとする。HTTP の既定のポートから HTTPS の既定のポートへの転送は、同じ相手への通信を保護する側の移行なので追う。逆向きは認証情報を平文にさらすので、途中で HTTPS になった後は HTTP へ戻らない。blob を対象外とするのは、レジストリが別のホストから配り、内容はダイジェストで確かめられるため。トークンの取得のリダイレクトを追わなかった場合は、認可を確かめられないので、保存済みの内容があっても返さない（REQ-0014 の例外）。待ち時間が積み上がらないように、追うのは 5 段まで、最初の応答より後は合わせて 30 秒までとする。追った先の成功の応答は、求めた形（存在確認は JSON、マニフェストはその型かダイジェストを示すもの）の場合だけ受け入れる（同じホストの別のページを答えと扱わないため）
       source: 2026-12-24 Issue 48 L3 のレビューでの追加。追う範囲は 2026-12-25 の所有者の回答
       decided_at: 2026-12-24
     verification:
@@ -475,14 +475,10 @@ requirements:
       - kind: server-test
         ref: tests/cache.rs::a_redirect_loop_ends
       - kind: server-test
-        ref: tests/cache.rs::another_port_is_followed_without_credentials
-      - kind: server-test
-        ref: tests/cache.rs::a_failure_without_the_withheld_credentials_is_not_an_answer
+        ref: tests/cache.rs::another_port_is_not_followed
       - kind: server-test
         ref: tests/cache.rs::a_followed_redirect_to_another_page_is_not_success
       - kind: server-test
         ref: tests/cache.rs::an_auth_check_answered_after_a_redirect_is_not_remembered_as_anonymous
       - kind: test
-        ref: src/registry_auth.rs::redirects_are_allowed_only_within_the_same_host
-      - kind: test
-        ref: src/registry_auth.rs::basic_credentials_are_not_sent_to_another_port
+        ref: src/registry_auth.rs::redirects_are_allowed_only_to_the_same_destination
