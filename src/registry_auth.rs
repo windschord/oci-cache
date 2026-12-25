@@ -42,9 +42,8 @@ pub fn parse_bearer_challenge(header_value: &str) -> Option<BearerChallenge> {
 
 /// `realm` が、この上流について信頼してよいトークン発行元かを判定する。
 ///
-/// `upstream.token_host` が明示されていればそのホストと一致するかを見て（ポートは
-/// 問わない。運用者が明示的に指定した発行元なので、標準ポートを使う前提で足りる）、
-/// スキームは `base_url` と一致させる。明示が無ければ `base_url` と同じ宛先
+/// `upstream.token_host` が明示されていれば、そのホストの、スキームの既定のポートに
+/// 限定する。スキームは `base_url` と一致させる。明示が無ければ `base_url` と同じ宛先
 /// （ホスト・スキーム・ポート）に限定する。ポートまで見ないと、例えば同一ホスト上の
 /// 別ポートで動く別サービスへ誘導される攻撃を防げない。どちらも、HTTP の既定の
 /// ポートから HTTPS の既定のポートへの移行は、リダイレクト（REQ-0108）と同じく
@@ -60,6 +59,8 @@ pub fn realm_is_trusted(upstream: &Upstream, realm: &str) -> bool {
     match &upstream.token_host {
         Some(token_host) => {
             (realm_url.scheme() == base.scheme() || is_default_port_upgrade(&base, &realm_url))
+                // `port` は既定のポートなら `None`。
+                && realm_url.port().is_none()
                 && realm_url.host_str() == Some(token_host.as_str())
         }
         None => is_same_destination(&base, &realm_url),
@@ -450,6 +451,41 @@ mod tests {
         assert!(realm_is_trusted(&named, "https://auth.example/token"));
         assert!(!realm_is_trusted(&named, "https://auth.example:8443/token"));
         assert!(!realm_is_trusted(&named, "https://registry.example/token"));
+    }
+
+    /// `token_host` の発行元は、スキームの既定のポートに限る（REQ-0016）。
+    #[test]
+    fn the_token_host_is_trusted_only_on_the_default_port() {
+        for (base, realm, trusted) in [
+            ("https://r.example", "https://auth.example/token", true),
+            ("https://r.example", "https://auth.example:443/token", true),
+            (
+                "https://r.example",
+                "https://auth.example:8443/token",
+                false,
+            ),
+            ("https://r.example", "https://auth.example:80/token", false),
+            ("https://r.example", "http://auth.example/token", false),
+            ("https://r.example:5000", "https://auth.example/token", true),
+            (
+                "https://r.example:5000",
+                "https://auth.example:5000/token",
+                false,
+            ),
+            ("http://r.example", "http://auth.example/token", true),
+            ("http://r.example", "http://auth.example:80/token", true),
+            ("http://r.example", "http://auth.example:8080/token", false),
+            ("http://r.example", "https://auth.example:443/token", true),
+            ("http://r.example", "https://auth.example:8443/token", false),
+            ("http://r.example:5000", "https://auth.example/token", false),
+        ] {
+            let upstream = Upstream::new("r", base).with_token_host("auth.example");
+            assert_eq!(
+                realm_is_trusted(&upstream, realm),
+                trusted,
+                "{base} {realm}"
+            );
+        }
     }
 
     /// `uses_https` は `base_url` と `realm` の両方が `https` の場合のみ
