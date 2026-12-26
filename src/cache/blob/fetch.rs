@@ -23,7 +23,7 @@ const AGENT: &str = concat!("oci-cache/", env!("CARGO_PKG_VERSION"));
 /// 送る。一度離れた後は、どこへの要求にも送らない。
 ///
 /// 本文に全体の期限は無い（大きな層を遅い回線でも受け取れるように）。最初の応答より
-/// 後は、本文の受け取りが始まるまで、合わせて `hop_budget` で打ち切る。
+/// 後は、転送先の応答が始まるまで、合わせて `hop_budget` で打ち切る。
 pub(super) async fn open(
     client: &reqwest::Client,
     url: &str,
@@ -655,7 +655,7 @@ mod tests {
         assert_eq!(body, CONTENT);
     }
 
-    /// REQ-0109: 最初の応答より後は、本文の受け取りが始まるまで、合わせて上限で
+    /// REQ-0109: 最初の応答より後は、転送先の応答が始まるまで、合わせて上限で
     /// 打ち切る。
     #[tokio::test]
     async fn slow_hops_are_cut_off() {
