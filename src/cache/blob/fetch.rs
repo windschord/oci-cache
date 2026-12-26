@@ -1,6 +1,7 @@
 //! blob の取得（REQ-0109）。
 //!
-//! 認証情報は、設定した取得元にだけ送る。レジストリは blob を別のホスト（配信網や
+//! blob の本体を取得する要求では、認証情報とトークンを、設定した取得元にだけ送る。
+//! レジストリは blob を別のホスト（配信網や
 //! オブジェクトストレージ）から配ることがあるので、リダイレクトはここで 1 段ずつ追い、
 //! 段ごとに送るものを決める。転送先の URL は署名を含みうるので、書き換えず、誤りにも
 //! 含めない。
@@ -319,8 +320,8 @@ mod tests {
             .collect()
     }
 
-    /// REQ-0109: 認証情報は取得元の宛先にだけ送る。一度離れた後は、どこへの要求にも
-    /// 送らない。
+    /// REQ-0109: blob の本体を取得する要求では、認証情報を取得元の宛先にだけ送る。
+    /// 一度離れた後は、その取得のどの要求にも送らない。
     #[tokio::test]
     async fn authorization_goes_only_to_the_configured_upstream() {
         for (foreign_host, credentials) in [
@@ -787,5 +788,32 @@ mod tests {
 
         let error = opened.err().unwrap();
         assert!(chain(&error).contains("時間の上限"), "{}", chain(&error));
+    }
+
+    /// 接続先の URL が `/` で終わっていても、blob のパスは重ならない。
+    #[tokio::test]
+    async fn a_trailing_slash_of_the_base_url_is_not_doubled() {
+        let origin = MockServer::start().await;
+        // 認証の確認と所在の確認は、設定した URL のまま問い合わせる。
+        for at in ["//v2/", "//v2/library/app/tags/list"] {
+            mount(&origin, "GET", at, ResponseTemplate::new(200)).await;
+        }
+        mount(&origin, "GET", &blob(), found()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let base = format!("{}/", origin.uri());
+        let config = RoutingConfig {
+            upstreams: vec![Upstream::new("docker.io", base)],
+            probe_timeout: Duration::from_secs(2),
+            ..Default::default()
+        };
+        let app = build_router_shared(Arc::new(AppState::new(config, dir.path())));
+
+        let request = axum::http::Request::builder().uri(blob());
+        let response = app
+            .oneshot(request.body(axum::body::Body::empty()).unwrap())
+            .await
+            .unwrap();
+
+        assert_eq!(response.status().as_u16(), 200);
     }
 }

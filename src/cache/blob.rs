@@ -970,7 +970,8 @@ impl BlobOpener for OciBlobSource {
             RegistryAuth::Bearer(token) => Some(token.as_str()),
             _ => None,
         };
-        let url = format!("{}/v2/{repository}/{object_path}", upstream.base_url);
+        let base_url = upstream.base_url.trim_end_matches('/');
+        let url = format!("{base_url}/v2/{repository}/{object_path}");
         fetch::open(
             &self.probe_client,
             &url,
