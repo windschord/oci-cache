@@ -458,7 +458,7 @@ requirements:
     terms: [上流レジストリ, blob, マニフェスト]
     tags: [cache, routing, security]
     rationale:
-      why: 接続と認証情報の送り先と、認可や内容の答えを受け取る先は、運用者が設定した取得元に限るべきである。同じホスト名・スキーム・ポートの中の転送は相手が変わらないので、拒むとパスを正規化するレジストリが使えなくなるだけである。別のポートは別の者が運用する別のサービスでありうるので追わない。サブドメインも、誰が運用するかを仮定できないので別のホストとする。HTTP の既定のポートから HTTPS の既定のポートへの転送は、同じ相手への通信を保護する側の移行なので追う。逆向きは認証情報を平文にさらすので、途中で HTTPS になった後は HTTP へ戻らない。トークン発行元の判定も同じ移行を認める（転送は追うのに発行元を拒むと、そのレジストリから取得できないため）。上流が HTTP の場合は、認証情報を使わない（REQ-0016）。blob を対象外とするのは、レジストリが別のホストから配り、内容はダイジェストで確かめられるため。トークンの取得のリダイレクトを追わなかった場合は、認可を確かめられないので、保存済みの内容があっても返さない（REQ-0014 の例外）。待ち時間が積み上がらないように、追うのは 5 段まで、追う場合に最初の応答より後にかける時間は本文の読み取りまで合わせて 30 秒までとする。問い合わせに指定した期限は、追う全ての段を合わせた期限とする。段の間で時間が尽きた場合は、上流の答えを得られていないので、3xx の応答（拒否と読まれる）ではなく通信の失敗とする。追った先の成功の応答は、求めた形（存在確認は JSON、マニフェストはその型かダイジェストを示すもの）の場合だけ受け入れる（同じホストの別のページを答えと扱わないため）。匿名で読めることの確認がリダイレクトを経た場合は、確かめたのが取得する場所そのものとは言えないので、運用者の認証情報を使わない（REQ-0013）。認証情報での取得がリダイレクトされた場合も、追わずに匿名で取り直す。この匿名の取り直しは、直接応答が返る場合も含めて、追う段と本文の読み取りまでを 30 秒までとする
+      why: 接続と認証情報の送り先と、認可や内容の答えを受け取る先は、運用者が設定した取得元に限るべきである。同じホスト名・スキーム・ポートの中の転送は相手が変わらないので、拒むとパスを正規化するレジストリが使えなくなるだけである。別のポートは別の者が運用する別のサービスでありうるので追わない。サブドメインも、誰が運用するかを仮定できないので別のホストとする。HTTP の既定のポートから HTTPS の既定のポートへの転送は、同じ相手への通信を保護する側の移行なので追う。逆向きは認証情報を平文にさらすので、途中で HTTPS になった後は HTTP へ戻らない。トークン発行元の判定も同じ移行を認める（転送は追うのに発行元を拒むと、そのレジストリから取得できないため）。上流が HTTP の場合は、認証情報を使わない（REQ-0016）。信頼するトークン発行元のホストを別に定めた上流でも、発行元はスキームの既定のポートに限る（ホスト名が同じでも、別のポートは別のサービスでありうるため）。blob を対象外とするのは、レジストリが別のホストから配り、内容はダイジェストで確かめられるため。トークンの取得のリダイレクトを追わなかった場合は、認可を確かめられないので、保存済みの内容があっても返さない（REQ-0014 の例外）。待ち時間が積み上がらないように、追うのは 5 段まで、追う場合に最初の応答より後にかける時間は本文の読み取りまで合わせて 30 秒までとする。問い合わせに指定した期限は、追う全ての段を合わせた期限とする。段の間で時間が尽きた場合は、上流の答えを得られていないので、3xx の応答（拒否と読まれる）ではなく通信の失敗とする。追った先の成功の応答は、求めた形（存在確認は JSON、マニフェストはその型かダイジェストを示すもの）の場合だけ受け入れる（同じホストの別のページを答えと扱わないため）。匿名で読めることの確認がリダイレクトを経た場合は、確かめたのが取得する場所そのものとは言えないので、運用者の認証情報を使わない（REQ-0013）。認証情報での取得がリダイレクトされた場合も、追わずに匿名で取り直す。この匿名の取り直しは、直接応答が返る場合も含めて、追う段と本文の読み取りまでを 30 秒までとする
       source: 2026-12-24 Issue 48 L3 のレビューでの追加。追う範囲は 2026-12-25 の所有者の回答
       decided_at: 2026-12-24
     verification:
@@ -490,6 +490,8 @@ requirements:
         ref: src/registry_auth.rs::redirects_are_allowed_only_to_the_same_destination
       - kind: test
         ref: src/registry_auth.rs::a_realm_may_step_from_http_to_https_on_the_default_ports
+      - kind: test
+        ref: src/registry_auth.rs::the_token_host_is_trusted_only_on_the_default_port
       - kind: server-test
         ref: src/cache/blob.rs::credentials_are_used_when_nothing_is_redirected
       - kind: server-test
@@ -508,3 +510,53 @@ requirements:
         ref: src/cache/blob.rs::a_check_that_runs_out_of_time_is_not_a_refusal
       - kind: test
         ref: src/cache/blob.rs::the_anonymous_repeat_is_bounded_when_answered_directly
+
+  - id: REQ-0109
+    title: blob の本体の取得では認証情報を設定した取得元にだけ送る
+    statement: システムは、blob の本体を取得する要求において、認証情報とトークンを、運用者が設定した取得元（スキーム・ホスト名・ポート）にだけ送らなければならない。別の宛先への転送は HTTPS から HTTP へ移らない範囲で追い、一度別の宛先へ移った後は、その取得のどの要求にも認証情報とトークンを付けてはならない
+    type: constraint
+    status: active
+    priority: must
+    stories: [US-007]
+    depends_on: [REQ-0013, REQ-0051]
+    terms: [上流レジストリ, blob]
+    tags: [cache, security]
+    rationale:
+      why: 認証情報とトークンは、運用者が設定した取得元との間のものであり、他の宛先が受け取る理由が無い。一方、レジストリは blob を配信網やオブジェクトストレージから署名付きの URL で配るので、別の宛先への転送は追う必要があり、URL は書き換えない。署名を含みうるので、誤りや記録にも含めない。一度離れた後の行き先は取得元以外が決めているので、認証情報を付けない。追うのは他の問い合わせと同じ 5 段まで、最初の応答より後に、転送先の応答が始まるまで、合わせて 30 秒までとし、本文には全体の期限を設けない（大きな層を遅い回線でも受け取れるように）。接続と読み取りの停止の期限は REQ-0090 のとおりとし、転送先の応答が始まった後は、本文の最初の受け取りを待つ間も読み取りの停止の期限を掛ける。トークンを得るために信頼するトークン発行元へ認証情報を送ることは、REQ-0016 と REQ-0108 が定める
+      source: 2026-12-25 所有者の承認
+      decided_at: 2026-12-25
+    verification:
+      - kind: server-test
+        ref: src/cache/blob/fetch.rs::authorization_goes_only_to_the_configured_upstream
+      - kind: server-test
+        ref: src/cache/blob/fetch.rs::authorization_stays_off_once_it_has_left
+      - kind: server-test
+        ref: src/cache/blob/fetch.rs::userinfo_of_a_redirect_target_is_not_sent
+      - kind: server-test
+        ref: src/cache/blob/fetch.rs::the_signed_query_is_forwarded_unchanged
+      - kind: server-test
+        ref: src/cache/blob/fetch.rs::a_redirect_loop_stops_at_the_limit
+      - kind: server-test
+        ref: src/cache/blob/fetch.rs::a_target_of_another_scheme_is_a_failure
+      - kind: server-test
+        ref: src/cache/blob/fetch.rs::failures_after_a_redirect_keep_their_meaning_without_the_url
+      - kind: test
+        ref: src/cache/blob/fetch.rs::an_unreachable_target_is_not_named_with_its_url
+      - kind: server-test
+        ref: src/cache/blob/fetch.rs::content_from_a_redirect_target_is_verified
+      - kind: server-test
+        ref: src/cache/blob/fetch.rs::a_range_request_is_served_through_a_redirect
+      - kind: test
+        ref: src/cache/blob/fetch.rs::a_slow_body_is_not_cut_off_by_the_hop_limit
+      - kind: test
+        ref: src/cache/blob/fetch.rs::slow_hops_are_cut_off
+      - kind: test
+        ref: src/cache/blob/fetch.rs::redirect_targets_never_step_down
+      - kind: server-test
+        ref: src/cache/blob/fetch.rs::every_redirect_status_is_followed
+      - kind: server-test
+        ref: src/cache/blob/fetch.rs::every_fetch_names_this_system
+      - kind: test
+        ref: src/cache/blob/fetch.rs::a_failure_in_the_body_does_not_name_the_url
+      - kind: test
+        ref: src/cache/blob/fetch.rs::a_silent_target_is_cut_off

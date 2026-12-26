@@ -1032,15 +1032,15 @@ fn upstream_error_status(err: &BlobFetchError) -> StatusCode {
         // 対象の不在（404）を検出した場合も、恒久的な上流障害を示す 502
         // ではなく、上と同じ理由で 404 を返す（セキュリティレビュー2回目
         // の指摘: このチェックを導入する前は `pull_manifest_raw` /
-        // `pull_blob_stream` 自体が 404 を返す経路しか無かった）。
+        // blob の取得自体が 404 を返す経路しか無かった）。
         BlobFetchError::AnonymousAccessNotFound { .. } => StatusCode::NOT_FOUND,
         _ => StatusCode::BAD_GATEWAY,
     }
 }
 
-/// `oci-client` は blob とマニフェストで上流の 404 を異なる形に包む。
+/// 上流の 404 は、blob とマニフェストで異なる形の誤りになる。
 /// マニフェスト取得（`pull_manifest_raw`）は本文を OCI のエラー封筒として
-/// 解釈するため `RegistryError` になるが、blob 取得（`pull_blob_stream`）は
+/// 解釈するため `RegistryError` になるが、blob 取得は
 /// `reqwest::Response::error_for_status` を経由するため本文を解釈せず
 /// `RequestError` になる。両方を見なければ blob の 404 を取り落とす。
 fn is_upstream_not_found(err: &OciDistributionError) -> bool {
