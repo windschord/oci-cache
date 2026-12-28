@@ -14,7 +14,8 @@ use oci_cache::config::Config;
 use oci_cache::routing::{RoutingConfig, Upstream};
 use oci_cache::server::admin_guard::Cidr;
 use oci_cache::server::{
-    build_admin_router, build_router, serve_tls_on, serve_with_limits, AppState, ListenerLimits,
+    build_admin_router, build_router, build_router_shared, serve_tls_on, serve_with_limits,
+    AppState, ListenerLimits,
 };
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWrite;
@@ -194,6 +195,88 @@ fn version_flag_prints_package_version() {
         String::from_utf8_lossy(&output.stdout).trim(),
         format!("oci-cache {}", env!("CARGO_PKG_VERSION"))
     );
+}
+
+/// 設定ファイルの内容・環境変数・表示に含まれるはずの文言。
+type LoadErrorCase = (
+    String,
+    &'static [(&'static str, &'static str)],
+    &'static str,
+);
+
+/// 設定の誤りの表示は、場所と項目と種類だけで、該当の行や値を含まない（トークンや
+/// パスワードでありうる）。
+#[test]
+fn config_load_errors_do_not_print_values() {
+    // 値には、どの表示にも現れないはずの印を含める
+    let auth = "[upstreams.\"docker.io\".auth]\nusername = \"u\"\n";
+    let cases: [LoadErrorCase; 8] = [
+        (
+            "[storage]\nfoo = 7777300000000000001\n".to_string(),
+            &[],
+            "項目 storage.foo: 知らない項目",
+        ),
+        (
+            "[admin]\ntoken = \"zqsecret0123456789\n".to_string(),
+            &[],
+            "line 2, column",
+        ),
+        (
+            "[admin]\ntoken = 7777300000000000001\n".to_string(),
+            &[],
+            "項目 admin.token: 型の誤り",
+        ),
+        (
+            format!("{auth}password = \"zqsecret0123456789\n"),
+            &[],
+            "line 3, column",
+        ),
+        (
+            format!("{auth}password = 7777300000000000001\n"),
+            &[],
+            "password: 型の誤り",
+        ),
+        (
+            "[upstreams.\"docker.io\"]\nauth = \"zqsecret0123456789\"\n".to_string(),
+            &[],
+            "auth: 型の誤り",
+        ),
+        (
+            String::new(),
+            &[("OCI_CACHE_ADMIN__TOKEN", "7777300000000000001")],
+            "項目 admin.token: 型の誤り",
+        ),
+        (
+            String::new(),
+            &[(
+                "OCI_CACHE_UPSTREAMS",
+                "{ghcr={auth={username=\"u\",password=7777300000000000001}}}",
+            )],
+            "password: 型の誤り",
+        ),
+    ];
+    for (body, envs, expected) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        std::fs::write(&config, &body).unwrap();
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_oci-cache"))
+            .arg("--config")
+            .arg(&config)
+            .envs(envs.iter().copied())
+            .current_dir(dir.path())
+            .output()
+            .expect("実行ファイルを起動できること");
+        let printed = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!output.status.success(), "{printed}");
+        assert!(printed.contains(expected), "{expected}: {printed}");
+        for secret in ["zqsecret", "77773"] {
+            assert!(!printed.contains(secret), "値が出ている: {printed}");
+        }
+    }
 }
 
 /// 短縮形 `-V` も `--version` と同じ表示になる（REQ-0053）。
@@ -1048,7 +1131,8 @@ async fn tls_h2_large_in_memory_response_read_slowly_is_delivered_in_full() {
         },
         &[b"h2"],
     );
-    let (conn_task, mut bodies) = h2_client_requesting_big(&fixture, "/mem", 1 << 20, 1).await;
+    // 窓を小さくして、本文を渡し終えた後の送信が、読む速さに待たされる状態を通す
+    let (conn_task, mut bodies) = h2_client_requesting_big(&fixture, "/mem", 1 << 16, 1).await;
     let mut body = bodies.pop().unwrap();
     let mut flow = body.flow_control().clone();
     let mut total = 0usize;
@@ -1265,6 +1349,16 @@ async fn start_executable(
     dir: &std::path::Path,
     body: impl Fn(u16, u16) -> String,
 ) -> (KillOnDrop, u16, u16) {
+    start_executable_logging(dir, body, None).await
+}
+
+/// `log` があれば、実行ファイルのログをそこへ書き出し、上流への通信は閉じた
+/// プロキシへ向ける（実在の上流へ問い合わせず、届かない状態にする）。
+async fn start_executable_logging(
+    dir: &std::path::Path,
+    body: impl Fn(u16, u16) -> String,
+    log: Option<&std::path::Path>,
+) -> (KillOnDrop, u16, u16) {
     let free_port = || {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.local_addr().unwrap().port()
@@ -1272,15 +1366,23 @@ async fn start_executable(
     for _ in 0..5 {
         let (client_port, admin_port) = (free_port(), free_port());
         let config = write_config(dir, &body(client_port, admin_port));
-        let mut child = KillOnDrop(
-            std::process::Command::new(env!("CARGO_BIN_EXE_oci-cache"))
-                .arg("--config")
-                .arg(&config)
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .unwrap(),
-        );
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_oci-cache"));
+        command
+            .arg("--config")
+            .arg(&config)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        if let Some(log) = log {
+            command
+                .stdout(std::fs::File::create(log).unwrap())
+                .env_remove("RUST_LOG")
+                .env_remove("NO_PROXY")
+                .env_remove("no_proxy");
+            for name in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
+                command.env(name, "http://127.0.0.1:1");
+            }
+        }
+        let mut child = KillOnDrop(command.spawn().unwrap());
         tokio::time::sleep(Duration::from_millis(500)).await;
         if child.0.try_wait().unwrap().is_none() {
             return (child, client_port, admin_port);
@@ -1391,4 +1493,305 @@ async fn executable_applies_configured_listener_limits() {
         request_on(&mut second, Duration::from_millis(700)).await,
         None
     );
+}
+
+/// REQ-0093: 実行ファイルは、導出を持たないリポジトリの拒否（この要求より前の版の
+/// 登録）について、配信を始める前にタグから辿れる内容の拒否を導出する。
+#[tokio::test]
+async fn startup_completes_repository_denials_registered_without_derived_digests() {
+    let server = MockServer::start().await;
+    let manifest = br#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"x","digest":"sha256:0000000000000000000000000000000000000000000000000000000000000000","size":0},"layers":[]}"#;
+    let digest = digest_of(manifest);
+    Mock::given(method("GET"))
+        .and(path("/v2/"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v2/library/nginx/manifests/1.27"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(manifest.to_vec()))
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    {
+        let config = RoutingConfig {
+            upstreams: vec![Upstream::new("docker.io", server.uri())],
+            probe_timeout: Duration::from_secs(5),
+            ..Default::default()
+        };
+        let state = Arc::new(AppState::new(config, &data));
+        let response = tower::ServiceExt::oneshot(
+            build_router_shared(state.clone()),
+            axum::http::Request::get("/v2/library/nginx/manifests/1.27?ns=docker.io")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        state.flush_pending().await.unwrap();
+    }
+    oci_cache::storage::DenyIndex::open(data.join("denylist.redb"))
+        .unwrap()
+        .add(
+            oci_cache::storage::DenyKind::Repository,
+            "library/nginx",
+            "以前の登録",
+        )
+        .unwrap();
+
+    let (_child, _, admin_port) = start_executable(dir.path(), |client, admin| {
+        format!(
+            "[server]\nlisten = \"127.0.0.1:{client}\"\n\
+             [storage]\npath = \"{}\"\n\
+             [admin]\nlisten = \"127.0.0.1:{admin}\"\n\
+             token = \"0123456789abcdef0123456789abcdef\"\n",
+            data.display()
+        )
+    })
+    .await;
+    let mut stream = connect_to(admin_port).await;
+    stream
+        .write_all(
+            b"GET /admin/api/denylist HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
+              Authorization: Bearer 0123456789abcdef0123456789abcdef\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut response))
+        .await
+        .expect("一覧の応答が返らなかった")
+        .unwrap();
+    let response = String::from_utf8_lossy(&response);
+    assert!(response.contains(&digest), "{response}");
+}
+
+/// REQ-0098 / REQ-0099 / REQ-0100: 壊れたタグの記録と壊れたマニフェストがある保存
+/// 領域でも、実行ファイルは上流に届かないまま起動して待ち受け、記録を作り直し、
+/// 壊れた内容を捨て、壊れていたことと修復の経過をログに出す。
+#[tokio::test]
+async fn executable_repairs_broken_storage_and_logs_it_while_upstream_is_down() {
+    let server = MockServer::start().await;
+    let manifest = |config: char| {
+        format!(
+            r#"{{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{{"mediaType":"x","digest":"sha256:{}","size":0}},"layers":[]}}"#,
+            config.to_string().repeat(64)
+        )
+        .into_bytes()
+    };
+    let (intact, damaged) = (manifest('1'), manifest('2'));
+    Mock::given(method("GET"))
+        .and(path("/v2/"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    for (tag, body) in [("intact", &intact), ("damaged", &damaged)] {
+        Mock::given(method("GET"))
+            .and(path(format!("/v2/library/nginx/manifests/{tag}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(body.clone()))
+            .mount(&server)
+            .await;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    {
+        let config = RoutingConfig {
+            upstreams: vec![Upstream::new("docker.io", server.uri())],
+            probe_timeout: Duration::from_secs(5),
+            ..Default::default()
+        };
+        let state = Arc::new(AppState::new(config, &data));
+        for tag in ["intact", "damaged"] {
+            let response = tower::ServiceExt::oneshot(
+                build_router_shared(state.clone()),
+                axum::http::Request::get(format!("/v2/library/nginx/manifests/{tag}?ns=docker.io"))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status(), axum::http::StatusCode::OK);
+        }
+        state.flush_pending().await.unwrap();
+    }
+    let digest = digest_of(&damaged);
+    let file = data
+        .join("blobs/sha256")
+        .join(digest.strip_prefix("sha256:").unwrap());
+    std::fs::write(&file, b"damaged").unwrap();
+    // 上流の接続先が実行ファイルと違うので、再検証状態は起動時に破棄される。壊す索引は、
+    // タグを持たない上流のものにして、docker.io の記録から壊れた内容を見つけさせる。
+    std::fs::create_dir_all(data.join("upstreams/ghcr.io")).unwrap();
+    std::fs::write(data.join("upstreams/ghcr.io/index.json"), b"").unwrap();
+
+    let log = dir.path().join("log");
+    let (_child, client_port, _) = start_executable_logging(
+        dir.path(),
+        |client, admin| {
+            format!(
+                "[server]\nlisten = \"127.0.0.1:{client}\"\n\
+                 [storage]\npath = \"{}\"\n\
+                 [admin]\nlisten = \"127.0.0.1:{admin}\"\n\
+                 token = \"0123456789abcdef0123456789abcdef\"\n",
+                data.display()
+            )
+        },
+        Some(&log),
+    )
+    .await;
+
+    // 保存済みの内容は、起動の直後から返る。
+    let mut stream = connect_to(client_port).await;
+    let request = format!(
+        "GET /v2/library/nginx/manifests/{}?ns=docker.io HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        digest_of(&intact)
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut response))
+        .await
+        .expect("応答が返らなかった")
+        .unwrap();
+    assert!(response.starts_with(b"HTTP/1.1 200"));
+
+    let expected = [
+        "タグの記録が壊れています",
+        "タグの記録を作り直して修復しました",
+        "壊れた保存内容を捨てました",
+        "保存内容を取り直せませんでした",
+    ];
+    let mut text = String::new();
+    for _ in 0..600 {
+        text = std::fs::read_to_string(&log).unwrap();
+        if expected.iter().all(|line| text.contains(line)) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    for line in expected {
+        assert!(text.contains(line), "{line} がログに無い:\n{text}");
+    }
+    assert!(data.join("upstreams/ghcr.io/index.json.broken").exists());
+    assert!(!file.exists(), "壊れた内容が残っている");
+}
+
+// ---------------------------------------------------------------------------
+// Issue 48（情報）: 保存先の権限と、秘密を含む設定ファイルの権限
+// ---------------------------------------------------------------------------
+
+/// このプログラムが作る保存先は、所有者だけが読める（0700）。既にあるディレクトリ
+/// （コンテナのボリュームなど）の権限は変えない。
+#[cfg(unix)]
+#[tokio::test]
+async fn created_storage_directory_is_private_and_existing_one_is_left_alone() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode =
+        |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let dir = tempfile::tempdir().unwrap();
+
+    let created = dir.path().join("parent").join("data");
+    AppState::try_new(RoutingConfig::default(), &created).unwrap();
+    assert_eq!(mode(&created), 0o700);
+
+    let existing = dir.path().join("volume");
+    std::fs::create_dir(&existing).unwrap();
+    std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o755)).unwrap();
+    AppState::try_new(RoutingConfig::default(), &existing).unwrap();
+    assert_eq!(mode(&existing), 0o755);
+}
+
+/// 秘密（管理用トークン・上流の認証情報）を書いた設定ファイルを、他の利用者が
+/// 読める時だけ知らせる。
+#[cfg(unix)]
+#[test]
+fn config_with_secrets_readable_by_others_is_reported() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let exposed = |body: &str, mode: u32| {
+        let path = write_config(dir.path(), body);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        Config::load(&path).unwrap().secrets_exposed
+    };
+    let token = "[admin]\ntoken = \"0123456789abcdef\"\n";
+    let auth = "[upstreams.\"docker.io\".auth]\nusername = \"u\"\npassword = \"p\"\n";
+
+    assert!(exposed(token, 0o644));
+    assert!(exposed(auth, 0o604));
+    assert!(!exposed(token, 0o640));
+    assert!(!exposed("[cache]\n", 0o644));
+
+    // TLS の秘密鍵も同じ基準で知らせる（証明書は公開の情報なので見ない）
+    let key = dir.path().join("key.pem");
+    let body = format!(
+        "[server]\ntls_cert = \"cert.pem\"\ntls_key = \"{}\"\n",
+        key.display()
+    );
+    std::fs::write(&key, "key").unwrap();
+    for (mode, expected) in [(0o644, true), (0o640, false)] {
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(mode)).unwrap();
+        let config = Config::load(&write_config(dir.path(), &body)).unwrap();
+        assert_eq!(config.tls_key_exposed, expected, "{mode:o}");
+    }
+}
+
+/// ファイルだけでは解釈できず、環境変数で直したり補ったりして読める設定でも、ファイルの
+/// 秘密を他の利用者が読めることを知らせる。
+#[test]
+#[cfg(unix)]
+fn exposed_secrets_are_reported_when_the_environment_completes_the_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let cases: [(&str, &str, &str); 3] = [
+        // トークンの型の誤りを、環境変数が直す
+        (
+            "[server]\nlisten = \"127.0.0.1:0\"\n[admin]\nlisten = \"127.0.0.1:0\"\ntoken = 7777300000000000001\n",
+            "OCI_CACHE_ADMIN__TOKEN",
+            "zqsecret-0123456789",
+        ),
+        // 認証情報に足りない項目を、環境変数が補う
+        (
+            "[server]\nlisten = \"127.0.0.1:0\"\n[upstreams.\"ghcr.io\".auth]\nusername = \"zqsecret-user\"\n",
+            "OCI_CACHE_UPSTREAMS",
+            "{\"ghcr.io\"={auth={password=\"zqsecret-password\"}}}",
+        ),
+        // 秘密でない項目の型の誤りを、環境変数が直す
+        (
+            "[server]\nlisten = \"127.0.0.1:0\"\nmax_connections = \"many\"\n[admin]\nlisten = \"127.0.0.1:0\"\ntoken = \"zqsecret-0123456789\"\n",
+            "OCI_CACHE_SERVER__MAX_CONNECTIONS",
+            "10",
+        ),
+    ];
+    for (body, name, value) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let config = write_config(dir.path(), body);
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let log = dir.path().join("log");
+        let mut child = KillOnDrop(
+            std::process::Command::new(env!("CARGO_BIN_EXE_oci-cache"))
+                .arg("--config")
+                .arg(&config)
+                .current_dir(dir.path())
+                .env(name, value)
+                .env_remove("RUST_LOG")
+                .stdout(std::fs::File::create(&log).unwrap())
+                .stderr(std::fs::File::options().append(true).open(&log).unwrap())
+                .spawn()
+                .unwrap(),
+        );
+        let warning = "トークンや認証情報を含む設定ファイルを、他の利用者も読めます";
+        let mut printed = String::new();
+        for _ in 0..200 {
+            printed = std::fs::read_to_string(&log).unwrap();
+            if printed.contains(warning) || child.0.try_wait().unwrap().is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(printed.contains(warning), "{name}: {printed}");
+        assert!(!printed.contains("zqsecret"), "値が出ている: {printed}");
+        assert!(!printed.contains("77773"), "値が出ている: {printed}");
+    }
 }

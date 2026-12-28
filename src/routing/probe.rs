@@ -51,11 +51,9 @@ impl HttpUpstreamProbe {
     /// 存在確認全体の待ち時間（REQ-0057 / REQ-0059 の `probe_timeout`）は
     /// 呼び出し側が別に課すため、ここの期限はそれより長い通信の停滞を防ぐ備え。
     pub fn with_timeouts(timeouts: registry_auth::UpstreamTimeouts) -> Self {
-        let client = reqwest::Client::builder()
-            .connect_timeout(timeouts.connect)
-            .read_timeout(timeouts.read)
-            .build()
-            .expect("reqwest クライアントの構築に失敗しました");
+        // リダイレクトは同じ宛先の間だけ追う（REQ-0108）。追わなかった 3xx は
+        // `Denied` になる。
+        let client = registry_auth::new_token_client_with(Some(timeouts));
         Self::with_client(client, Some(timeouts))
     }
 
@@ -85,8 +83,8 @@ impl HttpUpstreamProbe {
         else {
             return ProbeOutcome::Unreachable;
         };
-        match self.client.get(url).bearer_auth(token).send().await {
-            Ok(response) => outcome_from_status(response.status()),
+        match registry_auth::send_following(self.client.get(url).bearer_auth(token)).await {
+            Ok((response, followed)) => outcome_from_response(&response, followed),
             Err(_) => ProbeOutcome::Unreachable,
         }
     }
@@ -95,8 +93,9 @@ impl HttpUpstreamProbe {
 impl UpstreamProbe for HttpUpstreamProbe {
     async fn probe(&self, upstream: &Upstream, repository: &str) -> ProbeOutcome {
         let url = format!("{}/v2/{repository}/tags/list", upstream.base_url);
-        let response = match self.client.get(&url).send().await {
-            Ok(response) => response,
+        let (response, followed) = match registry_auth::send_following(self.client.get(&url)).await
+        {
+            Ok(answer) => answer,
             Err(_) => return ProbeOutcome::Unreachable,
         };
 
@@ -116,8 +115,22 @@ impl UpstreamProbe for HttpUpstreamProbe {
             };
         }
 
-        outcome_from_status(response.status())
+        outcome_from_response(&response, followed)
     }
+}
+
+/// リダイレクトを追った先の 2xx は、JSON の応答だけをタグの一覧と見なす（同じ
+/// ホストのログイン画面などを「ある」と扱わない）。
+fn outcome_from_response(response: &reqwest::Response, followed: bool) -> ProbeOutcome {
+    let is_json = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.contains("json"));
+    if followed && response.status().is_success() && !is_json {
+        return ProbeOutcome::Denied;
+    }
+    outcome_from_status(response.status())
 }
 
 fn outcome_from_status(status: reqwest::StatusCode) -> ProbeOutcome {

@@ -404,6 +404,10 @@ struct IoProgress {
     written: AtomicU64,
     /// 書き込みが `Pending` で、書き出せていないデータが残っている間は `true`。
     blocked: AtomicBool,
+    /// ソケットを閉じ始めたら `true`。接続より後に終わる要求（h2 のストリーム）が、
+    /// 閉じた記述子へ問い合わせないようにする。問い合わせる間は錠を持つので、
+    /// 閉じる処理と重ならない。
+    closed: Mutex<bool>,
 }
 
 /// 1 つの接続の、処理中の要求の数とアイドルの開始時刻（REQ-0089）、および
@@ -642,7 +646,8 @@ impl Drop for ActiveRequest {
             if inner.active == 0 {
                 inner.idle_since = Instant::now();
                 inner.idle_mark = self.0.io.written.load(Ordering::Relaxed);
-                inner.idle_acked = (self.0.probe)();
+                let closed = self.0.io.closed.lock().unwrap_or_else(|e| e.into_inner());
+                inner.idle_acked = if *closed { None } else { (self.0.probe)() };
             }
         }
         self.0.changed.notify_one();
@@ -838,6 +843,13 @@ impl<T> StallIo<T> {
                 ready
             }
         }
+    }
+}
+
+impl<T> Drop for StallIo<T> {
+    fn drop(&mut self) {
+        // この後に `inner`（ソケット）が閉じる。
+        *self.io.closed.lock().unwrap_or_else(|e| e.into_inner()) = true;
     }
 }
 
@@ -1079,6 +1091,37 @@ where
 mod tests {
     use super::*;
     use std::io::ErrorKind;
+
+    /// 接続を閉じた後に終わった要求（h2 のストリーム）は、閉じた記述子へ
+    /// 確認応答の量を問い合わせない（番号が別の接続に使い回されうるため）。
+    #[tokio::test]
+    async fn request_ending_after_the_connection_does_not_probe_the_socket() {
+        let calls = Arc::new(AtomicU64::new(0));
+        let counted = Arc::clone(&calls);
+        let state = ConnState::with_probe(
+            Instant::now(),
+            Box::new(move || {
+                counted.fetch_add(1, Ordering::Relaxed);
+                None
+            }),
+        );
+        let (stream, _peer) = tokio::io::duplex(64);
+        let io = StallIo::new(
+            stream,
+            Duration::from_secs(1),
+            SockId::default(),
+            Arc::clone(&state.io),
+        );
+        let open = state.begin();
+        drop(open);
+        assert_eq!(calls.load(Ordering::Relaxed), 1, "接続中は問い合わせる");
+
+        let late = state.begin();
+        drop(io);
+        drop(late);
+
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
 
     fn ip(text: &str) -> IpAddr {
         text.parse().unwrap()
