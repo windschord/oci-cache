@@ -109,6 +109,10 @@ requirements:
         ref: src/cache/blob.rs::credentials_are_not_used_after_a_redirected_check
       - kind: server-test
         ref: src/cache/blob.rs::a_redirected_fetch_with_credentials_is_repeated_anonymously
+      - kind: server-test
+        ref: tests/cache.rs::refused_head_decides_the_response_when_get_does_not_succeed
+      - kind: server-test
+        ref: tests/cache.rs::refused_head_decides_concurrent_requests_and_requests_after_restart
 
   - id: REQ-0014
     title: 上流障害時の保持内容による応答
@@ -146,6 +150,12 @@ requirements:
         ref: tests/cache.rs::anonymous_check_status_decides_whether_stored_content_is_served
       - kind: server-test
         ref: tests/cache.rs::version_check_status_after_restart_decides_whether_stored_content_is_served
+      - kind: server-test
+        ref: tests/cache.rs::refused_head_decides_the_response_when_get_does_not_succeed
+      - kind: server-test
+        ref: tests/cache.rs::refused_head_decides_concurrent_requests_and_requests_after_restart
+      - kind: server-test
+        ref: tests/cache.rs::other_head_failures_leave_stale_to_the_get_result
 
   - id: REQ-0015
     title: タグ参照マニフェストの既定有効期間

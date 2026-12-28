@@ -547,12 +547,10 @@ impl OciBlobSource {
     /// pull の回数制限に数えないため、`GET` の前にこれで済ませられれば回数制限を
     /// 消費しない。
     ///
-    /// 成功してダイジェストが得られた時だけ `Some` を返す。拒否（401/403）・不存在・
-    /// `HEAD` 非対応（405 等）・ヘッダ欠落・通信失敗はすべて `None` にして、
-    /// 呼び出し側に `GET` で取り直させる。判断を `GET` の結果に一本化することで、
-    /// 認可拒否や stale 応答の扱い（非公開化を stale で迂回させない）を既存の
-    /// 取得処理から変えない。`auth` は `resolve_auth` が返したもの（匿名アクセスの
-    /// 確認を通過済み）。
+    /// ダイジェストが分からない場合、呼び出し側は `GET` で取り直す。401 / 403 / 404 は
+    /// [`HeadAnswer::Refused`] で区別し、`GET` が成功しない時の応答に使う。
+    /// `HEAD` 非対応の上流もありうるので、そのほかの失敗は [`HeadAnswer::Unknown`]。
+    /// `auth` は `resolve_auth` が返したもの（匿名アクセスの確認を通過済み）。
     pub(crate) async fn head_manifest_digest(
         &self,
         upstream: &Upstream,
@@ -560,27 +558,38 @@ impl OciBlobSource {
         tag: &str,
         auth: &ResolvedAuth,
         accept: &[&str],
-    ) -> Option<String> {
+    ) -> HeadAnswer {
         let url = format!("{}/v2/{repository}/manifests/{tag}", upstream.base_url);
         let request = self
             .probe_client
             .head(&url)
             .header(reqwest::header::ACCEPT, accept.join(","))
             .timeout(ANONYMOUS_ACCESS_PROBE_TIMEOUT);
-        let (response, _) = self.send_manifest(request, auth).await.ok()?;
-        if !response.status().is_success() {
-            return None;
+        let Ok((response, _)) = self.send_manifest(request, auth).await else {
+            return HeadAnswer::Unknown;
+        };
+        let status = response.status().as_u16();
+        if matches!(status, 401 | 403 | 404) {
+            return HeadAnswer::Refused(status);
         }
-        let digest = response
-            .headers()
-            .get("docker-content-digest")?
-            .to_str()
-            .ok()?
-            .trim();
+        if !response.status().is_success() {
+            return HeadAnswer::Unknown;
+        }
         // 保存済みのダイジェストと文字列で比べるだけだが、不正な値は一致しても
         // 意味が無いので形式を確かめる（`sha256:` + 64 桁の16進のみ受け入れる）。
-        let hex = digest.strip_prefix("sha256:")?;
-        (hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then(|| digest.to_string())
+        response
+            .headers()
+            .get("docker-content-digest")
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            .filter(|digest| {
+                digest.strip_prefix("sha256:").is_some_and(|hex| {
+                    hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                })
+            })
+            .map_or(HeadAnswer::Unknown, |digest| {
+                HeadAnswer::Digest(digest.to_string())
+            })
     }
 
     /// マニフェストを `GET` する（REQ-0087）。本文は読み進めながら大きさを数え、
@@ -895,6 +904,17 @@ fn decode_base64url(input: &str) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+/// タグ参照への `HEAD` の答え（[`OciBlobSource::head_manifest_digest`]）。
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum HeadAnswer {
+    /// 上流が示した現在のダイジェスト。
+    Digest(String),
+    /// 401 / 403 / 404。
+    Refused(u16),
+    /// どちらとも分からない。
+    Unknown,
 }
 
 /// `OciBlobSource::verify_anonymous_access` の結果。

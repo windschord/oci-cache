@@ -25,7 +25,7 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 use crate::routing::Upstream;
 use crate::storage::{AccessIndex, StoredTagState};
 
-use super::blob::{BlobCache, BlobFetchError, BlobSource, OciBlobSource};
+use super::blob::{BlobCache, BlobFetchError, BlobSource, HeadAnswer, OciBlobSource};
 
 /// マニフェストの取得で受け入れるメディアタイプの既定値。
 ///
@@ -249,22 +249,17 @@ impl OciManifestSource {
 
     /// タグ参照の現在のダイジェストを `HEAD` で問い合わせる（REQ-0011 の
     /// 再検証。Docker Hub は manifests への `HEAD` を pull の回数制限に数えない
-    /// ため、US-004 のために `GET` より先に使う）。ダイジェストが確認できた時
-    /// だけ `Ok(Some)`。`HEAD` 自体の拒否・不存在・非対応・ヘッダ欠落・通信失敗は
-    /// `Ok(None)` で、呼び出し側が `fetch_by_tag`（`GET`）で取り直す（`HEAD` を
-    /// 拒否する上流との互換）。
+    /// ため、US-004 のために `GET` より先に使う）。
     ///
-    /// ただし `resolve_auth` が返す失敗のうち、保存済みの内容を返せないもの
-    /// （[`allows_stale`]。認可の拒否や不存在）は `Err` で返す（REQ-0013）。捨てて
-    /// `GET` へ進むと、そこでの 2 回目の匿名確認が 429 等の一時障害になった時に
-    /// stale 応答へ回るため。一時障害などは `Ok(None)` にして `GET` の判定に任せる。
+    /// 匿名確認の認可の拒否や不存在など、保存済みの内容を返せない失敗
+    /// （[`allows_stale`]）は `Err` で返す（REQ-0013）。
     async fn head_digest_by_tag(
         &self,
         upstream: &Upstream,
         repository: &str,
         tag: &str,
         accepted_media_types: &[&str],
-    ) -> Result<Option<String>, BlobFetchError> {
+    ) -> Result<HeadAnswer, BlobFetchError> {
         let auth = match self
             .inner
             .resolve_auth(
@@ -277,7 +272,7 @@ impl OciManifestSource {
         {
             Ok(auth) => auth,
             Err(err) if !allows_stale(&err) => return Err(err),
-            Err(_) => return Ok(None),
+            Err(_) => return Ok(HeadAnswer::Unknown),
         };
         Ok(self
             .inner
@@ -843,6 +838,9 @@ impl ManifestCache {
         // 数えられない）。不一致・確認できない場合は下の `GET` で取り直す。
         // REQ-0017 の強制再取得は、利用者が内容そのものの取り直しを求める
         // 操作のため `HEAD` で済ませず、常に `GET` する。
+        // REQ-0013 / REQ-0014: `HEAD` が 401 / 403 / 404 の場合も `GET` を試みる。
+        // `GET` が成功しなければ、保存済みの内容は返さず、この状態コードで応答する。
+        let mut refused_by_head = None;
         if !force && use_head {
             let stored = self.tag_state.lock().unwrap().get(&key).cloned();
             if let Some(state) = stored {
@@ -855,7 +853,10 @@ impl ManifestCache {
                             .head_digest_by_tag(upstream, repository, tag, &fetch_types)
                             .await
                             .map_err(ManifestFetchError::Blob)?;
-                        if head.as_deref() == Some(state.digest.as_str()) {
+                        if let HeadAnswer::Refused(status) = head {
+                            refused_by_head = Some(status);
+                        }
+                        if head == HeadAnswer::Digest(state.digest.clone()) {
                             // `HEAD` の待ち中に強制再取得（REQ-0017）が新しい
                             // ダイジェストを保存していることがある。その時に
                             // `HEAD` 前に読んだ古いダイジェストで有効期間付きに
@@ -917,6 +918,9 @@ impl ManifestCache {
             // ではない。stale にしてよい失敗は [`allows_stale`] で決める。
             Err(err) if !allows_stale(&err) => Err(err.into()),
             Err(err) => {
+                if let Some(status) = refused_by_head {
+                    return Err(head_refusal(status, upstream, repository).into());
+                }
                 // REQ-0087 の `ManifestTooLarge`（上流が上限を超える本文を返した）も
                 // ここへ来る。超えた新しい内容は保存も中継もしない（受け取る前に打ち切る）
                 // が、以前に確かめて保存した内容は、新しい内容を受け取れなかった時の
@@ -1262,6 +1266,23 @@ fn allows_stale(err: &BlobFetchError) -> bool {
         _ => None,
     };
     !status.is_some_and(is_refusal_status)
+}
+
+/// `HEAD` の 401 / 403 / 404 を、応答を決める失敗にする。
+fn head_refusal(status: u16, upstream: &Upstream, repository: &str) -> BlobFetchError {
+    let upstream = upstream.id.clone();
+    let repository = repository.to_string();
+    if status == 404 {
+        BlobFetchError::AnonymousAccessNotFound {
+            upstream,
+            repository,
+        }
+    } else {
+        BlobFetchError::AuthenticationRequired {
+            upstream,
+            repository,
+        }
+    }
 }
 
 /// `err` が認証・認可の拒否（≒非公開化）を表すかを判定する。

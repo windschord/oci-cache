@@ -1521,6 +1521,21 @@ mod tests {
         assert_eq!(targets[&digest], ["a", "b", "c"].map(source));
     }
 
+    /// REQ-0099: 404 は、本文が `DENIED` を挙げていても「上流に無い」と数える。
+    #[test]
+    fn a_404_answer_counts_as_missing_even_with_a_denied_code() {
+        let err = BlobFetchError::Pull {
+            upstream: "docker.io".to_string(),
+            source: OciDistributionError::RegistryError {
+                code: 404,
+                envelope: serde_json::from_str(r#"{"errors":[{"code":"DENIED","message":"x"}]}"#)
+                    .unwrap(),
+                url: "http://upstream.example/v2/library/a/manifests/x".to_string(),
+            },
+        };
+        assert!(matches!(definite_answer(&err), Some(Answer::NotFound)));
+    }
+
     /// REQ-0100: 読めないタグの記録は、直った後にまた起きれば改めて知らせる。
     #[tokio::test]
     async fn a_record_that_becomes_unreadable_again_is_reported_again() {

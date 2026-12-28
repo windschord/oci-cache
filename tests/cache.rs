@@ -835,13 +835,11 @@ async fn stale_content_served_when_upstream_unreachable() {
 
     // 有効期間を過ぎさせたうえで、上流が応答しなくなった状況を再現する
     tokio::time::advance(ManifestCache::DEFAULT_TAG_TTL + Duration::from_secs(1)).await;
-    server.reset().await;
-    register_anonymous_v2(&server).await;
-    Mock::given(method("GET"))
-        .and(path(format!("/v2/{repository}/manifests/{tag}")))
-        .respond_with(ResponseTemplate::new(503))
-        .mount(&server)
-        .await;
+    // 同じ上流を、待ち受けの無い（接続が拒否される）アドレスに向ける
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed = format!("http://{}", listener.local_addr().unwrap());
+    drop(listener);
+    let upstream = Upstream::new("docker.io", closed);
 
     let second = cache.get(&upstream, repository, &reference).await.unwrap();
 
@@ -2594,6 +2592,152 @@ async fn version_check_status_after_restart_decides_whether_stored_content_is_se
     assert!(wrong.is_empty(), "期待と異なる応答:\n{}", wrong.join("\n"));
 }
 
+/// タグの再検証で `HEAD` に `head_status` を返し、`GET` は `get` を返す上流へ
+/// 切り替える。
+async fn switch_upstream_to_refused_head(
+    upstream: &MockServer,
+    head_status: u16,
+    get: ResponseTemplate,
+) {
+    switch_upstream_for_head_revalidation(upstream, ResponseTemplate::new(head_status), None).await;
+    Mock::given(method("GET"))
+        .and(path(format!("/v2/{SERVER_REPO}/manifests/latest")))
+        .respond_with(get)
+        .mount(upstream)
+        .await;
+}
+
+/// `HEAD` の状態コードに対応する、クライアントへの応答。
+fn status_for_refused_head(head_status: u16) -> axum::http::StatusCode {
+    match head_status {
+        404 => axum::http::StatusCode::NOT_FOUND,
+        _ => axum::http::StatusCode::BAD_GATEWAY,
+    }
+}
+
+/// REQ-0013 / REQ-0014: 再検証の `HEAD` が 401 / 403 / 404 で、続く `GET` が成功
+/// しない（429、5xx、時間切れ、本文を受け入れられない応答）時は、`HEAD` の状態コードで応答を決め、保存済みの
+/// 内容は返さない。クライアントの `GET` と `HEAD` で同じ。
+#[tokio::test]
+async fn refused_head_decides_the_response_when_get_does_not_succeed() {
+    let mut wrong = Vec::new();
+    for head_status in [401u16, 403, 404] {
+        let gets = [
+            ("429", ResponseTemplate::new(429)),
+            ("503", ResponseTemplate::new(503)),
+            (
+                "時間切れ",
+                ResponseTemplate::new(200).set_delay(Duration::from_secs(60)),
+            ),
+            (
+                "形式不正のダイジェスト",
+                ResponseTemplate::new(200)
+                    .set_body_bytes(server_manifest())
+                    .insert_header("Docker-Content-Digest", "sha256:garbage"),
+            ),
+        ];
+        for (get_name, get) in gets {
+            let manifest = server_manifest();
+            let upstream = serving_upstream(&manifest, b"x").await;
+            let dir = tempdir().unwrap();
+            let app = build_router_shared(server_state_with_short_read_and_zero_ttl(
+                dir.path(),
+                &upstream.uri(),
+            ));
+            let uri = format!("/v2/{SERVER_REPO}/manifests/latest");
+            assert_eq!(server_get(&app, &uri).await.0, axum::http::StatusCode::OK);
+
+            switch_upstream_to_refused_head(&upstream, head_status, get).await;
+            for client_method in ["GET", "HEAD"] {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        axum::http::Request::builder()
+                            .method(client_method)
+                            .uri(&uri)
+                            .body(axum::body::Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let has_digest = response.headers().contains_key("docker-content-digest");
+                if status != status_for_refused_head(head_status) || has_digest {
+                    wrong.push(format!(
+                        "{client_method}: HEAD {head_status} / GET {get_name} -> {status}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "期待と異なる応答:\n{}", wrong.join("\n"));
+}
+
+/// REQ-0013 / REQ-0014: 同時の要求のそれぞれと、再起動後の要求も、`HEAD` の
+/// 状態コードで応答する。
+#[tokio::test]
+async fn refused_head_decides_concurrent_requests_and_requests_after_restart() {
+    let manifest = server_manifest();
+    let upstream = serving_upstream(&manifest, b"x").await;
+    let dir = tempdir().unwrap();
+    first_run_fetching_latest(dir.path(), &upstream, &manifest).await;
+    switch_upstream_to_refused_head(&upstream, 404, ResponseTemplate::new(503)).await;
+    let app = build_router_shared(server_state(
+        dir.path(),
+        &upstream.uri(),
+        Some(Duration::ZERO),
+    ));
+    let uri = format!("/v2/{SERVER_REPO}/manifests/latest");
+
+    let requests: Vec<_> = (0..8)
+        .map(|_| {
+            let (app, uri) = (app.clone(), uri.clone());
+            tokio::spawn(async move { server_get(&app, &uri).await })
+        })
+        .collect();
+    for request in requests {
+        let (status, _, body) = request.await.unwrap();
+        assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
+        assert_ne!(body, manifest);
+    }
+}
+
+/// REQ-0014: `HEAD` の 401 / 403 / 404 以外の失敗は、`HEAD` に対応しない上流も
+/// ありうるので応答を左右せず、`GET` の一時的な失敗では保存済みの内容を返す。
+#[tokio::test]
+async fn other_head_failures_leave_stale_to_the_get_result() {
+    for head_status in [400u16, 405, 429, 500] {
+        let manifest = server_manifest();
+        let upstream = serving_upstream(&manifest, b"x").await;
+        let dir = tempdir().unwrap();
+        let (app, uri) = expired_tag_server(&upstream, dir.path()).await;
+
+        switch_upstream_to_refused_head(&upstream, head_status, ResponseTemplate::new(503)).await;
+        let (status, headers, body) = server_get(&app, &uri).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "HEAD {head_status}");
+        assert_eq!(body, manifest);
+        assert!(headers.contains_key(axum::http::header::WARNING));
+    }
+}
+
+/// タグへの `HEAD` に、非対応（405）を返す。
+async fn reject_head_as_unsupported(upstream: &MockServer, reference: &str) {
+    Mock::given(method("HEAD"))
+        .and(path(format!("/v2/{SERVER_REPO}/manifests/{reference}")))
+        .respond_with(ResponseTemplate::new(405))
+        .mount(upstream)
+        .await;
+}
+
+/// 短い読み取りの期限と、有効期間 0 のサーバ状態。
+fn server_state_with_short_read_and_zero_ttl(
+    root: &std::path::Path,
+    upstream_uri: &str,
+) -> Arc<AppState> {
+    let state = Arc::into_inner(server_state_with_read_timeout(root, upstream_uri)).unwrap();
+    Arc::new(state.with_tag_manifest_ttl(Duration::ZERO))
+}
+
 /// 保存済みの内容が無ければ、上流に届かない時は従来どおり 502 を返す。
 #[tokio::test]
 async fn uncached_content_is_bad_gateway_while_upstream_is_down() {
@@ -3102,6 +3246,7 @@ async fn tag_manifest_with_malformed_digest_header_is_not_treated_as_mismatch() 
             )
             .mount(&upstream)
             .await;
+        reject_head_as_unsupported(&upstream, "latest").await;
         let (status, headers, body) = server_get(&app, &uri).await;
         assert_eq!(
             status,
@@ -4161,6 +4306,8 @@ async fn oversized_tag_revalidation_serves_the_stored_content_stale_and_stores_n
             .mount(&upstream)
             .await;
     }
+
+    reject_head_as_unsupported(&upstream, "latest").await;
 
     let (status, headers, body) = server_get(&app, &uri).await;
     assert_eq!(status, axum::http::StatusCode::OK);
@@ -6656,6 +6803,7 @@ async fn upstream_sha384_digest_gives_502_or_the_stored_manifest() {
     for reference in ["latest", "other"] {
         mount(&server, "GET", manifest_path(reference), rejected.clone()).await;
     }
+    reject_head_as_unsupported(&server, "latest").await;
     let dir = tempdir().unwrap();
     let app = redirect_app(&[("docker.io", &server)], dir.path());
 
