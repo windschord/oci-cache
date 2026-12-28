@@ -94,6 +94,8 @@ requirements:
         ref: tests/storage.rs::recording_a_hit_does_not_create_a_record_for_a_vanished_blob
       - kind: server-test
         ref: tests/cache.rs::a_cache_hit_through_the_server_keeps_the_blob_from_eviction
+      - kind: server-test
+        ref: tests/storage.rs::a_freshly_fetched_manifest_is_not_evicted_before_it_is_recorded
 
   - id: REQ-0024
     title: 取得内容の整合性検証
@@ -135,6 +137,8 @@ requirements:
         ref: tests/storage.rs::gc_skips_temp_files_in_the_blob_directory
       - kind: test
         ref: tests/storage.rs::startup_removes_leftover_temp_files
+      - kind: test
+        ref: tests/storage.rs::gc_collects_unreferenced_sha512_blobs
       - kind: test
         ref: tests/storage.rs::tag_replacement_collects_only_what_the_old_manifest_released
       - kind: test
@@ -255,7 +259,7 @@ requirements:
     terms: [blob, マニフェスト]
     tags: [storage]
     rationale:
-      why: 退避や回収を要求の処理の中で同期的に行うと、保存領域全体の走査や索引の書き込みが応答の遅延に直結するため。また要求が途絶えている間も、容量や残骸を放置せず整えておく必要があるため
+      why: 退避や回収を要求の処理の中で同期的に行うと、保存領域全体の走査や索引の書き込みが応答の遅延に直結するため。また要求が途絶えている間も、容量や残骸を放置せず整えておく必要があるため。取得途中の残骸の削除（古い一時ファイルの掃除）は、回収などの長い周期の作業（6 時間）とは別に 1 時間ごとに行う（取得が中断されて残った一時ファイルが、次の周期まで保存領域の空きを使い続けないため。1 時間より新しいものは取得中かもしれないので消さない。このプロセスが取得中の一時ファイルは、1 時間より古くても消さない。上流が少しずつ送り続けると、緩衝が満ちるまで更新時刻が進まないため）。取得の途中で呼び出し側が接続を閉じた時は、その取得の一時ファイルを直ちに消す（周期の掃除に任せない）。掃除・索引の再構成・使用量の計算は sha256 に加えて sha512 の保存先（blobs/sha512/）も対象にする
       source: 2026-12-15 #14 の設計相談。運用者の指示（マニフェストの回収は blob の退避と同じ周期でなくてよく、メンテナンスを定期的に行いたい）
       decided_at: 2026-12-15
       alternatives_rejected:
@@ -273,6 +277,10 @@ requirements:
         op: "=="
         value: 6
         unit: h
+      - subject: storage.maintenance.temp_sweep_interval
+        op: "=="
+        value: 1
+        unit: h
       - subject: storage.maintenance.notification_min_gap
         op: "=="
         value: 10
@@ -286,6 +294,8 @@ requirements:
         value: 60
         unit: min
     verification:
+      - kind: server-test
+        ref: tests/cache.rs::temp_sweep_keeps_the_temp_file_of_an_active_fetch_even_when_old
       - kind: test
         ref: tests/storage.rs::maintenance_default_schedule_matches_the_requirement
       - kind: test
@@ -320,6 +330,20 @@ requirements:
         ref: tests/storage.rs::exceeding_capacity_wakes_the_maintenance_waiter
       - kind: test
         ref: tests/storage.rs::within_capacity_does_not_wake_the_maintenance_waiter
+      - kind: test
+        ref: tests/storage.rs::temp_file_sweep_runs_on_its_own_hourly_schedule
+      - kind: server-test
+        ref: tests/cache.rs::client_disconnect_removes_the_temp_file_immediately
+      - kind: test
+        ref: src/cache/blob.rs::temp_file_opened_after_the_caller_was_dropped_is_removed
+      - kind: test
+        ref: src/cache/blob.rs::created_temp_file_is_removed_on_drop_unless_disarmed
+      - kind: test
+        ref: tests/storage.rs::sha512_temp_files_are_removed_at_startup_and_by_the_sweep
+      - kind: test
+        ref: tests/storage.rs::maintenance_reconciles_sha512_blobs_with_the_index
+      - kind: test
+        ref: tests/storage.rs::blob_disk_usage_counts_sha512_blobs
 
   # --- 墓標: 索引の最適化は、保持内容が増えたため REQ-0081 へ置換された ---
   - id: REQ-0075
@@ -345,10 +369,10 @@ requirements:
     priority: should
     stories: [US-005]
     supersedes: [REQ-0075]
-    depends_on: [REQ-0074, REQ-0079, REQ-0080]
+    depends_on: [REQ-0074, REQ-0106, REQ-0107]
     tags: [storage]
     rationale:
-      why: 索引は退避や更新のたびに書き換えられ、長期間の運用で未使用の領域が溜まってファイルが肥大する。保存領域の容量を制御する目的（REQ-0023）に対し、索引自身が領域を食い続けるのは本末転倒であるため。ルーティングメモ（REQ-0079）とタグの再検証状態（REQ-0080）も同じファイルに保持するので、それらを含めた全体を最適化の対象にする
+      why: 索引は退避や更新のたびに書き換えられ、長期間の運用で未使用の領域が溜まってファイルが肥大する。保存領域の容量を制御する目的（REQ-0023）に対し、索引自身が領域を食い続けるのは本末転倒であるため。ルーティングメモ（REQ-0106）とタグの再検証状態（REQ-0107）も同じファイルに保持するので、それらを含めた全体を最適化の対象にする
       source: 2026-12-17 ユーザー承認（Issue #18 の判断）。REQ-0075 の保持内容の拡張による置換
       decided_at: 2026-12-17
     verification:
@@ -426,11 +450,11 @@ requirements:
     status: active
     priority: must
     stories: [US-005]
-    depends_on: [REQ-0074, REQ-0079, REQ-0080]
+    depends_on: [REQ-0074, REQ-0106, REQ-0107]
     terms: [ルーティングメモ, マニフェスト]
     tags: [storage, routing]
     rationale:
-      why: 永続化した記録（REQ-0079 / REQ-0080）に削除の経路が無く、index.redb と起動時の読み込みが際限なく増えるため。保存内容の側（退避・回収・抜き取り検査）が減らす記録に連動させることで、期間や件数の新しい数値を持ち込まない。ただし現状はタグ索引の項目を消す経路が無く、退避もタグから辿れるマニフェストを消さないため、一度タグを記録したリポジトリの記録は残り続ける。この要求で実際に整理されるのは、タグを持たないリポジトリのメモと、抜き取り検査や回収で実体が消えたタグの状態であり、保存領域の上限（REQ-0027）が記録の上限になるのはタグ索引の整理を別に入れてからである。REQ-0079 は再起動をまたいで保持することの要求であり、整理の対象は保存内容が残っていないリポジトリの記録だけで、メモを消したリポジトリは次の要求で順序フォールバックから解決し直すだけなので矛盾しない。判定から削除までの間に再取得や解決し直しで記録が更新されていたら、新しい記録を消さない（削除は、判定した時の状態のままの時だけ行う）
+      why: 永続化した記録（REQ-0106 / REQ-0107）に削除の経路が無く、index.redb と起動時の読み込みが際限なく増えるため。保存内容の側（退避・回収・抜き取り検査）が減らす記録に連動させることで、期間や件数の新しい数値を持ち込まない。タグ索引の項目がある間は、そのマニフェストは退避されず記録も残るが、長く参照されないタグの項目は外れる（REQ-0094）ので、その内容が退避されると、タグの状態とリポジトリのメモもここで整理される。REQ-0106 は再起動をまたいで保持することの要求であり、整理の対象は保存内容が残っていないリポジトリの記録だけで、メモを消したリポジトリは次の要求で順序フォールバックから解決し直すだけなので矛盾しない。判定から削除までの間に再取得や解決し直しで記録が更新されていたら、新しい記録を消さない（削除は、判定した時の状態のままの時だけ行う）
       source: 2026-12-18 ユーザー決定（Issue #40）
       decided_at: 2026-12-18
       alternatives_rejected:
@@ -446,3 +470,477 @@ requirements:
         ref: tests/storage.rs::pruning_keeps_a_tag_state_whose_manifest_was_stored_again_after_the_judgement
       - kind: server-test
         ref: tests/storage.rs::pruning_keeps_a_routing_memo_recorded_again_after_the_judgement
+
+  - id: REQ-0094
+    title: 長く参照されないタグの記録の削除
+    statement: システムは定期メンテナンスにおいて、最後に参照されてから設定された期間（既定 30 日）を過ぎたタグの記録をタグ索引から外し、そのタグだけから辿れる内容を退避の対象にしなければならない。この期間には、システムが停止していた時間を含めない。参照した時刻の記録が無いタグは、記録が無いと分かった時から数え始めなければならない。拒否リストに登録されたリポジトリ参照とタグの記録、および辿る内容を確かめられないタグの記録は外してはならない。タグの記録を外しても、拒否リストの登録と、それにより拒否されるダイジェストは変えてはならず、外した後に登録する拒否も、外す時に辿れた保存内容には、外す前と同じく及ばなければならない
+    type: functional
+    status: active
+    priority: must
+    stories: [US-005]
+    depends_on: [REQ-0023, REQ-0074, REQ-0093, REQ-0104]
+    terms: [マニフェスト, 上流レジストリ]
+    tags: [storage]
+    rationale:
+      why: タグから辿れるマニフェストは退避しないので、タグ索引の項目を消す経路が無いと、使わなくなったタグの内容が残り続け、保存領域の上限（REQ-0027）が効かなくなる。参照は、クライアントへ応答できたタグ指定の要求（GET と HEAD、stale 応答を含む）と、利用者が指示した再取得とする。外すのはタグ索引の項目だけで、内容は削除せず回収の待ち行列にも積まない（ダイジェスト指定で使われ続けている内容を、容量に余裕があるのに失わないため。容量が足りなくなれば、参照の古い順に退避する REQ-0023 の扱いになる）。外す前に、タグから辿れる全てのマニフェストと config・層のダイジェストを、上流ごとのタグ索引とは別のファイル（expired.json）に残し、拒否の導出（REQ-0093 / REQ-0104）の起点にする。index.redb の作り直しや接続先の変更で再検証状態が失われても、Image Index が先に退避されても、後から登録する拒否が保存されている内容に及ぶようにするため。このファイルは一覧にも退避の保護にも使わず、以前の版は読まないだけである。記録には写し（expired.json.bak）を持ち、写し、元の順に書くので、タグ索引から外したタグの分は両方に必ずある。元が壊れるか無くなった時は、起動の時と稼働中に、写しと再検証状態の和集合から作り直す（項目が多い分には拒否が広くなるだけなので、写しが古くても害は無い。再検証状態には期限切れでないタグも含むので、層を含む拒否はその分広がることがある）。写しを読み取れないだけの時は、置き換えずに後でやり直す。元も写しも使えない時は、再検証状態から作り直した記録に不完全の印を付け、運用者が expired.json.broken を消すまで、拒否の登録で読めないタグの記録と同じく知らせる。一部を失った記録を、知らせずに揃ったものとして扱わないためで、配信、他のタグの期限切れ、起動は止めない。稼働中も、合図が無くても一定の間隔でファイル情報を確かめ、変わった記録と、間隔の長い全件の確認だけを読む（拒否の導出が次の起動まで欠けたままにならないようにしつつ、平常時の負荷をファイル情報の問い合わせにとどめる）。直せない記録の作り直しは再検証状態を排他の中で全て調べるので、間隔を最長 1 時間まで延ばしてやり直し、ファイルが変わった時と拒否が当たった時はすぐに試す。写しと不完全の印があるので、稼働中に作り直しても欠けは知らせられる。空になった記録もファイルは消さない（無いことと破損を区別するため）。保存されなくなったダイジェストは定期メンテナンスで落とし、控えたダイジェストが 1 つでも保存されている間は項目を残す。そのため、ベース層を共有するタグの記録は、その層が保存されている限り残る。後から登録する拒否が控えから辿るのは控えに残っている分で、控えから落ちた後に保存し直された内容を止めるには、ダイジェストで登録する。タグが同じ名前で取り直されて別の内容を指しても、以前の内容が保存されている間は記録が残り、そのタグの拒否は以前の内容にも及ぶ。外したタグが後で別の内容を指しても、以前のマニフェストは回収の対象にせず、退避だけで消える。同じ内容を指すタグとして記録し直した後の置き換えは、通常のタグと同じで、どのタグからも辿れなくなった内容を回収する（REQ-0025。期限切れの控えは回収の保護に使わない。使うと、置き換えた内容が回収されなくなるため）。タグの再検証状態（REQ-0107）は内容が保存されている間は残すので、上流に届かない時は stale で返せる。内容が退避された後は、記録の整理（REQ-0082）で状態が消え、上流に届かなければ取得は失敗する。拒否している対象の記録は、内容の取り直しと導出が終わっていないことがあるので外さず、解除の後から数え直す。経過は壁時計の時刻で測る。停止中は要求を受けられないので、動いていた時刻を他の書き出しに合わせて（それが無ければ 1 時間ごとと通常の停止の時に）残し、起動時に停止していた分（停止中の時刻の変更を含む）だけ参照の時刻を進める（強制終了の後は、直前の最大 1 時間ほどの稼働も停止とみなすことがある）。保存された時刻が現在より後の場合は、有効期間の扱い（REQ-0107）と同じく判定できないので、そこから数え直す。稼働中に壁時計が 1 時間を超えて飛んだ場合は、記録した時刻を同じだけずらして経過時間を保つ。取り直しを待つ内容がある間や記録が揃っていない間は、回収（REQ-0025）と同じく何もしない。期間は 1 日以上 3650 日以下で設定する。記録が空でない上流には index.redb にも印を残し、記録と写しが両方なくなっても空と扱わない（拒否の登録が、及ばない内容がありうることを知らせないまま成功しないため）
+      source: 2026-12-24 運用者の承認（Issue #43、既定 30 日で設定可能）
+      decided_at: 2026-12-24
+      alternatives_rejected:
+        - 期限切れの内容をすぐに回収する（ダイジェスト指定で使われている内容まで失う）
+        - 容量の圧迫時だけタグの記録を外す
+    measures:
+      - subject: storage.tag.retention_default
+        op: "=="
+        value: 30
+        unit: d
+    design_refs:
+      - https://github.com/windschord/oci-cache/issues/43
+    verification:
+      - kind: server-test
+        ref: tests/storage.rs::an_expired_tag_leaves_the_index_and_its_content_becomes_evictable
+      - kind: server-test
+        ref: tests/storage.rs::an_expired_tag_works_again_on_the_next_request
+      - kind: server-test
+        ref: tests/storage.rs::head_and_stale_requests_count_as_references
+      - kind: server-test
+        ref: tests/storage.rs::tag_reference_times_survive_a_restart
+      - kind: server-test
+        ref: tests/storage.rs::a_tag_without_a_reference_time_is_counted_from_when_it_is_found
+      - kind: server-test
+        ref: tests/storage.rs::a_clock_jump_does_not_change_the_age_of_tags
+      - kind: server-test
+        ref: tests/storage.rs::a_reference_time_in_the_future_is_counted_again_from_now
+      - kind: server-test
+        ref: tests/storage.rs::a_tag_referenced_while_it_is_being_removed_stays_recorded
+      - kind: server-test
+        ref: tests/storage.rs::records_of_denied_tags_and_repositories_are_not_removed
+      - kind: server-test
+        ref: tests/storage.rs::expiry_does_not_lift_a_denial_across_restart_and_rebuild
+      - kind: server-test
+        ref: tests/storage.rs::a_denial_registered_after_expiry_still_covers_the_stored_content
+      - kind: server-test
+        ref: tests/storage.rs::tags_are_not_removed_while_content_is_waiting_for_repair
+      - kind: server-test
+        ref: tests/storage.rs::an_unreadable_tag_index_is_left_alone
+      - kind: test
+        ref: tests/storage.rs::tag_retention_is_read_from_the_config_file
+      - kind: server-test
+        ref: tests/storage.rs::a_layer_shared_with_a_live_tag_is_kept_when_unreferenced_content_is_collected
+      - kind: server-test
+        ref: tests/storage.rs::records_of_an_expired_tag_are_removed_after_its_content_is_evicted
+      - kind: server-test
+        ref: tests/storage.rs::downtime_does_not_count_towards_the_retention
+      - kind: server-test
+        ref: tests/storage.rs::a_later_denial_covers_an_expired_image_index_without_its_revalidation_state
+      - kind: server-test
+        ref: tests/storage.rs::a_later_denial_covers_layers_whose_manifests_were_evicted
+      - kind: server-test
+        ref: tests/storage.rs::a_tag_denial_covers_content_the_tag_held_before_it_expired
+      - kind: server-test
+        ref: tests/storage.rs::a_tag_whose_reach_cannot_be_determined_is_kept
+      - kind: server-test
+        ref: tests/storage.rs::a_broken_record_of_expired_tags_is_rebuilt
+      - kind: test
+        ref: src/storage/access_index.rs::the_last_alive_time_does_not_cause_frequent_writes
+      - kind: server-test
+        ref: tests/storage.rs::a_reference_made_after_a_clock_change_keeps_its_time
+      - kind: server-test
+        ref: tests/storage.rs::a_clock_change_while_tags_are_judged_does_not_expire_a_recent_tag
+      - kind: server-test
+        ref: tests/storage.rs::collection_after_expiry_follows_the_tags_that_are_recorded
+      - kind: server-test
+        ref: tests/storage.rs::rebuilding_the_record_of_expired_tags_is_retried_at_the_next_start
+      - kind: server-test
+        ref: tests/storage.rs::a_denial_registered_after_damage_uses_the_copy_of_expired_tags
+      - kind: server-test
+        ref: tests/storage.rs::an_incomplete_record_of_expired_tags_is_reported_until_the_broken_file_is_removed
+      - kind: server-test
+        ref: tests/storage.rs::an_emptied_record_of_expired_tags_is_not_treated_as_damaged
+      - kind: server-test
+        ref: tests/storage.rs::a_lost_copy_of_expired_tags_is_written_again
+      - kind: server-test
+        ref: tests/storage.rs::losing_both_record_files_is_reported_until_acknowledged
+      - kind: server-test
+        ref: tests/storage.rs::record_files_lost_while_running_are_reported
+      - kind: server-test
+        ref: tests/storage.rs::a_removed_upstream_directory_is_not_taken_as_an_empty_record
+      - kind: test
+        ref: src/storage/expired_index.rs::the_mark_follows_whether_the_record_is_empty
+      - kind: server-test
+        ref: tests/storage.rs::content_is_not_committed_while_its_record_is_being_pruned
+      - kind: test
+        ref: src/storage/integrity.rs::a_quarantine_excludes_pruning_of_records
+      - kind: server-test
+        ref: tests/storage.rs::rebuilding_the_record_of_expired_tags_is_retried_while_running
+      - kind: server-test
+        ref: tests/storage.rs::a_record_damaged_while_running_is_repaired_without_a_request
+      - kind: server-test
+        ref: tests/storage.rs::a_denial_registered_during_damage_takes_effect_without_a_restart
+      - kind: server-test
+        ref: tests/storage.rs::a_failed_upstream_listing_is_not_taken_as_no_expired_tags
+      - kind: server-test
+        ref: tests/storage.rs::content_that_cannot_be_checked_is_not_taken_as_not_cached
+      - kind: test
+        ref: src/storage/expire.rs::the_alive_time_is_recorded_on_the_same_clock_as_the_reference_times
+      - kind: server-test
+        ref: tests/storage.rs::a_tag_index_damaged_while_running_is_left_for_the_next_start
+      - kind: test
+        ref: src/storage/repair.rs::a_failing_record_is_retried_only_by_a_retry_or_a_change
+      - kind: test
+        ref: src/storage/repair.rs::damage_is_found_by_file_information_or_by_the_full_read
+
+  - id: REQ-0092
+    title: 保存領域の空き容量の下限と中継のみの応答
+    statement: 保存領域のファイルシステムの空き容量が下限（保存領域の上限（REQ-0027）の 5%、ただし最低 1 GiB）を割りそうな時、システムは新しい blob を保存せず、上流レジストリから受け取る内容をクライアントへ中継するだけにしなければならない（REQ-0010 の例外）。中継でも、受信した内容のダイジェストが要求と一致しない場合は、成功として終えず、応答を異常終了させなければならない
+    type: constraint
+    status: active
+    priority: must
+    stories: [US-005, US-008]
+    depends_on: [REQ-0010, REQ-0024, REQ-0027, REQ-0051]
+    terms: [blob, 上流レジストリ, ダイジェスト]
+    tags: [storage, security]
+    rationale:
+      why: 保存領域の上限（REQ-0027）はこのシステムが使う量の上限であり、同じファイルシステムを使う他のサービスの空きは守らない。保存領域の上限を大きく設定した場合や、他のサービスが先に容量を使った場合に、新しい blob の保存でファイルシステムを使い切ると、同居する他のサービスを巻き込んで停止させる（US-005）。空きが下限を割りそうな時は保存を見送り、取得の応答だけは返す（中継のみ）ことで、取得の可用性を保ったまま空きを守る。「割りそう」の判定は、保存を始める前に、ファイルシステムの空き（利用者が使える量）から、取得中の他の保存がこれから書く見込みの量と、これから保存する blob の大きさ（上流が長さを示した時）を引いた残りが、下限に満たないかで行う。大きさが示されない時は、書く量が分からず、取得の途中で保存から中継へは切り替えられないため、保守的に、下限に加えて max(下限, 1 GiB) の余裕（長さの分からない blob が書く量の見込み）が残らなければ中継にする（余裕は見込むだけで予約はしない）。空きの読み取りから見込みの加算までは、見込みの減算と直列にし（途中で他の保存が書き終えて見込みを戻すと、古い空きと新しい見込みを組み合わせて空きを多く見積もるため）、見込みは書き込みがファイルシステムへ届いた（flush した）後にだけ戻す（緩衝に入れただけの分は空きに反映されないため）。書き込みの途中で取得が破棄された時は見込みをすぐ戻すので、進行中の書き込み 1 回分（高々 2 MiB）だけ一時的に少なく数えうるが、一時ファイルは削除され、書き込みの完了で全て解放されるため受け入れる。判定は保存を始める時の 1 回で、取得の途中では切り替えない（途中で切り替えると、すでに書いた内容を捨てて取り直すことになる）。空き容量を調べられない時は、従来どおり保存する（長さが分かっていれば、書く見込みは足す。調べられるようになった後の判定が、書き込み中の分を数え落とさないため）。中継では、REQ-0024 と同じ検証を受信内容に対して行い、一致しなければ応答を異常終了させる（保存しないだけで、検証は省かない）。検証は全てを読み終えた時に行われるため、クライアントへ送り出す側の最後の 1 チャンクは、上流が正常に終わる（検証が通る）まで送らず、不一致の時に本文が必ず足りないまま終わる（応答が成功として完結しない）ようにする。本文が送られない応答（長さ 0 の blob、HEAD）は、hyper が本文を読まず検証が走らないため、応答を返す前に上流を最後まで読んで検証する（保存はしない。HEAD は、保存する経路と同じく、検証できていない内容に成功を返さないための選択で、大きい blob では上流から全体を受信するぶん遅い）。保留するのは 1 チャンクだけで、blob 全体は主記憶に載せない（REQ-0051）。範囲指定（REQ-0035）つきの中継は、全体を受信して検証しながら、指定された範囲だけをクライアントへ返す（長さが示されない時は範囲指定を無視して全体を返す）。この場合の保留は、上流のストリームの末尾ではなく、範囲で切り出した後の最後の出力片にかける（上流の末尾だけを保留すると、範囲が手前に収まる時に、検証の前に範囲の全体を送り切ってしまう）。中継の開始は、頻発しても記録があふれないよう、警告を一定の間隔で 1 件にまとめて記録する。マニフェストは、上限（REQ-0087）で小さく抑えられ、下限（最低 1 GiB）に比べて無視できる量で、タグの再検証・参照の追跡・回収（REQ-0012 / REQ-0025 / REQ-0088）が保存済みであることを前提とするため、この要求の対象にせず、従来どおり保存する
+      source: 2026-12-21 運用者の承認（セキュリティ監査の対応）
+      decided_at: 2026-12-21
+      alternatives_rejected:
+        - 空きが下限を割る時は取得を失敗させる方式（保存できないだけで、取得そのものは可能なのに可用性を落とす）
+        - 空きが下限を割った時に古い blob を退避して空けてから保存する方式（退避は保存領域の上限に基づく REQ-0023 の責務で、他のサービスが使った容量を埋め合わせる目的に使うと、キャッシュ全体を失わせる）
+        - 保存を始めてから空きが尽きた時点で失敗させる方式（同居する他のサービスが先に容量を使い切られる）
+        - 下限を設定で変えられるようにする方式（運用者が承認した固定の計算式とした）
+    measures:
+      - subject: storage.free_space.floor_percent
+        op: "=="
+        value: 5
+        unit: percent
+      - subject: storage.free_space.floor_minimum
+        op: "=="
+        value: 1
+        unit: GiB
+    verification:
+      - kind: server-test
+        ref: tests/cache.rs::blob_is_relayed_without_being_stored_when_free_space_is_below_the_floor
+      - kind: server-test
+        ref: tests/cache.rs::relay_decision_counts_the_expected_size_of_the_blob
+      - kind: test
+        ref: tests/cache.rs::relay_decision_counts_what_other_fetches_are_still_to_write
+      - kind: server-test
+        ref: tests/cache.rs::relayed_blob_with_a_wrong_digest_aborts_the_response_and_stores_nothing
+      - kind: server-test
+        ref: tests/cache.rs::relayed_range_request_returns_only_the_requested_window
+      - kind: server-test
+        ref: tests/cache.rs::relayed_range_with_a_wrong_digest_never_completes_as_a_success
+      - kind: server-test
+        ref: tests/cache.rs::relayed_range_with_the_correct_digest_delivers_the_whole_window
+      - kind: test
+        ref: tests/cache.rs::blob_of_unknown_length_is_relayed_unless_there_is_a_margin_beyond_the_floor
+      - kind: test
+        ref: tests/cache.rs::relay_decision_is_consistent_when_another_fetch_finishes_during_the_check
+      - kind: test
+        ref: tests/cache.rs::relay_decision_keeps_unflushed_bytes_reserved
+      - kind: test
+        ref: tests/cache.rs::store_started_while_free_space_is_unmeasurable_stays_reserved
+      - kind: server-test
+        ref: tests/cache.rs::relayed_empty_blob_is_verified_before_the_response_completes
+      - kind: server-test
+        ref: tests/cache.rs::head_in_relay_mode_is_verified_before_reporting_success
+      - kind: server-test
+        ref: tests/cache.rs::relayed_body_holds_the_fetch_slot_until_it_is_consumed
+      - kind: test
+        ref: src/cache/blob.rs::withheld_stream_keeps_the_source_alive_until_it_is_dropped
+      - kind: server-test
+        ref: tests/cache.rs::manifests_are_still_stored_when_free_space_is_below_the_floor
+      - kind: server-test
+        ref: tests/cache.rs::blob_is_stored_when_free_space_is_enough
+      - kind: test
+        ref: tests/storage.rs::free_space_floor_is_five_percent_of_capacity_with_a_one_gib_minimum
+
+  - id: REQ-0098
+    title: 壊れたタグの記録の作り直し
+    statement: 起動時に上流のタグの記録（index.json）を解析できない場合、システムは壊れた記録を 1 つだけ退避し、保存済みのタグの再検証状態と保存内容から記録を作り直して、起動を続けなければならない。保存内容の有無を確かめられないタグは、作り直す記録に含めなければならない。作り直せないタグは、次の取得要求で記録し直さなければならない。タグの記録の読み取りそのものに失敗した場合、システムは記録を退避も作り直しもせずに残さなければならない。読み取りや作り直しに失敗した場合、システムは起動を続け、起動し直さなくても後でやり直し、記録を使えるようになれば保存内容の検査をやり直さなければならない。タグの記録を使えない間も、システムは保存領域の上限による退避を行わなければならず、その記録が指しうる内容を回収してはならない
+    type: functional
+    status: active
+    priority: must
+    stories: [US-010]
+    depends_on: [REQ-0022, REQ-0023, REQ-0025, REQ-0107]
+    terms: [上流レジストリ]
+    tags: [storage]
+    rationale:
+      why: 壊れたタグの記録が残ると、タグを記録できず、管理画面の一覧とタグの拒否が失敗し、退避と回収が止まって保存領域の上限が効かなくなる。運用者は手で直したくなく、起動し直せば直ることを求めている。退避先（index.json.broken）を 1 つに限り上書きするのは、原因の調査に直前の内容は要るが、写しが増え続けてはならないため。壊れた記録を置き換えるまで残すので、途中で停止しても次の起動でやり直せる。ハードリンクを作れないファイルシステムでは写して残す。読み取りの誤り（装置の一時的な不調など）は壊れた証拠ではないので、解析できない場合と区別して残す。起動の後に壊れた記録は、次の起動まで作り直さない。タグ索引には写しも不完全の印も無く、配信中に作り直すと再検証状態の無いタグが落ちたまま「読めない」の知らせが消え、後の拒否の登録が欠けを知らせずに成功するため。起動の時に使えなかった索引の再試行で作り直すのは、起動の時に使えなかった上流の分だけで、後で壊れた索引は対象にしない。作り直す時は、再検証状態を排他の中で読み、記録している最中のタグを落とさない。mediaType は OCI Image Index で省略できるので、無くても解析できる記録として扱う。作り直しの元はタグの再検証状態（index.redb）で、指す内容が保存されているものと、有無を確かめられないもの（落とすと戻らないが、含めて内容が無ければ取り直せる）。再検証状態の無いタグは作り直せないが、次の要求で記録し直される。使えない間の退避は、タグの再検証状態が指すマニフェストを代わりに保護する（退避した内容は取り直せるが、退避を止めるとディスクを使い切る）。一方、回収は共有している層を消しうるので見送る。書き込みは、電源断で中身の欠けた記録が残らないように、一時ファイルを同期してから改名し、ディレクトリも同期する。改名の後の同期の失敗は、書けた内容を失敗として扱わないように警告にとどめる
+      source: 2026-12-22 運用者の指示（Issue 66）
+      decided_at: 2026-12-22
+      alternatives_rejected:
+        - 読み取りに失敗した記録も退避して作り直す方式（一時的な不調で健全な記録を失う）
+        - 壊れた記録を空の記録として扱う方式（参照されている内容を回収してしまう）
+        - 壊れた記録を日時つきの名前ですべて残す方式（繰り返し壊れると増え続ける）
+        - 読めない間は退避も止める方式（保存領域の上限が効かない）
+        - 保存済みのマニフェストからタグを推定する方式（マニフェストはタグ名を持たない）
+    design_refs:
+      - https://github.com/windschord/oci-cache/pull/68
+    verification:
+      - kind: server-test
+        ref: tests/access.rs::broken_tag_index_is_rebuilt_on_startup
+      - kind: server-test
+        ref: tests/access.rs::unreadable_tag_index_neither_stops_eviction_nor_loses_shared_layers
+      - kind: server-test
+        ref: tests/access.rs::rebuilt_tag_index_protects_shared_layers_from_collection
+      - kind: server-test
+        ref: tests/access.rs::a_tag_index_without_a_media_type_is_accepted
+      - kind: server-test
+        ref: tests/storage.rs::a_tag_index_damaged_while_running_is_left_for_the_next_start
+      - kind: server-test
+        ref: tests/access.rs::rebuild_keeps_tags_whose_content_cannot_be_checked
+      - kind: server-test
+        ref: tests/access.rs::rebuild_keeps_a_tag_whose_discarded_content_waits_for_repair
+      - kind: server-test
+        ref: tests/access.rs::a_tag_index_that_cannot_be_read_is_kept_and_read_again
+      - kind: server-test
+        ref: tests/access.rs::a_failed_rebuild_is_retried_in_the_background
+      - kind: server-test
+        ref: tests/access.rs::a_recovered_tag_index_is_checked_even_if_another_becomes_unreadable
+      - kind: test
+        ref: src/storage/tag_index.rs::preserving_falls_back_to_a_copy_when_links_are_unsupported
+      - kind: server-test
+        ref: tests/storage.rs::retrying_a_start_fault_leaves_an_index_damaged_later
+      - kind: test
+        ref: tests/storage.rs::a_failed_listing_during_a_retry_keeps_the_targets
+      - kind: test
+        ref: tests/storage.rs::a_listing_failure_at_start_checks_every_upstream_once_it_works
+
+  - id: REQ-0099
+    title: 壊れた保存内容の破棄と取り直し
+    statement: 起動時に、タグの記録と拒否リストから辿れる保存済みのマニフェストのうち、内容から計算したダイジェストが読み直しても保存名と一致しないものがある場合、システムはその内容を改名して捨て、配信できなくすると同時に取り直し待ちとして記録しなければならない。改名できない場合は、内容を取り直した時に置き換えなければならない。装置の誤りで読めないものは消さずに残し、照合できる内容を取り直せた時に置き換え、後で読めて一致すればそのまま使わなければならない。捨てたもの、読めないもの、およびタグの記録が指すのに保存されていないものは、拒否のために保存してはならない間（REQ-0101）を除き、上流レジストリから取り直さなければならない。取り直した内容は、認証情報を用いない問い合わせで取得できることを確認できた場合に限り保存しなければならない。取り直しは待ち受けの開始を遅らせてはならない。捨てた内容の取り直しは、終える前に停止しても、次の起動で続けなければならない。取り直した内容から辿れる保存済みのマニフェストも、同じように確かめなければならない。取り直しでは辿れるすべての取得元を対象にし、一時的に失敗し続ける取得元があっても他の取得元を試さなければならない。取り直せない場合も起動を続け、断念せずに再試行しなければならない。間隔は、上流レジストリに届かないかトークンを取得できない場合は延ばしながら、上流レジストリに無いか匿名で取得できないか大きさの上限を超える場合と取り直せる上流が分からない場合は最長にする。同じ取得元が同じダイジェストへ 404 と 3 回以上かつ 2 時間以上続けて（一時的な失敗が挟まれば数え直す）答えた場合を除き、取り直せないことを理由にタグの記録を消してはならない。拒否しているタグの記録と、実体が残っている内容を指す記録は消してはならない。取り直しの実行中と、捨てて取り直しを待つマニフェストがある間は、回収してはならない。ただし、上流レジストリに無いか匿名で取得できないか大きさの上限を超える、取り直せる上流が分からない、拒否のために保存できない、または空き容量が下限（REQ-0092）を割って保存できないという状態が、途中で理由が入れ替わっても合わせて数えて、一時的な失敗を挟まずに 3 回以上かつ 2 時間以上続いたマニフェストは、回収を止める理由にしてはならず、取得元が分からないものは取り直し待ちから外さなければならない。タグが指すマニフェストが無いか、読めないか、解析できないか、大きさの上限を超える間も、回収を見送らなければならない（無いものは前文の状態になるまで）。回数は主記憶に持ち、起動し直すと数え直す。ダイジェストが保存名と一致するのに解析できない内容は、取り直してはならない
+    type: functional
+    status: active
+    priority: must
+    stories: [US-010]
+    depends_on: [REQ-0013, REQ-0077, REQ-0087, REQ-0090, REQ-0092]
+    terms: [マニフェスト, ダイジェスト, 上流レジストリ]
+    tags: [storage]
+    rationale:
+      why: 壊れたマニフェストが残ると、その内容の配信と拒否の導出が失敗し続ける。取り直せる内容は、運用者が何もしなくても元に戻す。確かめるのはマニフェスト（大きさは REQ-0087 の上限以下）だけで、config と層は読まない。起動の時間が保存量に比例して延びないようにするためで、層の破損は抜き取り検査（REQ-0077）が見つける。ダイジェストの不一致は壊れた証拠なので捨てる（一時的な読み違いで健全な内容を失わないように、一度読み直す）。捨てる操作は <ダイジェスト>.damaged への改名 1 回にする。配信されなくなることと取り直し待ちの記録が同時に済み、空き容量が要らず、片方だけが残る瞬間が無い。一覧は別に保存せず、このファイルと、タグの記録が指すのに無いことから求める。回収の条件は粗くする。何を参照していたか分からない内容がある間と、保存してから記録するまでの間は、辿れるかを判定せずに回収そのものを見送る（判定の穴で必要な層を失うより、回収が遅れる方がよい。容量による退避は続く）。取り直しは同時に 2 件まで、1 回の巡回で 64 件までを上流ごとに順に選び、一時的な失敗は 30 秒から倍々に延ばして最長 1 時間ごとに再試行する（止まった上流を叩き続けず、復旧の後は 1 時間以内に直る）。一時的に失敗した上流へは同じ巡回で重ねて問い合わせない。断念しないのは、中継や上流の一時的な誤応答でも、何もしなくても戻るようにするため。3 回かつ 2 時間は、1 回の誤応答や 1 時間程度の不調では達せず、1 時間ごとの再試行で 3 回目が 2 時間後になる値。匿名の拒否やトークンの失敗は、記録を消す理由にしない。取り直せないと確かめた内容と保存を控える内容（拒否と空き容量の不足）の時間も数え、回収が止まり続けないようにする。そのマニフェストだけが指す層は回収されうるが、戻れば取得し直せる。取得元が分からないものは残しても直せないので、取り直し待ちから外す。ダイジェストが一致して解析できない内容は、上流が同じものを返すので取り直しても直らない
+      source: 2026-12-22 運用者の指示（Issue 66）
+      decided_at: 2026-12-22
+      alternatives_rejected:
+        - 読み取りの誤りで内容を消す方式（瞬断で健全な内容を失う）
+        - 壊れた内容を、取り直せるまで消さずに残す方式（配信の経路はマニフェストの内容を照合しないので、壊れた内容を返しうる）
+        - 取り直しの予定を専用の表に保存する方式（改名したファイルだけで足り、新しい表と整理の処理が要らない）
+        - 空の印を書いてから内容を消す方式（印を書けない場合や、間で停止した場合の扱いが要る）
+        - 取り直し待ちの内容が辿れるかを判定して、回収の一部だけを止める方式（辿れない親や記録の前の内容を読み落とす）
+        - 記録を消すまで回収を止め続ける方式（匿名の拒否の記録は消さないので、回収が止まったままになる）
+        - 1 回の否定の答えで断念してタグの記録を消す方式（一時的な誤応答で、再起動まで直らず記録も失う）
+        - 起動時にすべての blob のハッシュを確かめる方式（保存量が大きいと起動が長く止まる）
+        - 次に要求された時にだけ取り直す方式（直るまで拒否の導出が欠けるおそれがあり、運用者の対応なしに直らない）
+        - 取り直しを終えてから待ち受けを始める方式（上流が止まると起動できない）
+    measures:
+      - subject: storage.repair.retry_initial
+        op: "=="
+        value: 30
+        unit: s
+      - subject: storage.repair.retry_max
+        op: "=="
+        value: 1
+        unit: h
+      - subject: storage.repair.concurrency
+        op: "=="
+        value: 2
+        unit: 件
+      - subject: storage.repair.fetches_per_pass
+        op: "=="
+        value: 64
+        unit: 件
+      - subject: storage.repair.confirm_answers
+        op: "=="
+        value: 3
+        unit: 回
+      - subject: storage.repair.confirm_span
+        op: "=="
+        value: 2
+        unit: h
+    design_refs:
+      - https://github.com/windschord/oci-cache/pull/68
+    verification:
+      - kind: server-test
+        ref: tests/access.rs::damaged_manifest_is_discarded_and_fetched_again
+      - kind: server-test
+        ref: tests/access.rs::a_restored_child_is_recorded_again_after_an_interrupted_flush
+      - kind: server-test
+        ref: tests/access.rs::a_stored_child_with_its_marker_left_is_recorded_at_the_next_start
+      - kind: server-test
+        ref: tests/access.rs::a_passing_failure_withdraws_the_confirmed_absence
+      - kind: server-test
+        ref: tests/access.rs::a_marker_that_cannot_be_removed_stays_confirmed
+      - kind: server-test
+        ref: tests/access.rs::repair_is_retried_in_the_background_until_the_upstream_returns
+      - kind: server-test
+        ref: tests/access.rs::content_missing_upstream_is_retried_and_its_record_removed_only_when_persistent
+      - kind: server-test
+        ref: tests/access.rs::unparsable_content_matching_its_digest_is_not_refetched
+      - kind: server-test
+        ref: tests/access.rs::a_failing_repair_does_not_block_the_others
+      - kind: server-test
+        ref: tests/access.rs::repair_waits_while_free_space_is_below_the_floor
+      - kind: server-test
+        ref: tests/access.rs::a_failing_token_endpoint_is_retried_not_given_up
+      - kind: server-test
+        ref: tests/access.rs::one_negative_answer_neither_gives_up_nor_removes_the_tag_record
+      - kind: server-test
+        ref: tests/access.rs::a_restart_counts_the_missing_answers_again
+      - kind: server-test
+        ref: tests/access.rs::many_missing_answers_in_a_short_time_do_not_remove_the_record
+      - kind: server-test
+        ref: tests/access.rs::two_missing_answers_far_apart_do_not_remove_the_record
+      - kind: server-test
+        ref: tests/access.rs::denials_and_token_failures_never_remove_the_tag_record
+      - kind: server-test
+        ref: tests/access.rs::a_denied_tag_keeps_its_record
+      - kind: server-test
+        ref: tests/access.rs::collection_resumes_once_a_missing_manifest_is_confirmed
+      - kind: server-test
+        ref: tests/access.rs::an_unreadable_manifest_is_kept_until_a_verified_refetch_replaces_it
+      - kind: server-test
+        ref: tests/access.rs::a_manifest_that_becomes_readable_is_dropped_from_the_repair_list
+      - kind: server-test
+        ref: tests/access.rs::a_single_bad_read_does_not_discard_a_healthy_manifest
+      - kind: server-test
+        ref: tests/access.rs::registering_without_layers_still_wakes_the_repair_for_a_missing_root
+      - kind: server-test
+        ref: tests/access.rs::every_source_of_a_shared_digest_is_tried
+      - kind: server-test
+        ref: tests/access.rs::a_child_shared_by_several_roots_keeps_every_source
+      - kind: server-test
+        ref: tests/access.rs::a_damaged_child_denied_by_digest_is_refetched_through_its_parent
+      - kind: server-test
+        ref: tests/access.rs::children_of_a_restored_parent_are_checked_too
+      - kind: server-test
+        ref: tests/access.rs::removing_a_tag_record_is_retried_after_a_failure
+      - kind: server-test
+        ref: tests/access.rs::a_discarded_child_is_refetched_after_an_interrupted_repair
+      - kind: server-test
+        ref: tests/access.rs::a_damaged_manifest_that_cannot_be_removed_is_still_refetched
+      - kind: server-test
+        ref: tests/access.rs::a_failing_repository_does_not_hide_another_on_the_same_upstream
+      - kind: server-test
+        ref: tests/access.rs::a_passing_failure_restarts_the_count_of_missing_answers
+      - kind: server-test
+        ref: tests/access.rs::a_record_whose_content_was_just_stored_is_not_removed
+      - kind: server-test
+        ref: tests/access.rs::a_record_denied_just_before_removal_is_kept
+      - kind: server-test
+        ref: tests/access.rs::a_failing_denial_write_does_not_stop_other_repairs
+      - kind: server-test
+        ref: tests/access.rs::collection_waits_for_a_discarded_child_to_be_refetched
+      - kind: server-test
+        ref: tests/access.rs::collection_is_not_postponed_forever_without_a_source
+      - kind: server-test
+        ref: tests/access.rs::collection_resumes_for_missing_content_without_a_source
+      - kind: server-test
+        ref: tests/access.rs::content_discarded_by_a_pass_is_retried_after_a_passing_failure
+      - kind: server-test
+        ref: tests/access.rs::a_leftover_marker_does_not_stop_collection
+      - kind: server-test
+        ref: tests/access.rs::a_discarded_child_still_blocks_collection_after_another_restart
+      - kind: test
+        ref: tests/access.rs::a_record_whose_content_arrives_during_removal_is_put_back
+      - kind: test
+        ref: src/server/repair.rs::upstreams_share_the_batch
+      - kind: server-test
+        ref: tests/access.rs::a_discarded_child_keeps_its_marker_across_a_restart
+      - kind: server-test
+        ref: tests/access.rs::collection_does_not_run_during_a_repair_pass
+      - kind: server-test
+        ref: tests/access.rs::a_discarded_manifest_without_a_source_is_dropped
+      - kind: server-test
+        ref: tests/access.rs::a_discarded_child_of_an_unreadable_parent_is_still_waiting
+      - kind: server-test
+        ref: tests/access.rs::a_held_child_does_not_postpone_collection_forever
+      - kind: server-test
+        ref: tests/access.rs::a_held_target_leaves_no_expired_deadline
+      - kind: server-test
+        ref: tests/access.rs::targets_over_the_limit_leave_no_expired_deadline
+      - kind: server-test
+        ref: tests/access.rs::pruning_keeps_the_tag_state_of_discarded_content
+      - kind: test
+        ref: src/server/repair.rs::the_next_pass_never_starts_without_a_wait
+      - kind: server-test
+        ref: tests/access.rs::low_free_space_does_not_postpone_collection_forever
+      - kind: server-test
+        ref: tests/access.rs::storing_discarded_content_by_a_request_removes_its_marker
+      - kind: server-test
+        ref: tests/access.rs::a_marker_is_kept_until_the_refetched_record_is_written
+      - kind: server-test
+        ref: tests/access.rs::a_leftover_marker_of_refetched_content_neither_stops_collection_nor_is_forgotten
+
+  - id: REQ-0100
+    title: 壊れていたことと修復の経過の記録
+    statement: システムは、保存内容の破損や読み取りの失敗を見つけた時、修復した時、後で再試行する時、上流レジストリに無いか匿名で取得できないと分かった時、およびタグの記録を消した時に、対象と結果が分かるログを出力しなければならない。同じ対象の同じ状態が続く間は、再試行のたびに出力してはならない
+    type: functional
+    status: active
+    priority: must
+    stories: [US-010]
+    depends_on: [REQ-0098, REQ-0099]
+    tags: [storage, observability]
+    rationale:
+      why: 自動で直すと、運用者は壊れたこと自体に気付けない。ディスクの不調などの原因を追えるように、何が壊れ、直ったのかをログから分かるようにする。知らせは状態が変わった時に限り、直らない状態が長く続いてもログがあふれないようにする
+      source: 2026-12-22 運用者の指示（Issue 66）
+      decided_at: 2026-12-22
+      alternatives_rejected:
+        - 直した件数だけを起動の終わりに出す方式（何が壊れたか分からない）
+        - 再試行のたびに失敗を出力する方式（上流が長く止まるとログがあふれる）
+    design_refs:
+      - https://github.com/windschord/oci-cache/pull/68
+    verification:
+      - kind: test
+        ref: src/server/repair.rs::a_record_that_becomes_unreadable_again_is_reported_again
+      - kind: server-test
+        ref: tests/platform.rs::executable_repairs_broken_storage_and_logs_it_while_upstream_is_down
+      - kind: server-test
+        ref: tests/access.rs::refetching_and_being_unavailable_are_logged
+      - kind: server-test
+        ref: tests/access.rs::a_rebuild_that_keeps_failing_is_logged_once
+      - kind: server-test
+        ref: tests/access.rs::a_discard_that_keeps_failing_is_logged_once
+
+  - id: REQ-0105
+    title: 壊れた索引ファイルの作り直し
+    statement: 起動時に索引ファイル（index.redb）が壊れていると判定できる場合、システムは壊れたファイルを 1 つだけ退避して作り直し、使用量・マニフェストの記録・拒否の導出を保存内容とタグの記録から作り直し、記録済みのタグの再検証状態を期限切れとして戻して、起動を続けなければならない。索引ファイルが無いか空で保存内容がある場合も、退避を除いて同じように扱わなければならない。取り直せないと確かめた内容を除いてマニフェストの記録が揃うまで、回収してはならない。壊れていると判定できない場合（別のプロセスが使っている、権限や空き容量の不足、装置の誤り、ファイル形式の版の違いを含む）は、作り直さずに起動を中止しなければならない
+    type: functional
+    status: active
+    priority: must
+    stories: [US-010]
+    depends_on: [REQ-0014, REQ-0025, REQ-0088, REQ-0093, REQ-0099, REQ-0100]
+    terms: [マニフェスト]
+    tags: [storage]
+    rationale:
+      why: 壊れた索引が残ると起動できず、運用者が消すまで直らない。一方、健全な索引を作り直すと記録を失うので、壊れた証拠がある場合に限る。開く時に全体の検査値を確かめ、壊れた内容を後から読んで異常終了しないようにする。記録の無い子が参照する層を、参照が無いと取り違えないように、記録が揃うまで回収しない。作り直した後も上流の障害中に保存内容を返せるように、タグの再検証状態を戻す。拒否リスト（denylist.redb）は作り直すと拒否が消えるので対象にしない
+      source: 2026-12-23 運用者の指示（Issue 69）
+      decided_at: 2026-12-23
+      alternatives_rejected:
+        - 開けない理由を問わず作り直す方式（使用中や一時的な誤りで健全な記録を失う）
+        - 検査値を確かめずに開き、開けない場合だけ作り直す方式（途中のページの破損を見つけられず、読んだ時に異常終了する）
+        - 壊れたファイルを日時つきの名前ですべて残す方式（繰り返し壊れると増え続ける）
+    design_refs:
+      - https://github.com/windschord/oci-cache/issues/69
+    verification:
+      - kind: server-test
+        ref: tests/access.rs::a_corrupted_access_index_is_rebuilt_on_startup
+      - kind: server-test
+        ref: tests/access.rs::collection_waits_until_the_records_of_a_rebuilt_index_are_complete
+      - kind: server-test
+        ref: tests/access.rs::denials_and_content_survive_when_both_indexes_are_broken
+      - kind: server-test
+        ref: tests/access.rs::a_lost_parent_holds_collection_until_its_children_are_recorded
+      - kind: server-test
+        ref: tests/access.rs::recorded_tags_are_served_stale_after_the_access_index_is_rebuilt
+      - kind: test
+        ref: tests/access.rs::the_access_index_is_not_touched_while_the_denylist_is_in_use
+      - kind: test
+        ref: src/storage/access_index.rs::a_new_index_beside_stored_content_is_marked
+      - kind: test
+        ref: src/storage/access_index.rs::only_proven_corruption_is_rebuilt
+      - kind: test
+        ref: src/storage/access_index.rs::damaged_files_are_set_aside_and_replaced
+      - kind: test
+        ref: src/storage/access_index.rs::healthy_or_unknown_files_are_left_alone
+      - kind: test
+        ref: src/storage/access_index.rs::preserving_falls_back_to_a_copy_when_links_are_unsupported

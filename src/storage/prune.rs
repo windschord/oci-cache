@@ -1,13 +1,10 @@
 //! 永続化した記録の整理（REQ-0082）。
 //!
-//! タグの再検証状態（REQ-0080）とルーティングメモ（REQ-0079）は、追加の経路しか
+//! タグの再検証状態（REQ-0107）とルーティングメモ（REQ-0106）は、追加の経路しか
 //! 無いと `index.redb` と起動時の読み込みが際限なく増える。保存内容と連動させて、
 //! 実体が残っていない記録を定期メンテナンスで削除する。基準に時間や件数の数値は
-//! 使わない。ただし現状はタグ索引の項目を消す経路が無く、退避もタグから辿れる
-//! マニフェストを消さないため、一度タグを記録したリポジトリの記録は残り続ける。
-//! 実際に整理されるのは、タグを持たないリポジトリのメモと、抜き取り検査や回収で
-//! 実体が消えたタグの状態である。保存領域の上限（REQ-0027）が記録の上限になるのは、
-//! タグ索引の整理（Issue #43）を入れてからである。
+//! 使わない。タグ索引の項目は長く参照されなければ外れる（REQ-0094）。外れた内容が
+//! 容量による退避で消えると、再検証状態とメモもここで整理される。
 //!
 //! 記録の本体は呼び出し側（`ManifestCache` / ルーティングメモ）の主記憶にある。
 //! ここでは [`Layout`] が判定に使う窓口だけを定め、判定から削除までの間に記録が
@@ -37,6 +34,8 @@ pub trait TagStateRecords: Send + Sync {
     /// 記録が `key.digest` のままで、かつ `still_prunable()` が真の時だけ、主記憶と
     /// 永続側から削除する。確認と削除は同じロックの中で行う。削除したかを返す。
     fn remove_tag_state_if(&self, key: &TagStateKey, still_prunable: &dyn Fn() -> bool) -> bool;
+    /// 記録が無ければ、期限切れの状態として記録する（REQ-0105）。
+    fn restore_expired_tag_state(&self, key: &TagStateKey);
 }
 
 /// ルーティングメモの記録（メモが実装する）。
@@ -55,6 +54,11 @@ pub enum PruneStage {
     TagStatesJudged,
     /// ルーティングメモの判定の後、削除の前。
     RoutesJudged,
+    /// 期限切れのタグの判定の後、削除の前（REQ-0094。タグ索引の排他を持っている）。
+    ExpiredTagsJudged,
+    /// 期限切れの記録から落とす内容を確かめた後、記録を書き換える前（保存の確定を
+    /// 止めている）。
+    ExpiredRecordJudged,
 }
 
 /// 節目で呼ぶ非同期の関数。完了を待ってから整理を続ける。
@@ -94,7 +98,7 @@ impl Layout {
         self.prune_hook = Some(hook);
     }
 
-    async fn at_prune_stage(&self, stage: PruneStage) {
+    pub(super) async fn at_prune_stage(&self, stage: PruneStage) {
         if let Some(hook) = &self.prune_hook {
             hook(stage).await;
         }
@@ -139,7 +143,9 @@ impl Layout {
                     },
                     Err(_) => false,
                 };
-                if !stored {
+                // 捨てて取り直しを待つ内容の記録は残す（タグの記録の作り直しと、
+                // 取り直しの起点になる）。
+                if !stored && !self.is_discarded(&state.digest) {
                     missing.push(state.clone());
                 }
             }
