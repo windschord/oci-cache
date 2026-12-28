@@ -795,6 +795,8 @@ requirements:
       - kind: server-test
         ref: tests/access.rs::a_denied_tag_keeps_its_record
       - kind: server-test
+        ref: tests/access.rs::a_404_that_names_a_denial_never_removes_the_tag_record
+      - kind: server-test
         ref: tests/access.rs::collection_resumes_once_a_missing_manifest_is_confirmed
       - kind: server-test
         ref: tests/access.rs::an_unreadable_manifest_is_kept_until_a_verified_refetch_replaces_it

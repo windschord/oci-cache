@@ -5054,6 +5054,35 @@ async fn denials_and_token_failures_never_remove_the_tag_record() {
     }
 }
 
+/// REQ-0099: 本文が認可の拒否を示す 404 が続いても、タグの記録は消さない。
+#[tokio::test]
+async fn a_404_that_names_a_denial_never_removes_the_tag_record() {
+    for code in ["DENIED", "UNAUTHORIZED"] {
+        let server = MockServer::start().await;
+        register_anonymous_v2(&server).await;
+        let img = image("c1", "l1");
+        let dir = damaged_cache(&server, &img).await;
+        Mock::given(method("GET"))
+            .and(path(format!(
+                "/v2/{REPO}/manifests/{}",
+                img.manifest_digest
+            )))
+            .respond_with(ResponseTemplate::new(404).set_body_string(format!(
+                r#"{{"errors":[{{"code":"{code}","message":"x"}}]}}"#
+            )))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        let state = restart(dir.path(), &server.uri()).await;
+        state.run_repair_once().await;
+        hourly_passes(&state, 4).await;
+        assert!(
+            index_json(dir.path()).contains(&img.manifest_digest),
+            "{code}"
+        );
+    }
+}
+
 /// REQ-0099: 拒否しているタグの記録は、404 が続いても消さない。
 #[tokio::test]
 async fn a_denied_tag_keeps_its_record() {
