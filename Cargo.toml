@@ -17,7 +17,7 @@ readme = "README.md"
 axum = { version = "0.8", features = ["http2", "macros"] }
 # axum を TLS（REQ-0054）で待ち受けさせるのに使う。rustls は reqwest 側と
 # feature を揃え、TLS スタックを二重に持たない
-axum-server = { version = "0.8", features = ["tls-rustls"] }
+axum-server = { version = "0.9", features = ["tls-rustls"] }
 # "time" は上流への問い合わせを打ち切るのに使う tokio::time::timeout に要る（REQ-0057 / REQ-0059）
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "signal", "time", "net", "sync"] }
 # blob をディスクからクライアントへ中継する際、内容全体を主記憶に載せず
