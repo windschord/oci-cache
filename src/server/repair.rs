@@ -804,7 +804,7 @@ fn definite_answer(err: &BlobFetchError) -> Option<Answer> {
         BlobFetchError::ManifestTooLarge { .. } => Some(Answer::TooLarge),
         BlobFetchError::AuthenticationRequired { .. } => Some(Answer::Denied),
         BlobFetchError::Pull { source, .. }
-            if !matches!(source, OciDistributionError::AuthenticationFailure(_))
+            if !matches!(source, OciDistributionError::AuthenticationFailure { .. })
                 && crate::cache::is_authorization_denial(err) =>
         {
             Some(Answer::Denied)

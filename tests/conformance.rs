@@ -344,8 +344,7 @@ async fn upstream_not_found_is_reported_as_404_not_502() {
 /// "404 page not found" を返す（REQ-0030 の conformance スイートを実際の
 /// docker.io に対して実行して検出した）。この場合 `oci-client` は
 /// `RegistryError`（JSON 封筒）ではなく `ServerError`（封筒の解析失敗時の
-/// 代替）を返すため、`RegistryError` のエラーコードしか見ていないと
-/// 上流の 404 を取り落として 502 にしてしまう。
+/// 代替）を返す。不存在は本文の形式やエラーコードではなく状態コードで判定する。
 #[tokio::test]
 async fn upstream_non_json_404_is_reported_as_404_not_502() {
     let server = MockServer::start().await;
@@ -372,10 +371,9 @@ async fn upstream_non_json_404_is_reported_as_404_not_502() {
 
 /// 上流が OCI のエラー封筒ではない本文で 404 以外のエラー（上流障害を
 /// 示す 5xx）を返した場合は、502 のままでなければならない。
-/// `is_upstream_not_found` の `ServerError` 分岐は `*code == 404` だけを
-/// 見ており、それ以外の `ServerError` まで 404 に広げていないことを
-/// 確かめる（CodeRabbit レビュー指摘: この分岐を広げても気づけるテストが
-/// 無かった）。
+/// `is_upstream_not_found` は状態コード 404 だけを不存在とし、それ以外まで
+/// 404 に広げていないことを確かめる（CodeRabbit レビュー指摘: この判定を
+/// 広げても気づけるテストが無かった）。
 #[tokio::test]
 async fn upstream_non_json_500_is_still_reported_as_502() {
     let server = MockServer::start().await;

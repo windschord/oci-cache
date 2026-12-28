@@ -91,6 +91,12 @@ requirements:
       - key: cache.scope
         value: public_only
     verification:
+      - kind: server-test
+        ref: tests/cache.rs::stored_content_is_not_served_when_the_upstream_status_refuses
+      - kind: server-test
+        ref: tests/cache.rs::anonymous_check_status_decides_whether_stored_content_is_served
+      - kind: server-test
+        ref: tests/cache.rs::version_check_status_after_restart_decides_whether_stored_content_is_served
       - kind: test
         ref: tests/cache.rs::authenticated_content_is_not_persisted
       - kind: test
@@ -130,6 +136,16 @@ requirements:
         ref: tests/cache.rs::expired_tag_manifest_is_served_stale_when_the_refetch_hangs
       - kind: test
         ref: tests/routing.rs::probe_separates_transient_failure_from_denial
+      - kind: server-test
+        ref: tests/cache.rs::stored_content_is_not_served_when_the_upstream_status_refuses
+      - kind: server-test
+        ref: tests/cache.rs::stored_content_is_served_stale_when_the_upstream_status_is_temporary
+      - kind: server-test
+        ref: tests/cache.rs::uncached_manifest_response_follows_the_upstream_status
+      - kind: server-test
+        ref: tests/cache.rs::anonymous_check_status_decides_whether_stored_content_is_served
+      - kind: server-test
+        ref: tests/cache.rs::version_check_status_after_restart_decides_whether_stored_content_is_served
 
   - id: REQ-0015
     title: タグ参照マニフェストの既定有効期間

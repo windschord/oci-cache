@@ -64,6 +64,8 @@ pub enum BlobFetchError {
     AnonymousAccessUnavailable {
         upstream: String,
         repository: String,
+        /// 確認への応答の状態コード。応答を受け取れなかった時は `None`。
+        status: Option<u16>,
     },
     #[error("上流レジストリ '{upstream}' からの blob 取得に失敗しました")]
     Pull {
@@ -422,19 +424,12 @@ impl OciBlobSource {
                             .await
                         }
                     };
-                // 応答は4通りに分ける（Opus によるセキュリティレビュー
-                // 2回目の指摘）。401/403（または JWT の `access` が空）は
-                // 明確な拒否として扱い（stale フォールバックもしない。
-                // 既存の `is_authorization_denial` と同じ扱い）、404 は
-                // 「この対象自体が存在しない」という確定情報として区別する
-                // （恒久的な上流障害ではないため 502 ではなく 404 を返し、
-                // またタグ参照の再検証ではこれを一般の `Err` と同じく
-                // stale フォールバック対象とする — 既存の
-                // `pull_manifest_raw` 自体が 404 を返す場合と同じ扱いに
-                // 揃える）。それ以外（429・5xx・通信エラー等）は「確認
-                // できなかった」だけであり、上流の一時的な不調にすぎない
-                // 可能性があるため、こちらも stale フォールバック対象に
-                // する（一時的な不調を非公開化と誤認してはならない）。
+                // 応答は4通りに分ける。401/403（または JWT の `access` が空）は
+                // 拒否、404 は「この対象自体が存在しない」という確定情報として
+                // 区別する（502 ではなく 404 を返す）。それ以外は状態コードを
+                // 添えて「確認できなかった」とする。タグの再検証で保存済みの内容を
+                // 返せるかは、`manifest::allows_stale` が状態コードで決める
+                // （429・5xx・通信の失敗は返せる）。
                 match outcome {
                     AnonymousAccessOutcome::Allowed => {}
                     AnonymousAccessOutcome::Denied => {
@@ -449,8 +444,9 @@ impl OciBlobSource {
                             repository: repository.to_string(),
                         });
                     }
-                    AnonymousAccessOutcome::Unavailable => {
+                    AnonymousAccessOutcome::Unavailable(status) => {
                         return Err(BlobFetchError::AnonymousAccessUnavailable {
+                            status,
                             upstream: upstream.id.clone(),
                             repository: repository.to_string(),
                         });
@@ -713,7 +709,7 @@ impl OciBlobSource {
             // も同一ダイジェストの取得ロック（単一化、REQ-0051 と同じ
             // 仕組み）を無期限に握ったままになる（CodeRabbit レビュー
             // 指摘）。期限切れは下の `send().await` の失敗として扱われ、
-            // 既存の `Unavailable` 経路（stale フォールバックを妨げない）
+            // `Unavailable(None)` の経路（stale フォールバックを妨げない）
             // にそのまま乗る。
             .timeout(ANONYMOUS_ACCESS_PROBE_TIMEOUT);
         if let Some(media_types) = accept {
@@ -729,7 +725,7 @@ impl OciBlobSource {
                 .map_err(Into::into),
         };
         let Ok((response, followed)) = answer else {
-            return (AnonymousAccessOutcome::Unavailable, false);
+            return (AnonymousAccessOutcome::Unavailable(None), false);
         };
         let status = response.status();
         let is_trusted_redirect = accept.is_none()
@@ -755,10 +751,8 @@ impl OciBlobSource {
         {
             AnonymousAccessOutcome::Denied
         } else {
-            // 429・5xx・その他の予期しない応答。上流の一時的な不調の
-            // 可能性があり、非公開化（Denied）と区別する
-            // （セキュリティレビュー2回目の指摘）。
-            AnonymousAccessOutcome::Unavailable
+            // そのほかの応答。非公開化（Denied）とは区別し、状態コードを添える。
+            AnonymousAccessOutcome::Unavailable(Some(status.as_u16()))
         };
         (outcome, followed)
     }
@@ -915,10 +909,8 @@ enum AnonymousAccessOutcome {
     /// 対象そのものが存在しない（404）。恒久的な上流障害ではないため
     /// `AuthenticationRequired`（502 扱い）とは区別する。
     NotFound,
-    /// 確認できなかった（429・5xx・通信エラー等）。上流の一時的な不調の
-    /// 可能性があるため、非公開化（Denied）と区別し stale フォール
-    /// バックを妨げない。
-    Unavailable,
+    /// 確認できなかった。持つのは応答の状態コード（応答を受け取れなければ `None`）。
+    Unavailable(Option<u16>),
 }
 
 impl Default for OciBlobSource {
@@ -1197,8 +1189,8 @@ pub(crate) async fn read_capped_body(
     Ok(body.freeze())
 }
 
-/// 200 以外の応答を、`oci-client`（`validate_registry_response`）と同じ種類の
-/// 誤りへ写す。呼び出し側の分類（認可の拒否・不存在）がその型に依るため。
+/// 200 以外の応答を `oci-client` の誤りの型へ写す。呼び出し側の分類（認可の拒否・
+/// 不存在）は、写した誤りが持つ状態コードで行う。3xx は `ServerError` にする。
 fn registry_error(status: reqwest::StatusCode, body: &[u8], url: &str) -> OciDistributionError {
     match status {
         reqwest::StatusCode::UNAUTHORIZED => OciDistributionError::UnauthorizedError {
@@ -1212,6 +1204,7 @@ fn registry_error(status: reqwest::StatusCode, body: &[u8], url: &str) -> OciDis
         s if s.is_client_error() => {
             match serde_json::from_slice::<oci_client::errors::OciEnvelope>(body) {
                 Ok(envelope) => OciDistributionError::RegistryError {
+                    code: s.as_u16(),
                     envelope,
                     url: url.to_string(),
                 },
@@ -1230,8 +1223,7 @@ fn registry_error(status: reqwest::StatusCode, body: &[u8], url: &str) -> OciDis
     }
 }
 
-/// 受信したマニフェスト本文のダイジェストを検証して返す（`oci-client` の
-/// `validate_digest` と同じ規則）。上流が付けた `Docker-Content-Digest` と要求の
+/// 受信したマニフェスト本文のダイジェストを検証して返す。上流が付けた `Docker-Content-Digest` と要求の
 /// ダイジェストの双方があれば両方と照合し、どちらも無ければ sha256 を計算する。
 /// 受け付けるのは、保存と取得の経路が扱う sha256 / sha512 だけ（`crate::names::is_valid_digest`。
 /// 他の名前で保存すると、退避の対象から漏れる）。上流の sha384 を拒むのは意図した
@@ -2649,7 +2641,7 @@ mod credential_redirect_tests {
 
         assert!(matches!(
             outcome,
-            super::AnonymousAccessOutcome::Unavailable
+            super::AnonymousAccessOutcome::Unavailable(None)
         ));
     }
 

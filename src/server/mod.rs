@@ -22,8 +22,8 @@ use metrics_exporter_prometheus::PrometheusHandle;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use crate::cache::{
-    BlobFetchError, BlobSupply, FreeSpaceFn, ManifestCache, ManifestFetchError, ManifestReference,
-    OciBlobSource,
+    upstream_status, BlobFetchError, BlobSupply, FreeSpaceFn, ManifestCache, ManifestFetchError,
+    ManifestReference, OciBlobSource,
 };
 use crate::registry_auth::UpstreamTimeouts;
 use crate::routing::{
@@ -31,7 +31,7 @@ use crate::routing::{
 };
 use crate::storage::{DenyIndex, Layout};
 use crate::ui::{CacheStats, RefreshGate};
-use oci_client::errors::{OciDistributionError, OciErrorCode};
+use oci_client::errors::OciDistributionError;
 
 mod admin;
 pub mod admin_guard;
@@ -1038,34 +1038,12 @@ fn upstream_error_status(err: &BlobFetchError) -> StatusCode {
     }
 }
 
-/// 上流の 404 は、blob とマニフェストで異なる形の誤りになる。
-/// マニフェスト取得（`pull_manifest_raw`）は本文を OCI のエラー封筒として
-/// 解釈するため `RegistryError` になるが、blob 取得は
-/// `reqwest::Response::error_for_status` を経由するため本文を解釈せず
-/// `RequestError` になる。両方を見なければ blob の 404 を取り落とす。
+/// 上流が 404 で答えたか。本文の形式やエラーコードによらず状態コードで判定する。
+/// blob の取得は `RequestError`、マニフェストの取得は `RegistryError`（OCI の誤りの
+/// 封筒）か `ServerError`（封筒でない本文。例: Docker Hub はタグ名の構文検証に失敗した
+/// 参照に素の "404 page not found" を返す）になり、いずれも状態コードを持つ。
 fn is_upstream_not_found(err: &OciDistributionError) -> bool {
-    match err {
-        OciDistributionError::RequestError(err) => {
-            err.status() == Some(reqwest::StatusCode::NOT_FOUND)
-        }
-        OciDistributionError::RegistryError { envelope, .. } => envelope.errors.iter().any(|e| {
-            matches!(
-                e.code,
-                OciErrorCode::ManifestUnknown
-                    | OciErrorCode::BlobUnknown
-                    | OciErrorCode::NameUnknown
-            )
-        }),
-        // 上流が OCI のエラー封筒ではない本文で 404 を返す場合（例:
-        // Docker Hub はタグ名の構文検証に失敗した参照に対し、JSON ではない
-        // 素の "404 page not found" を返す）、oci-client は封筒の解析に
-        // 失敗して `ServerError` へ落ちる（`validate_registry_response`
-        // 参照）。本文の形式にかかわらず上流が 404 を返したことに変わりは
-        // ないため、同様に扱う（実際の docker.io への conformance スイート
-        // 実行で検出）。
-        OciDistributionError::ServerError { code, .. } => *code == 404,
-        _ => false,
-    }
+    upstream_status(err) == Some(404)
 }
 
 /// `Accept` ヘッダの値をメディアタイプの一覧へ分解する（REQ-0033）。
