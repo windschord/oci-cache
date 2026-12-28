@@ -834,7 +834,7 @@ async fn ns_hint_for_ghcr_and_quay_reaches_each_upstream_without_rewriting_the_r
     assert!(docker_server.received_requests().await.unwrap().is_empty());
 }
 
-// ルーティングメモの再起動後の保持（REQ-0079）。
+// ルーティングメモの再起動後の保持（REQ-0106）。
 //
 // 「再起動」は、同じデータディレクトリに対して `AppState` を作り直すことで
 // 表す。`index.redb` は同時に 1 か所しか開けないので、先に作った状態は
@@ -897,7 +897,7 @@ fn restart_state(
     Arc::new(oci_cache::server::AppState::new(config, root))
 }
 
-/// REQ-0079: 再起動の後も、記録された上流へ直接問い合わせる（探索しない）。
+/// REQ-0106: 再起動の後も、記録された上流へ直接問い合わせる（探索しない）。
 #[tokio::test]
 async fn routing_memo_survives_restart_through_the_server() {
     let (docker, docker_server) = spawn_upstream("docker.io").await;
@@ -929,7 +929,7 @@ async fn routing_memo_survives_restart_through_the_server() {
     );
 }
 
-/// REQ-0079 / REQ-0058: 再起動で設定順序が変わっていれば、保持した記録を破棄する。
+/// REQ-0106 / REQ-0058: 再起動で設定順序が変わっていれば、保持した記録を破棄する。
 #[tokio::test]
 async fn routing_memo_is_discarded_on_restart_when_upstream_order_changed() {
     let (docker, docker_server) = spawn_upstream("docker.io").await;
@@ -957,7 +957,7 @@ async fn routing_memo_is_discarded_on_restart_when_upstream_order_changed() {
     assert_eq!(manifest_requests(&docker_server, repo, "v2").await, 0);
 }
 
-/// REQ-0079 / REQ-0058: 上流の id と順序が同じでも、再起動で接続先（`base_url`）が
+/// REQ-0106 / REQ-0058: 上流の id と順序が同じでも、再起動で接続先（`base_url`）が
 /// 変わっていれば、旧い接続先で記録したメモは使わず、新しい接続先を探索する。
 #[tokio::test]
 async fn routing_memo_is_discarded_on_restart_when_upstream_base_url_changed() {
@@ -990,7 +990,7 @@ async fn routing_memo_is_discarded_on_restart_when_upstream_base_url_changed() {
     );
 }
 
-/// REQ-0079 / REQ-0056: 破棄した記録は、再起動後に復活しない。古い世代からの
+/// REQ-0106 / REQ-0056: 破棄した記録は、再起動後に復活しない。古い世代からの
 /// 書き込みは永続側にも反映しない。
 #[test]
 fn discarded_routing_memo_entry_stays_discarded_after_restart() {
@@ -1018,4 +1018,105 @@ fn discarded_routing_memo_entry_stays_discarded_after_restart() {
     // 同じ設定順序なら破棄されない。
     memo.activate_order("docker.io\0ghcr.io");
     assert_eq!(memo.get("acme/kept").as_deref(), Some("ghcr.io"));
+}
+
+/// 存在確認は、別のホストへのリダイレクトを追わない（REQ-0108）。3xx は想定外の応答
+/// （`Denied`）として扱う。
+#[tokio::test]
+async fn probe_does_not_follow_redirects_to_another_host() {
+    let (docker, docker_server) = spawn_upstream("docker.io").await;
+    let (_, elsewhere) = spawn_upstream("ghcr.io").await;
+    let repo = "library/nginx";
+    Mock::given(method("GET"))
+        .and(path(format!("/v2/{repo}/tags/list")))
+        .respond_with(ResponseTemplate::new(302).insert_header(
+            "Location",
+            format!(
+                "{}/v2/{repo}/tags/list",
+                elsewhere.uri().replace("127.0.0.1", "localhost")
+            ),
+        ))
+        .mount(&docker_server)
+        .await;
+    register_found(&elsewhere, repo).await;
+
+    let probe = HttpUpstreamProbe::with_timeouts(oci_cache::UpstreamTimeouts::default());
+    let outcome = probe.probe(&docker, repo).await;
+
+    assert_eq!(outcome, ProbeOutcome::Denied);
+    assert!(elsewhere.received_requests().await.unwrap().is_empty());
+}
+
+/// REQ-0095: ネガティブキャッシュは設定された件数を超えると古い記録から捨てる。
+/// 設定ファイルの値が、組み立てたサーバの探索の回数に効くことで確かめる。
+#[tokio::test]
+async fn negative_cache_drops_the_oldest_record_beyond_the_configured_limit() {
+    let (docker, docker_server) = spawn_upstream("docker.io").await;
+    for repo in ["library/a", "library/b", "library/c"] {
+        register_not_found(&docker_server, repo).await;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("config.toml");
+    std::fs::write(
+        &file,
+        format!(
+            "[storage]\npath = \"{}\"\n[routing]\nnegative_cache_max_entries = 2\n",
+            dir.path().join("data").display()
+        ),
+    )
+    .unwrap();
+    let mut config = oci_cache::config::Config::load(&file).unwrap();
+    config.routing = RoutingConfig {
+        upstreams: vec![docker],
+        ..Default::default()
+    };
+    let app =
+        oci_cache::server::build_router(oci_cache::server::AppState::from_config(&config).unwrap());
+
+    // a, b を記録し、c の記録で最も古い a が捨てられる。b と c は残る
+    for repo in [
+        "library/a",
+        "library/b",
+        "library/c",
+        "library/b",
+        "library/c",
+    ] {
+        assert_eq!(
+            get_manifest(&app, repo, "latest").await,
+            StatusCode::NOT_FOUND
+        );
+    }
+    let probes = |repo: &'static str| {
+        let server = &docker_server;
+        async move {
+            let wanted = format!("/v2/{repo}/tags/list");
+            let requests = server.received_requests().await.unwrap();
+            requests.iter().filter(|r| r.url.path() == wanted).count()
+        }
+    };
+    assert_eq!(probes("library/b").await, 1);
+    assert_eq!(probes("library/c").await, 1);
+
+    assert_eq!(
+        get_manifest(&app, "library/a", "latest").await,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(probes("library/a").await, 2, "捨てた記録は再び探索する");
+}
+
+/// REQ-0095: 件数の上限の既定は 10,000 件で、1 以上の整数だけを受け付ける。
+#[test]
+fn negative_cache_limit_defaults_to_10000_and_rejects_invalid_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("config.toml");
+    let load = |body: &str| {
+        std::fs::write(&file, body).unwrap();
+        oci_cache::config::Config::load(&file)
+    };
+
+    assert_eq!(load("").unwrap().negative_cache_max_entries, 10_000);
+    for value in ["0", "-1", "1000001"] {
+        let body = format!("[routing]\nnegative_cache_max_entries = {value}\n");
+        assert!(load(&body).is_err(), "{value} を受け付けた");
+    }
 }
