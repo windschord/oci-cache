@@ -547,7 +547,7 @@ impl OciBlobSource {
     /// pull の回数制限に数えないため、`GET` の前にこれで済ませられれば回数制限を
     /// 消費しない。
     ///
-    /// ダイジェストが分からない場合、呼び出し側は `GET` で取り直す。401 / 403 / 404 は
+    /// ダイジェストが分からない場合、呼び出し側は `GET` で取り直す。401 / 403 / 404 / 410 / 451 は
     /// [`HeadAnswer::Refused`] で区別し、`GET` が成功しない時の応答に使う。
     /// `HEAD` 非対応の上流もありうるので、そのほかの失敗は [`HeadAnswer::Unknown`]。
     /// `auth` は `resolve_auth` が返したもの（匿名アクセスの確認を通過済み）。
@@ -569,7 +569,7 @@ impl OciBlobSource {
             return HeadAnswer::Unknown;
         };
         let status = response.status().as_u16();
-        if matches!(status, 401 | 403 | 404) {
+        if matches!(status, 401 | 403 | 404 | 410 | 451) {
             return HeadAnswer::Refused(status);
         }
         if !response.status().is_success() {
@@ -911,7 +911,7 @@ fn decode_base64url(input: &str) -> Option<Vec<u8>> {
 pub(crate) enum HeadAnswer {
     /// 上流が示した現在のダイジェスト。
     Digest(String),
-    /// 401 / 403 / 404。
+    /// 401 / 403 / 404 / 410 / 451。
     Refused(u16),
     /// どちらとも分からない。
     Unknown,

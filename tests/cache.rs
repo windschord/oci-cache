@@ -2615,13 +2615,13 @@ fn status_for_refused_head(head_status: u16) -> axum::http::StatusCode {
     }
 }
 
-/// REQ-0013 / REQ-0014: 再検証の `HEAD` が 401 / 403 / 404 で、続く `GET` が成功
+/// REQ-0013 / REQ-0014: 再検証の `HEAD` が 401 / 403 / 404 / 410 / 451 で、続く `GET` が成功
 /// しない（429、5xx、時間切れ、本文を受け入れられない応答）時は、`HEAD` の状態コードで応答を決め、保存済みの
 /// 内容は返さない。クライアントの `GET` と `HEAD` で同じ。
 #[tokio::test]
 async fn refused_head_decides_the_response_when_get_does_not_succeed() {
     let mut wrong = Vec::new();
-    for head_status in [401u16, 403, 404] {
+    for head_status in [401u16, 403, 404, 410, 451] {
         let gets = [
             ("429", ResponseTemplate::new(429)),
             ("503", ResponseTemplate::new(503)),
@@ -2702,7 +2702,7 @@ async fn refused_head_decides_concurrent_requests_and_requests_after_restart() {
     }
 }
 
-/// REQ-0014: `HEAD` の 401 / 403 / 404 以外の失敗は、`HEAD` に対応しない上流も
+/// REQ-0014: `HEAD` の 401 / 403 / 404 / 410 / 451 以外の失敗は、`HEAD` に対応しない上流も
 /// ありうるので応答を左右せず、`GET` の一時的な失敗では保存済みの内容を返す。
 #[tokio::test]
 async fn other_head_failures_leave_stale_to_the_get_result() {

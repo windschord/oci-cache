@@ -838,8 +838,9 @@ impl ManifestCache {
         // 数えられない）。不一致・確認できない場合は下の `GET` で取り直す。
         // REQ-0017 の強制再取得は、利用者が内容そのものの取り直しを求める
         // 操作のため `HEAD` で済ませず、常に `GET` する。
-        // REQ-0013 / REQ-0014: `HEAD` が 401 / 403 / 404 の場合も `GET` を試みる。
-        // `GET` が成功しなければ、保存済みの内容は返さず、この状態コードで応答する。
+        // REQ-0013 / REQ-0014: `HEAD` が 401 / 403 / 404 / 410 / 451 の場合も `GET` を試みる。
+        // `GET` が成功しなければ、保存済みの内容は返さない。`GET` の失敗が stale の
+        // 対象（[`allows_stale`]）なら、この状態コードで応答する。
         let mut refused_by_head = None;
         if !force && use_head {
             let stored = self.tag_state.lock().unwrap().get(&key).cloned();
@@ -847,7 +848,7 @@ impl ManifestCache {
                 if let Ok(content) = self.read_stored(&state.digest).await {
                     let media_type = parse_media_type(&content);
                     if is_acceptable(media_type.as_deref(), accept) {
-                        // REQ-0013: 認可の拒否は stale にも `GET` にも回さず返す。
+                        // REQ-0013: 匿名で読めることの確認の拒否や不存在は、`GET` へ進まず返す。
                         let head = self
                             .source
                             .head_digest_by_tag(upstream, repository, tag, &fetch_types)
@@ -1268,7 +1269,7 @@ fn allows_stale(err: &BlobFetchError) -> bool {
     !status.is_some_and(is_refusal_status)
 }
 
-/// `HEAD` の 401 / 403 / 404 を、応答を決める失敗にする。
+/// `HEAD` の 401 / 403 / 404 / 410 / 451 を、応答を決める失敗にする。
 fn head_refusal(status: u16, upstream: &Upstream, repository: &str) -> BlobFetchError {
     let upstream = upstream.id.clone();
     let repository = repository.to_string();
