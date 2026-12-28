@@ -14,6 +14,12 @@ updates:
     # 互換を保つ更新は 1 本にまとめる。どれも Cargo.lock を触るので、別々だと
     # 1 本入れるたびに残りが rebase と CI（docker.io へ取得しにいく conformance を含む）を繰り返す
     groups:
+      # metrics の出力側は、対応する版の metrics に記録された値だけを出すので、
+      # 2つは同じ PR で上げる。cargo の 0.x の小版の更新は非互換として扱われ
+      # cargo-compatible に入らないため、update-types を絞らない専用の組にする。
+      # 両方に合う依存は先に書いた組に入るので、この順で置く
+      metrics:
+        patterns: [metrics, metrics-exporter-prometheus]
       cargo-compatible:
         update-types: [minor, patch]
 
