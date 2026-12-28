@@ -1,6 +1,6 @@
 //! リポジトリ参照とタグの形式検証。
 //!
-//! 取得要求のパスから取り出した文字列は、拒否リストの照合（REQ-0060）に使う
+//! 取得要求のパスから取り出した文字列は、拒否リストの照合（REQ-0093）に使う
 //! のと同じ文字列で、上流への URL の組み立てにも使われる。URL の組み立て
 //! （`url` クレートの解析）は `.` / `..` / `%2e` の区切りの畳み込み、`\` の
 //! `/` への読み替え、タブ・改行の除去を行うため、文字列のまま照合すると、
@@ -81,6 +81,17 @@ pub fn is_valid_tag(tag: &str) -> bool {
         .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
         && tag.len() <= MAX_TAG_LEN
+}
+
+/// 内容から計算したダイジェストが `digest` と一致するか。扱えないアルゴリズムは
+/// 不一致とする。
+pub(crate) fn digest_matches(digest: &str, content: &[u8]) -> bool {
+    use sha2::Digest;
+    match digest.split_once(':') {
+        Some(("sha256", hex_part)) => hex::encode(sha2::Sha256::digest(content)) == hex_part,
+        Some(("sha512", hex_part)) => hex::encode(sha2::Sha512::digest(content)) == hex_part,
+        _ => false,
+    }
 }
 
 #[cfg(test)]

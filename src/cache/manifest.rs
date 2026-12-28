@@ -12,14 +12,14 @@
 //! 再検証状態を持つ。この状態の永続化（`index.redb`）は保存領域を扱う
 //! フェーズ（REQ-0020）で行う。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use oci_client::errors::{DigestError, OciDistributionError, OciErrorCode};
-use oci_client::secrets::RegistryAuth;
-use oci_client::{Reference, RegistryOperation};
+use oci_client::Reference;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 use crate::routing::Upstream;
@@ -86,14 +86,80 @@ pub enum ManifestFetchError {
     NotAcceptable,
 }
 
+/// REQ-0087: 受け取るマニフェストの大きさの既定の上限（バイト）。
+pub const DEFAULT_MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
+
+/// マニフェスト（Image Manifest / Image Index）のうち、このシステムが読む項目
+/// だけを持つ型。他の項目（annotations など）は読み飛ばす。値全体を汎用の木
+/// （`serde_json::Value`）へ展開すると、本文の大きさと入れ子の深さに比例して
+/// 解析の資源を使うため（REQ-0087）。
+#[derive(Debug, Default, serde::Deserialize)]
+pub(crate) struct ManifestDoc {
+    #[serde(rename = "schemaVersion")]
+    schema_version: Option<i64>,
+    #[serde(rename = "mediaType")]
+    media_type: Option<String>,
+    config: Option<DescriptorDoc>,
+    layers: Option<Vec<DescriptorDoc>>,
+    manifests: Option<Vec<DescriptorDoc>>,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct DescriptorDoc {
+    digest: Option<String>,
+}
+
+impl ManifestDoc {
+    /// 本文を解釈する。解釈できなければ `None`（入れ子が深すぎる本文を含む。
+    /// `serde_json` の再帰の上限が働く）。
+    pub(crate) fn parse(content: &[u8]) -> Option<Self> {
+        serde_json::from_slice(content).ok()
+    }
+
+    pub(crate) fn media_type(&self) -> Option<&str> {
+        self.media_type.as_deref()
+    }
+
+    /// config・layers が指すダイジェスト（マニフェストが指す葉）。
+    pub(crate) fn leaf_digests(&self) -> Vec<String> {
+        let config = self.config.iter();
+        let layers = self.layers.iter().flatten();
+        config
+            .chain(layers)
+            .filter_map(|descriptor| descriptor.digest.clone())
+            .collect()
+    }
+
+    /// Image Index の子マニフェストのダイジェスト。
+    pub(crate) fn child_digests(&self) -> Vec<String> {
+        self.manifests
+            .iter()
+            .flatten()
+            .filter_map(|descriptor| descriptor.digest.clone())
+            .collect()
+    }
+
+    /// マニフェストの形をしているか（REQ-0088 の既存内容の記録で、blob を
+    /// 取り込まないために使う）。`schemaVersion` が 2 で、既知のメディアタイプ
+    /// を持つか、config・layers・manifests のいずれかを持つもの。
+    pub(crate) fn looks_like_manifest(&self) -> bool {
+        self.schema_version == Some(2)
+            && (self.media_type().is_some_and(is_known_manifest_media_type)
+                || self.config.is_some()
+                || self.layers.is_some()
+                || self.manifests.is_some())
+    }
+}
+
+/// このシステムが応答の `Content-Type` に使ってよいマニフェストのメディアタイプか。
+pub(crate) fn is_known_manifest_media_type(media_type: &str) -> bool {
+    ACCEPTED_MEDIA_TYPES.contains(&media_type)
+}
+
 /// 本文から `mediaType` フィールドを取り出す。解釈できない、または
 /// フィールドが無ければ `None`（REQ-0033: 無ければ Accept で制限しない）。
 fn parse_media_type(content: &[u8]) -> Option<String> {
-    serde_json::from_slice::<serde_json::Value>(content)
-        .ok()?
-        .get("mediaType")?
-        .as_str()
-        .map(str::to_string)
+    ManifestDoc::parse(content)?.media_type
 }
 
 /// `media_type` が `accept`（クライアントが指定した Accept の範囲）に
@@ -112,11 +178,16 @@ fn is_acceptable(media_type: Option<&str>, accept: Option<&[&str]>) -> bool {
 /// クライアント・認証方式のキャッシュを共有するため、それを包んで使う。
 struct OciManifestSource {
     inner: Arc<OciBlobSource>,
+    /// REQ-0087: 受け取るマニフェストの大きさの上限（バイト）。
+    max_bytes: AtomicU64,
 }
 
 impl OciManifestSource {
     fn new(inner: Arc<OciBlobSource>) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            max_bytes: AtomicU64::new(DEFAULT_MAX_MANIFEST_BYTES),
+        }
     }
 
     async fn pull(
@@ -143,34 +214,19 @@ impl OciManifestSource {
                 Some(accepted_media_types),
             )
             .await?;
-        let (client, _registry) = self.inner.client_and_registry(upstream)?;
-
-        // `oci_client::Client` はトークンを `(registry, repository, operation)`
-        // で分けてキャッシュするが、`RegistryAuth::Bearer` を渡した場合の
-        // 内部の再交渉ロジックは、リポジトリを見ずに渡された値をそのまま
-        // 返す（`_auth` 参照）。`store_auth_if_needed` が保持する認証情報は
-        // レジストリ単位のため、ここで明示的に `client.auth` を呼んで
-        // このリポジトリのキーへ確実に登録しないと、同じ `Client`
-        // （＝同じ上流）で複数のリポジトリを扱った際、後発のリポジトリが
-        // 別のリポジトリ用のトークンを誤って使い回す（blob 取得
-        // （`OciBlobSource::fetch_into`）と同じ理由で必要）。
-        if !matches!(auth, RegistryAuth::Anonymous) {
-            client
-                .auth(reference, &auth, RegistryOperation::Pull)
-                .await
-                .map_err(|source| BlobFetchError::Auth {
-                    upstream: upstream.id.clone(),
-                    source,
-                })?;
-        }
-
-        client
-            .pull_manifest_raw(reference, &auth, accepted_media_types)
+        // REQ-0087: 本文は読み進めながら大きさを数え、上限を超えたら打ち切る
+        // （`oci-client` の `pull_manifest_raw` は本文を丸ごと読むため使わない）。
+        self.inner
+            .get_manifest_capped(
+                upstream,
+                repository,
+                object_ref,
+                reference.digest(),
+                &auth,
+                accepted_media_types,
+                self.max_bytes.load(Ordering::Relaxed),
+            )
             .await
-            .map_err(|source| BlobFetchError::Pull {
-                upstream: upstream.id.clone(),
-                source,
-            })
     }
 
     /// タグ参照で取得する（REQ-0011 の再検証で使う）。呼び出し側が結果を
@@ -185,7 +241,7 @@ impl OciManifestSource {
         tag: &str,
         accepted_media_types: &[&str],
     ) -> Result<(bytes::Bytes, String), BlobFetchError> {
-        let (_client, registry) = self.inner.client_and_registry(upstream)?;
+        let registry = self.inner.registry_of(upstream)?;
         let reference = Reference::with_tag(registry, repository.to_string(), tag.to_string());
         self.pull(upstream, repository, &reference, accepted_media_types)
             .await
@@ -242,7 +298,7 @@ impl OciManifestSource {
         repository: &str,
         digest: &str,
     ) -> Result<bytes::Bytes, BlobFetchError> {
-        let (_client, registry) = self.inner.client_and_registry(upstream)?;
+        let registry = self.inner.registry_of(upstream)?;
         let reference =
             Reference::with_digest(registry, repository.to_string(), digest.to_string());
         let (content, _returned_digest) = self
@@ -284,7 +340,7 @@ impl BlobSource for ManifestByDigestSource {
 struct TagState {
     digest: String,
     /// 最終再検証の時刻。`None` は「いつか分からないので期限切れとして扱う」
-    /// （再起動で読み込んだ状態の時計が戻っていた場合など。REQ-0080）。
+    /// （再起動で読み込んだ状態の時計が戻っていた場合など。REQ-0107）。
     fetched_at: Option<tokio::time::Instant>,
 }
 
@@ -339,6 +395,35 @@ impl crate::storage::TagStateRecords for TagStateRecordsHandle {
         }
         true
     }
+
+    fn restore_expired_tag_state(&self, key: &crate::storage::TagStateKey) {
+        let mut tag_state = self.tag_state.lock().unwrap();
+        let map_key = (
+            key.upstream.clone(),
+            key.repository.clone(),
+            key.tag.clone(),
+        );
+        if tag_state.contains_key(&map_key) {
+            return;
+        }
+        tag_state.insert(
+            map_key,
+            TagState {
+                digest: key.digest.clone(),
+                fetched_at: None,
+            },
+        );
+        if let Some(index) = &self.persist {
+            index.record_tag_state(&StoredTagState {
+                upstream: key.upstream.clone(),
+                repository: key.repository.clone(),
+                tag: key.tag.clone(),
+                digest: key.digest.clone(),
+                // 未来の時刻は、読み込む時に期限切れになる。
+                fetched_at_unix_ms: u64::MAX,
+            });
+        }
+    }
 }
 
 /// マニフェストのキャッシュ。
@@ -353,8 +438,37 @@ pub struct ManifestCache {
     /// 保存した内容を別の上流への要求にも誤って使い回す）。
     tag_state: SharedTagStates,
     tag_ttl: Duration,
-    /// 再検証状態の永続化先（REQ-0080）。`None` なら主記憶だけ。
+    /// 再検証状態の永続化先（REQ-0107）。`None` なら主記憶だけ。
     persist: Option<Arc<AccessIndex>>,
+    /// 永続化先が無い時の、マニフェストとして保存したダイジェストの記録
+    /// （REQ-0088）。永続化先がある時は、そちらが記録を持つ。
+    local_records: Mutex<HashSet<String>>,
+    /// 記録の無いダイジェスト参照の初回取得を、ダイジェストごとに 1 本へまとめる
+    /// ための待ち合わせ（REQ-0088 / US-004）。同じ内容を同時に要求されても、
+    /// 上流への問い合わせ（回数制限を消費する）は 1 回で済ませる。
+    confirm_flights: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+}
+
+/// `confirm_flights` の予約。drop（キャンセル時を含む）で、待っている呼び出しが
+/// 無ければ表から外す。
+struct ConfirmReservation {
+    map: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    digest: String,
+    entry: Option<Arc<tokio::sync::Mutex<()>>>,
+}
+
+impl Drop for ConfirmReservation {
+    fn drop(&mut self) {
+        // 自分の参照を先に手放し、残りが表の 1 本だけなら待ち手はいない。
+        drop(self.entry.take());
+        let mut map = self.map.lock().unwrap();
+        if map
+            .get(&self.digest)
+            .is_some_and(|entry| Arc::strong_count(entry) == 1)
+        {
+            map.remove(&self.digest);
+        }
+    }
 }
 
 impl ManifestCache {
@@ -379,10 +493,78 @@ impl ManifestCache {
             tag_state: Arc::new(Mutex::new(HashMap::new())),
             tag_ttl,
             persist: None,
+            local_records: Mutex::new(HashSet::new()),
+            confirm_flights: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
-    /// 再検証状態を `index` へも保持する（REQ-0080）。保持済みの状態を読み込み、
+    /// REQ-0087: 受け取るマニフェストの大きさの上限（バイト）を差し替える。
+    pub fn set_max_manifest_bytes(&mut self, max_bytes: u64) {
+        self.source.max_bytes.store(max_bytes, Ordering::Relaxed);
+    }
+
+    /// REQ-0087: 受け取るマニフェストの大きさの上限（バイト）。
+    pub fn max_manifest_bytes(&self) -> u64 {
+        self.source.max_bytes.load(Ordering::Relaxed)
+    }
+
+    /// REQ-0088: `digest` がマニフェストとして保存した内容として記録されているか。
+    fn is_recorded(&self, digest: &str) -> bool {
+        match &self.persist {
+            Some(index) => index.is_manifest(digest),
+            None => self.local_records.lock().unwrap().contains(digest),
+        }
+    }
+
+    /// REQ-0088: マニフェストとして保存した内容として記録する。
+    fn record(&self, digest: &str, size: usize) {
+        match &self.persist {
+            Some(index) => {
+                // 使用量の表示（REQ-0042）は索引の合計を使うので、保存した内容を
+                // 配信しない場合もサイズを記録する。保存したばかりの内容は、最も
+                // 新しい参照として扱う（REQ-0023）。
+                // 印と合わせて 1 回で記録し、実体が既に無ければ両方を外す。
+                match self.digest_store.blob_path(digest) {
+                    Ok(path) => {
+                        index.record_stored_manifest(digest, size as u64, &path);
+                    }
+                    Err(_) => index.record_manifest(digest),
+                }
+            }
+            None => {
+                self.local_records
+                    .lock()
+                    .unwrap()
+                    .insert(digest.to_string());
+            }
+        }
+        self.remove_damage_marker(digest);
+    }
+
+    /// 保存できた内容は、取り直しを待たない（REQ-0099）。回収が読み落とさないように、
+    /// 消すのは保存した後で、記録を書き出してからにする（書き出す前に停止しても、
+    /// 次の起動で記録し直せるように）。
+    fn remove_damage_marker(&self, digest: &str) {
+        let Ok(path) = self.digest_store.blob_path(digest) else {
+            return;
+        };
+        let marker = path.with_extension("damaged");
+        if marker.symlink_metadata().is_err() {
+            return;
+        }
+        if let Some(Err(err)) = self.persist.as_ref().map(|index| index.flush()) {
+            tracing::warn!(%digest, %err, "取り直した記録を書き出せません");
+            return;
+        }
+        if let Err(err) = std::fs::remove_file(marker) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                // 知らせるのは、修復の巡回が同じ印を消そうとした時に 1 回だけ。
+                tracing::debug!(%digest, %err, "取り直しの印を消せませんでした");
+            }
+        }
+    }
+
+    /// 再検証状態を `index` へも保持する（REQ-0107）。保持済みの状態を読み込み、
     /// 以降の更新を索引の主記憶上の変更に積む（redb への書き込みは索引の定期の
     /// 書き出しが行う）。
     ///
@@ -419,7 +601,7 @@ impl ManifestCache {
         self
     }
 
-    /// 再検証状態を更新する。永続化先があれば、そちらにも積む（REQ-0080）。
+    /// 再検証状態を更新する。永続化先があれば、そちらにも積む（REQ-0107）。
     /// `only_if_digest` を渡すと、現在の状態がそのダイジェストのままの時だけ
     /// 更新する（確認と更新を同じロックの中で行う）。更新したかを返す。
     fn put_tag_state(
@@ -512,16 +694,28 @@ impl ManifestCache {
                 // REQ-0042: 既存ファイルの有無を取得前に見ておくことで、
                 // 上流へ問い合わせずに済んだか（hit）を判定する。
                 // `BlobCache::get` 自身は命中・不命中を返り値で区別しない。
+                // REQ-0088: マニフェストとして記録されていない内容は命中にしない。
                 let hit = match self.digest_store.blob_path(digest) {
-                    Ok(path) => tokio::fs::try_exists(&path).await.unwrap_or(false),
+                    Ok(path) => {
+                        self.is_recorded(digest)
+                            && tokio::fs::try_exists(&path).await.unwrap_or(false)
+                    }
                     Err(_) => false,
                 };
                 // 取得（または命中）から読み込みまでの間に、定期的な退避が実体を
                 // 消すことがある。その時は取得し直す（blob の配信経路と同じ扱い）。
                 let mut attempt = 0;
                 let content = loop {
+                    if !self.is_recorded(digest) {
+                        // REQ-0088: マニフェストとして保存した記録が無い内容（blob として
+                        // 保存されたもの、記録を持たない旧い保存を含む）は読まず、上流へ
+                        // マニフェストとして取りに行く。上流が返せば、その時に記録する。
+                        break self
+                            .confirm_manifest_by_digest(upstream, repository, digest)
+                            .await?;
+                    }
                     let path = self.digest_store.get(upstream, repository, digest).await?;
-                    match tokio::fs::read(&path).await {
+                    match self.read_capped(&path).await {
                         Ok(content) => break content,
                         Err(err) if err.kind() == std::io::ErrorKind::NotFound && attempt < 2 => {
                             attempt += 1;
@@ -700,6 +894,8 @@ impl ManifestCache {
         {
             Ok((content, digest)) => {
                 self.digest_store.store(&digest, &content).await?;
+                // REQ-0088: マニフェストとして保存した内容として記録する。
+                self.record(&digest, content.len());
                 self.put_tag_state(
                     key,
                     TagState {
@@ -722,12 +918,10 @@ impl ManifestCache {
             // Authorization Bypass）。stale 応答は一時的な到達不能エラー
             // （下の `Err(err)` 節）に限り、認証・認可関連の失敗はそのまま
             // 返す。`resolve_auth` 内の判定（`AuthenticationRequired` /
-            // `UntrustedRealm`）だけでなく、トークン登録（`client.auth`、
-            // `BlobFetchError::Auth`）や実際の取得（`pull_manifest_raw`、
-            // `BlobFetchError::Pull`）が 401/403 を返す経路も同じ Authorization
-            // Bypass になりうる（CodeRabbit レビュー指摘2回目: 匿名確認は
-            // 成功したが、このリポジトリ自体が非公開化された場合に、この
-            // 経路を見落としていた）。
+            // `UntrustedRealm`）だけでなく、実際の取得（`BlobFetchError::Pull`）が
+            // 401/403 を返す経路も同じ Authorization Bypass になりうる
+            // （CodeRabbit レビュー指摘2回目: 匿名確認は成功したが、このリポジトリ自体が
+            // 非公開化された場合に、この経路を見落としていた）。
             Err(err) if is_authorization_denial(&err) => Err(err.into()),
             // REQ-0076: 上流が付けた `Docker-Content-Digest` と受信内容から計算した
             // ダイジェストが食い違う場合（`oci-client` が `DigestError` で検出する）は、
@@ -735,6 +929,12 @@ impl ManifestCache {
             // stale 応答にも切り替えず誤りを返す。内容は保存しない。
             Err(err) if is_digest_mismatch(&err) => Err(err.into()),
             Err(err) => {
+                // REQ-0087 の `ManifestTooLarge`（上流が上限を超える本文を返した）も
+                // ここへ来る。超えた新しい内容は保存も中継もしない（受け取る前に打ち切る）
+                // が、以前に確かめて保存した内容は、新しい内容を受け取れなかった時の
+                // 扱い（REQ-0014）と同じく stale として返してよい、という判断にしている。
+                // REQ-0076（ダイジェストの食い違い）と違い、保存済みの内容自体は
+                // 検証済みで信用できるため。
                 // REQ-0014: 再検証（上流への問い合わせ）が失敗しても、
                 // 保存済みの内容があればそれを stale として返す。有効期限を
                 // 過ぎていても、より新しい内容が確認できなかっただけなので
@@ -780,7 +980,12 @@ impl ManifestCache {
                 let Ok(path) = self.digest_store.blob_path(digest) else {
                     return Ok(None);
                 };
-                let Ok(content) = tokio::fs::read(&path).await else {
+                // REQ-0088: マニフェストとして記録された内容だけを返す。
+                if !self.is_recorded(digest) {
+                    return Ok(None);
+                }
+                // REQ-0087: 上限を超えるものは読まない。
+                let Ok(content) = self.read_capped(&path).await else {
                     return Ok(None);
                 };
                 let media_type = parse_media_type(&content);
@@ -892,13 +1097,116 @@ impl ManifestCache {
         (now.saturating_duration_since(fetched_at) < self.tag_ttl).then_some(state)
     }
 
+    /// 保存済みのマニフェストを読む。マニフェストとして記録された内容に限る
+    /// （REQ-0088）。上限を超えるものは読まない（REQ-0087）。
     async fn read_stored(&self, digest: &str) -> Result<Vec<u8>, BlobFetchError> {
         let path = self.digest_store.blob_path(digest)?;
-        tokio::fs::read(&path).await.map_err(BlobFetchError::Io)
+        if !self.is_recorded(digest) {
+            return Err(BlobFetchError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "マニフェストとして記録されていません",
+            )));
+        }
+        self.read_capped(&path).await.map_err(BlobFetchError::Io)
+    }
+
+    /// 大きさが上限（REQ-0087）以下のファイルだけを読む。開いたファイルの大きさを
+    /// 確かめ、読む量も上限で打ち切る（確認の後に差し替えられても超えさせない）。
+    async fn read_capped(&self, path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+        use tokio::io::AsyncReadExt;
+        let limit = self.max_manifest_bytes();
+        let file = tokio::fs::File::open(path).await?;
+        let too_large = || {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "保存済みの内容がマニフェストの大きさの上限を超えています",
+            )
+        };
+        if file.metadata().await?.len() > limit {
+            return Err(too_large());
+        }
+        let mut content = Vec::new();
+        file.take(limit.saturating_add(1))
+            .read_to_end(&mut content)
+            .await?;
+        if content.len() as u64 > limit {
+            return Err(too_large());
+        }
+        Ok(content)
+    }
+
+    /// REQ-0099 / REQ-0102: 保存内容が無いか使えないマニフェストを、ダイジェストで
+    /// 上流から取得し、内容を照合してから保存（読めない実体があれば置き換え）して
+    /// 記録する。大きさ（バイト）を返す。配信はしない。`permit` が `None` を返した
+    /// 時は保存せず `None`（取得の間に拒否された場合。[`BlobCache::replace`]）。
+    pub(crate) async fn restore<P>(
+        &self,
+        upstream: &Upstream,
+        repository: &str,
+        digest: &str,
+        permit: impl std::future::Future<Output = Option<P>>,
+    ) -> Result<Option<u64>, BlobFetchError> {
+        let content = self
+            .source
+            .fetch_by_digest(upstream, repository, digest)
+            .await?;
+        if !crate::names::digest_matches(digest, &content) {
+            return Err(BlobFetchError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "取得した内容がダイジェストと一致しません",
+            )));
+        }
+        if !self.digest_store.replace(digest, &content, permit).await? {
+            return Ok(None);
+        }
+        self.record(digest, content.len());
+        Ok(Some(content.len() as u64))
+    }
+
+    /// ダイジェスト参照のマニフェストを、記録が無いときに上流から取り直して
+    /// 確かめ、保存して記録する（REQ-0088）。保存名がダイジェストなので、既に同じ名前の
+    /// 実体があれば内容は同一で、書き直さない。
+    ///
+    /// 同じダイジェストへの同時の呼び出しは 1 本にまとめる（US-004）。先頭の呼び出しが
+    /// 取得して記録し、待っていた呼び出しは、記録された内容を読むだけで上流へ
+    /// 問い合わせない。
+    async fn confirm_manifest_by_digest(
+        &self,
+        upstream: &Upstream,
+        repository: &str,
+        digest: &str,
+    ) -> Result<Vec<u8>, BlobFetchError> {
+        let entry = Arc::clone(
+            self.confirm_flights
+                .lock()
+                .unwrap()
+                .entry(digest.to_string())
+                .or_default(),
+        );
+        let reservation = ConfirmReservation {
+            map: Arc::clone(&self.confirm_flights),
+            digest: digest.to_string(),
+            entry: Some(entry),
+        };
+        let _guard = reservation.entry.as_ref().expect("予約は直後").lock().await;
+
+        // ロック待ちの間に先頭の呼び出しが記録を終えていれば、それを読む。
+        if self.is_recorded(digest) {
+            if let Ok(content) = self.read_stored(digest).await {
+                return Ok(content);
+            }
+        }
+        let content = self
+            .source
+            .fetch_by_digest(upstream, repository, digest)
+            .await?;
+        self.digest_store.store(digest, &content).await?;
+        self.record(digest, content.len());
+        Ok(content.to_vec())
     }
 }
 
-/// 現在の UNIX 時刻（ミリ秒）。再検証状態の永続化に使う（REQ-0080）。
+/// 現在の UNIX 時刻（ミリ秒）。再検証状態の永続化に使う（REQ-0107）。
 /// 秒単位だと復元時に有効期間が最大 1 秒ずれるため、ミリ秒で持つ。
 fn unix_now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -933,33 +1241,24 @@ fn is_digest_mismatch(err: &BlobFetchError) -> bool {
 ///
 /// `resolve_auth` 内で検出される `AuthenticationRequired` / `UntrustedRealm`
 /// だけでなく、匿名確認（`GET /v2/`）自体は成功したがこのリポジトリ個別に
-/// 401/403 が返る経路（`client.auth` の `BlobFetchError::Auth`、
-/// `pull_manifest_raw` の `BlobFetchError::Pull`）も同じ Authorization
+/// 401/403 が返る経路（実際の取得の `BlobFetchError::Pull`）も同じ Authorization
 /// Bypass になりうる（CodeRabbit レビュー指摘）。これらを一時的な到達不能
 /// エラーと区別せずに stale フォールバックすると、非公開化された内容を
-/// 認証情報を持たない利用者へ配信し続けてしまう。
-///
-/// `BlobFetchError::Auth` は `client.auth()`（トークンの登録）の失敗を
-/// 包むが、その原因は認可拒否に限らない（ネットワーク断・応答の解釈
-/// 失敗等も同じ型で返る）ため、`Pull` と同様に `source` の内容で判定する
-/// （CodeRabbit レビュー指摘2回目: 一律に認可拒否と断定すると、本来は
-/// stale で救えたはずの一時的な失敗まで即時エラーにしてしまう）。
-fn is_authorization_denial(err: &BlobFetchError) -> bool {
+/// 認証情報を持たない利用者へ配信し続けてしまう。`Pull` はネットワーク断や応答の
+/// 解釈失敗でも返るので、`source` の内容で判定する。
+pub(crate) fn is_authorization_denial(err: &BlobFetchError) -> bool {
     match err {
-        BlobFetchError::AuthenticationRequired { .. } | BlobFetchError::UntrustedRealm { .. } => {
-            true
-        }
-        BlobFetchError::Auth { source, .. } | BlobFetchError::Pull { source, .. } => {
-            is_unauthorized_or_denied(source)
-        }
+        BlobFetchError::AuthenticationRequired { .. }
+        | BlobFetchError::AnonymousTokenUnavailable { .. }
+        | BlobFetchError::UntrustedRealm { .. } => true,
+        BlobFetchError::Pull { source, .. } => is_unauthorized_or_denied(source),
         _ => false,
     }
 }
 
 fn is_unauthorized_or_denied(err: &OciDistributionError) -> bool {
     match err {
-        // `client.auth()` 内部のトークン要求が非 200 を返した場合
-        // （トークン発行元が認可を拒否した場合）。
+        // `oci-client` の誤りの型で、認証そのものの失敗を表すもの。
         OciDistributionError::AuthenticationFailure(_) => true,
         OciDistributionError::UnauthorizedError { .. } => true,
         OciDistributionError::RegistryError { envelope, .. } => envelope
@@ -982,16 +1281,28 @@ fn is_unauthorized_or_denied(err: &OciDistributionError) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    /// REQ-0042: 記録するまでの間に退避された内容は、使用量に数えない。
+    #[tokio::test]
+    async fn a_manifest_removed_before_it_is_recorded_is_not_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = std::sync::Arc::new(
+            crate::storage::AccessIndex::open(dir.path().join("index.redb")).unwrap(),
+        );
+        let source = crate::cache::OciBlobSource::new();
+        let cache = super::ManifestCache::new(dir.path(), source).with_persistence(index.clone());
+        let digest = format!("sha256:{}", "a".repeat(64));
 
-    // `client.auth()` に `RegistryAuth::Bearer` を渡す現在の呼び方では
-    // 常に即座に成功する（oci-client の `_auth` は Bearer を渡された場合
-    // ネットワークに触れず値をそのまま返す）ため、`BlobFetchError::Auth`
-    // は結合テストでは再現できない。判定ロジックそのものを単体で確認する。
+        cache.record(&digest, 10);
+
+        assert_eq!(index.total_size(), 0);
+        assert!(!index.is_manifest(&digest));
+    }
+
+    use super::*;
 
     #[test]
     fn authentication_failure_is_treated_as_authorization_denial() {
-        let err = BlobFetchError::Auth {
+        let err = BlobFetchError::Pull {
             upstream: "docker.io".to_string(),
             source: OciDistributionError::AuthenticationFailure("denied".to_string()),
         };
@@ -999,11 +1310,11 @@ mod tests {
     }
 
     #[test]
-    fn transient_auth_registration_failure_is_not_treated_as_authorization_denial() {
-        // CodeRabbit レビュー指摘: `BlobFetchError::Auth` を一律に認可拒否と
+    fn a_general_failure_is_not_treated_as_authorization_denial() {
+        // CodeRabbit レビュー指摘: 取得の失敗を一律に認可拒否と
         // 断定すると、認可とは無関係な一時的な失敗（ここでは汎用エラーで
         // 代用）まで stale フォールバックの対象外にしてしまう。
-        let err = BlobFetchError::Auth {
+        let err = BlobFetchError::Pull {
             upstream: "docker.io".to_string(),
             source: OciDistributionError::GenericError(Some("timeout".to_string())),
         };

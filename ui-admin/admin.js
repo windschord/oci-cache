@@ -46,12 +46,17 @@ async function api(method, url, body) {
   }
   if (!response.ok) {
     let detail = "";
+    let registered = false;
     try {
-      detail = (await response.json()).error || "";
+      const failure = await response.json();
+      detail = failure.error || "";
+      registered = failure.registered === true;
     } catch (_) {
       // 本文が JSON でなければ状態番号だけを示す
     }
-    throw new Error(detail || `失敗しました（HTTP ${response.status}）`);
+    const error = new Error(detail || `失敗しました（HTTP ${response.status}）`);
+    error.registered = registered;
+    throw error;
   }
   return response;
 }
@@ -65,12 +70,26 @@ function cell(text) {
 function renderRow(entry, derivedCount) {
   const tr = document.createElement("tr");
   const target = cell(entry.value);
-  if (entry.kind === "tag") {
-    // 導出したダイジェストは個別には並べず、件数だけを示す（解除はタグ単位）
+  if (entry.kind === "tag" || entry.kind === "repository") {
+    // 導出したダイジェストは個別には並べず、件数だけを示す（解除は由来の単位）
     target.append(document.createElement("br"));
     const note = document.createElement("small");
-    note.textContent = `関連するダイジェスト ${derivedCount} 件も止めています`;
+    note.textContent = `関連するダイジェスト ${derivedCount} 件も止めています${
+      entry.include_layers ? "（config と層を含む）" : ""
+    }`;
     target.append(note);
+    // REQ-0102: 取得か拒否への追加が終わっていないマニフェストがあると、止め切れていない。
+    if (entry.pending_manifests?.length) {
+      const pending = document.createElement("small");
+      pending.textContent = `未完了のマニフェスト ${entry.pending_manifests.length} 件（止め切れていない可能性があります）`;
+      target.append(document.createElement("br"), pending);
+    }
+    // REQ-0101: 読めないタグの記録がある間は、導出し切れていない。
+    if (entry.unreadable_tag_records) {
+      const unreadable = document.createElement("small");
+      unreadable.textContent = "読めないタグの記録があります（止め切れていない可能性があります）";
+      target.append(document.createElement("br"), unreadable);
+    }
   }
   tr.append(
     cell(KIND_LABELS[entry.kind] || entry.kind),
@@ -88,8 +107,8 @@ function renderRow(entry, derivedCount) {
   return tr;
 }
 
-// REQ-0072: タグの拒否に由来するだけのダイジェスト（manual が false）は、
-// タグを解除すれば外れるので、一覧には並べない。
+// REQ-0072 / REQ-0093: タグ・リポジトリの拒否に由来するだけのダイジェスト
+// （manual が false）は、由来を解除すれば外れるので、一覧には並べない。
 function visibleEntries(entries) {
   return entries.filter((entry) => entry.kind !== "digest" || entry.manual);
 }
@@ -169,11 +188,14 @@ function setReloadFailedMessage(done) {
 }
 
 async function removeEntry(entry, button) {
-  // 直接登録とタグ由来を兼ねるダイジェストは、直接登録の分だけが外れ、タグの
-  // 拒否が続く間は止まったままになる。操作の前に知らせる。
+  // 直接登録と由来を兼ねるダイジェストは、直接登録の分だけが外れ、由来の拒否が
+  // 続く間は止まったままになる。操作の前に知らせる。由来のうち `:` を含むものが
+  // タグ、含まないものがリポジトリ参照。
   const alsoBy =
     entry.kind === "digest" && entry.sources.length > 0
-      ? `\nこのダイジェストは次のタグの拒否にも由来するため、拒否は続きます: ${entry.sources.join(", ")}`
+      ? `\nこのダイジェストは次の${
+          entry.sources.every((s) => s.includes(":")) ? "タグ" : "タグ・リポジトリ"
+        }の拒否にも由来するため、拒否は続きます: ${entry.sources.join(", ")}`
       : "";
   if (!window.confirm(`拒否を解除します。${entry.value}${alsoBy}`)) return;
   button.disabled = true;
@@ -197,16 +219,27 @@ form.addEventListener("submit", async (event) => {
   const kind = form.querySelector('[data-role="denylist-kind"]').value;
   const valueInput = form.querySelector('[data-role="denylist-value"]');
   const reasonInput = form.querySelector('[data-role="denylist-reason"]');
+  const layersInput = form.querySelector('[data-role="denylist-include-layers"]');
   try {
     await api("POST", API, {
       kind,
       value: valueInput.value.trim(),
       reason: reasonInput.value,
+      include_layers: kind === "repository" && layersInput.checked,
     });
     valueInput.value = "";
     reasonInput.value = "";
+    layersInput.checked = false;
   } catch (err) {
-    setMessage(err.message);
+    const failure = err.registered
+      ? `拒否リストには登録されています（登録した名前の拒否は有効です）。ただし、${
+          kind === "repository" && layersInput.checked ? "config と層を含む" : ""
+        }対象の内容は、まだすべて止まっていない可能性があります: ${err.message}`
+      : err.message;
+    // リポジトリの拒否は、導出し切れず失敗と応答しても登録されていることがある
+    // ので、一覧を更新してから理由を示す。
+    await reload();
+    setMessage(failure);
     return;
   }
   if (await reload()) {
@@ -237,6 +270,8 @@ imageDenyButton.addEventListener("click", async () => {
   if (!window.confirm(`次のタグを拒否します。\n${summary}`)) return;
 
   const failures = [];
+  // 登録は済んだが一部を加えられなかったものは、止め終えた件数と分けて示す。
+  const partial = [];
   for (const tag of selected) {
     try {
       await api("POST", API, {
@@ -246,12 +281,22 @@ imageDenyButton.addEventListener("click", async () => {
         include_layers: layers,
       });
     } catch (err) {
-      failures.push(`${tag}: ${err.message}`);
+      (err.registered ? partial : failures).push(`${tag}: ${err.message}`);
     }
   }
   imageReason.value = "";
-  const done = `${selected.length - failures.length} 件を拒否しました。この時点から配信されません。`;
-  const failed = failures.length ? `失敗: ${failures.join(" / ")}` : "";
+  const completed = selected.length - failures.length - partial.length;
+  const done = completed ? `${completed} 件を拒否しました。この時点から配信されません。` : "";
+  const failed = [
+    partial.length
+      ? `${partial.length} 件はタグ名の拒否を登録しましたが、${
+          layers ? "config と層を含む" : ""
+        }対象の内容はまだすべて止まっていない可能性があります: ${partial.join(" / ")}`
+      : "",
+    failures.length ? `失敗: ${failures.join(" / ")}` : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
   if (await reload()) {
     setMessage([done, failed].filter(Boolean).join(" "));
   } else {

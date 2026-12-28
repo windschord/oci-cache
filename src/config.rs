@@ -12,23 +12,21 @@ use figment::providers::{Env, Format, Toml};
 use figment::Figment;
 use serde::Deserialize;
 
-use crate::routing::{RoutingConfig, UpstreamCredentials};
+use crate::registry_auth::UpstreamTimeouts;
+use crate::routing::{RoutingConfig, UpstreamCredentials, DEFAULT_NEGATIVE_CACHE_MAX_ENTRIES};
 use crate::server::admin_guard::{
     Cidr, InvalidCidr, DEFAULT_IPV6_PREFIX, MAX_IPV6_PREFIX, MIN_IPV6_PREFIX,
 };
+use crate::server::ListenerLimits;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
-    #[error("設定ファイル '{path}' を読み込めません")]
+    #[error("設定ファイル '{path}' を読み込めません{hint}")]
     Load {
         path: PathBuf,
-        // `figment::Error` は内部に複数の提供元分のエラーを蓄えられる構造
-        // で、`ConfigError` 自体のサイズを不必要に膨らませる（clippy
-        // `result_large_err`）。この enum は `Result` の戻り値として頻繁に
-        // 運ばれるため、ここだけ Box で包んで他の変種のサイズに影響しない
-        // ようにする。
+        hint: &'static str,
         #[source]
-        source: Box<figment::Error>,
+        source: LoadCause,
     },
     #[error(
         "上流レジストリ '{0}' には対応していません（docker.io / ghcr.io / quay.io のいずれかを指定してください、REQ-0008）"
@@ -46,19 +44,123 @@ pub enum ConfigError {
     AdminTokenTooShort,
     #[error("[admin] allowed_sources の {0}（REQ-0086）")]
     InvalidAllowedSource(InvalidCidr),
+    #[error("'{key}' は 1 以上 {MAX_CONNECTIONS_LIMIT} 以下の整数にしてください（指定: {value}。REQ-0089 / 0097）")]
+    InvalidMaxConnections { key: &'static str, value: i64 },
+    #[error("[routing] negative_cache_max_entries は 1 以上 {MAX_NEGATIVE_CACHE_ENTRIES} 以下の整数にしてください（指定: {0}。REQ-0095）")]
+    InvalidNegativeCacheEntries(i64),
     #[error("[admin] ipv6_prefix は {MIN_IPV6_PREFIX} 以上 {MAX_IPV6_PREFIX} 以下の整数にしてください（指定: {0}。REQ-0083 / 0084）")]
     InvalidIpv6Prefix(i64),
 }
 
+/// 設定の読み込みの誤りの内容。`figment::Error` は、表示にも内部にも、該当する行や
+/// 値（トークンやパスワードでありうる）を持つ。そのため保持せず、場所・項目・種類
+/// だけを組み立てて持つ。
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct LoadCause(String);
+
+impl From<figment::Error> for LoadCause {
+    fn from(err: figment::Error) -> Self {
+        let lines: Vec<String> = err.into_iter().map(describe_load_error).collect();
+        Self(lines.join(" / "))
+    }
+}
+
+/// 項目名を末尾に足す。`figment` の経路が既にその名前で終わる時は足さない。
+fn push_key(keys: &mut Vec<String>, name: &str) {
+    if keys.last().map(String::as_str) != Some(name) {
+        keys.push(name.to_string());
+    }
+}
+
+/// 1件の誤りを、値を含めずに説明する。
+fn describe_load_error(err: figment::Error) -> String {
+    use figment::error::Kind;
+
+    let mut keys = err.path.clone();
+    let kind = match &err.kind {
+        // 書式の誤りの文は該当の行を引用するので、先頭の行の位置だけを使う
+        Kind::Message(message) => match message
+            .lines()
+            .next()
+            .and_then(|line| line.strip_prefix("TOML parse error at "))
+        {
+            Some(position) => format!("TOML の書式の誤り（{position}）"),
+            None => "値の誤り".to_string(),
+        },
+        Kind::InvalidType(_, expected) => format!("型の誤り（必要な型: {expected}）"),
+        Kind::InvalidValue(_, expected) => format!("値の誤り（必要な値: {expected}）"),
+        Kind::InvalidLength(_, expected) => format!("要素の数の誤り（必要な数: {expected}）"),
+        Kind::UnknownVariant(_, expected) => {
+            format!("選べない値（選べる値: {}）", expected.join(", "))
+        }
+        Kind::UnknownField(name, _) => {
+            push_key(&mut keys, name);
+            "知らない項目".to_string()
+        }
+        Kind::MissingField(name) => {
+            push_key(&mut keys, name);
+            "項目が無い".to_string()
+        }
+        Kind::DuplicateField(name) => {
+            push_key(&mut keys, name);
+            "項目の重複".to_string()
+        }
+        Kind::ISizeOutOfRange(_) | Kind::USizeOutOfRange(_) => "整数が範囲外".to_string(),
+        Kind::Unsupported(_) | Kind::UnsupportedKey(..) => "扱えない型".to_string(),
+    };
+    let mut text = kind;
+    if !keys.is_empty() {
+        text = format!("項目 {}: {text}", keys.join("."));
+    }
+    if let Some(metadata) = &err.metadata {
+        text = format!("{text}（指定元: {}）", metadata.name);
+    }
+    text
+}
+
+/// 読み込みの失敗が「文字列のはずの値が数値だった」なら、時間の単位を省いた
+/// 指定（環境変数 `…_TIMEOUT=30` や `header_read_timeout = 30`）の可能性が高い。
+/// 原因の文だけでは分かりにくいので、書き方を添える。
+fn load_hint(source: &figment::Error) -> &'static str {
+    if source.to_string().contains("expected a string") {
+        "（時間の値は単位つきの文字列で指定してください。例: \"30s\" / \"5m\"。環境変数でも `30s` のように単位を付けます）"
+    } else {
+        ""
+    }
+}
+
 /// REQ-0067: 管理用トークンの最小の文字数。
 pub const MIN_ADMIN_TOKEN_CHARS: usize = 16;
+
+/// REQ-0089: クライアント向けの待ち受けが同時に保持する接続数の既定の上限。
+pub const DEFAULT_MAX_CONNECTIONS: usize = 1024;
+
+/// REQ-0089: 管理用待ち受けが同時に保持する接続数の既定の上限。
+pub const DEFAULT_ADMIN_MAX_CONNECTIONS: usize = 64;
+
+/// REQ-0097: クライアント向けの待ち受けで、同じ送信元から同時に保持する接続数の既定の上限。
+pub const DEFAULT_MAX_CONNECTIONS_PER_SOURCE: usize = 64;
+
+/// REQ-0097: 管理用待ち受けで、同じ送信元から同時に保持する接続数の既定の上限。
+pub const DEFAULT_ADMIN_MAX_CONNECTIONS_PER_SOURCE: usize = 16;
+
+/// REQ-0096: 書き込み・本文の読み取りが進まない接続を打ち切るまでの既定の時間。
+pub const DEFAULT_IO_STALL_TIMEOUT_SECS: u64 = 60;
+
+/// REQ-0089: 接続数の上限として指定できる最大値。`Semaphore` が扱える
+/// 範囲に収めるのと、桁を間違えた設定（実質無制限）を弾くための上限。
+pub const MAX_CONNECTIONS_LIMIT: i64 = 1_000_000;
+
+/// REQ-0095: ネガティブキャッシュの件数の上限として指定できる最大値。
+pub const MAX_NEGATIVE_CACHE_ENTRIES: i64 = 1_000_000;
 
 /// REQ-0066: 管理用待ち受けの既定の宛先（ループバック）。
 pub const DEFAULT_ADMIN_LISTEN: &str = "127.0.0.1:5001";
 
 /// 管理用待ち受けの設定（REQ-0063 〜 0066）。`[admin] token` が設定されて
 /// いる時だけ `Config::admin` に入る（REQ-0065）。
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AdminConfig {
     pub listen: String,
     pub token: String,
@@ -66,6 +168,31 @@ pub struct AdminConfig {
     pub allowed_sources: Vec<Cidr>,
     /// REQ-0083 / 0084: IPv6 の送信元をまとめる接頭辞長（48〜128、既定 64）。
     pub ipv6_prefix: u8,
+    /// REQ-0089: 同時に保持する接続数の上限。
+    pub max_connections: usize,
+    /// REQ-0097: 同じ送信元から同時に保持する接続数の上限。
+    pub max_connections_per_source: usize,
+}
+
+/// 秘密の有無だけを `Debug` に出す。
+fn redacted(secret: &Option<String>) -> Option<&'static str> {
+    secret.as_ref().map(|_| "<redacted>")
+}
+
+impl std::fmt::Debug for AdminConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdminConfig")
+            .field("listen", &self.listen)
+            .field("token", &"<redacted>")
+            .field("allowed_sources", &self.allowed_sources)
+            .field("ipv6_prefix", &self.ipv6_prefix)
+            .field("max_connections", &self.max_connections)
+            .field(
+                "max_connections_per_source",
+                &self.max_connections_per_source,
+            )
+            .finish()
+    }
 }
 
 /// 起動に使う、読み込み済みの設定一式。
@@ -74,8 +201,12 @@ pub struct Config {
     /// `Some((cert, key))` なら TLS で待ち受ける（REQ-0054）。
     pub tls: Option<(PathBuf, PathBuf)>,
     pub routing: RoutingConfig,
+    /// REQ-0095: ネガティブキャッシュに保持する件数の上限（既定 10,000）。
+    pub negative_cache_max_entries: usize,
     /// REQ-0018: タグ参照マニフェストの有効期間（既定は REQ-0015 の 30 分）。
     pub tag_manifest_ttl: Duration,
+    /// REQ-0087: 上流から受け取るマニフェストの大きさの上限（バイト。既定 4 MiB）。
+    pub max_manifest_size: u64,
     /// REQ-0046: 強制再取得の抑止時間（既定 60 秒）。
     pub force_refresh_cooldown: Duration,
     /// REQ-0020: OCI Image Layout の保存先。
@@ -83,9 +214,19 @@ pub struct Config {
     /// REQ-0027: 保存領域の上限（バイト）。`None` なら REQ-0026 の既定
     /// （保存先ファイルシステムの全容量の 50 パーセント）。
     pub storage_capacity: Option<u64>,
+    /// REQ-0094: 参照されないタグの記録を保持する期間（既定 30 日）。
+    pub tag_retention: Duration,
     /// REQ-0063 〜 0066: 管理用待ち受け。トークン未設定なら `None`
     /// （待ち受けを開始しない。REQ-0065）。
     pub admin: Option<AdminConfig>,
+    /// REQ-0089: 待ち受けの期限と上限（クライアント向け・管理用で期限は共通）。
+    pub listener: ListenerLimits,
+    /// REQ-0090: 上流との通信の期限。
+    pub upstream_timeouts: UpstreamTimeouts,
+    /// 秘密を書いた設定ファイルを、所有者とグループ以外も読める（起動時に警告する）。
+    pub secrets_exposed: bool,
+    /// TLS の秘密鍵のファイルを、所有者とグループ以外も読める（同じく警告する）。
+    pub tls_key_exposed: bool,
 }
 
 impl Config {
@@ -107,7 +248,8 @@ impl Config {
             .extract()
             .map_err(|source| ConfigError::Load {
                 path: path.to_path_buf(),
-                source: Box::new(source),
+                hint: load_hint(&source),
+                source: source.into(),
             })?;
 
         let tls = match (&raw.server.tls_cert, &raw.server.tls_key) {
@@ -131,6 +273,13 @@ impl Config {
             .filter(|p| (MIN_IPV6_PREFIX..=MAX_IPV6_PREFIX).contains(p))
             .ok_or(ConfigError::InvalidIpv6Prefix(raw.admin.ipv6_prefix))?;
 
+        // 範囲外の上限も、トークンの有無によらず起動を失敗させる（REQ-0089）。
+        max_connections("admin.max_connections", raw.admin.max_connections)?;
+        max_connections(
+            "admin.max_connections_per_source",
+            raw.admin.max_connections_per_source,
+        )?;
+
         let admin = match raw.admin.token.as_deref() {
             None => None,
             Some(token) => {
@@ -148,18 +297,35 @@ impl Config {
                     token: token.to_string(),
                     allowed_sources,
                     ipv6_prefix,
+                    max_connections: max_connections(
+                        "admin.max_connections",
+                        raw.admin.max_connections,
+                    )?,
+                    max_connections_per_source: max_connections(
+                        "admin.max_connections_per_source",
+                        raw.admin.max_connections_per_source,
+                    )?,
                 })
             }
         };
 
         Ok(Self {
+            secrets_exposed: readable_by_others(path) && file_has_secrets(path),
+            tls_key_exposed: tls.as_ref().is_some_and(|(_, key)| readable_by_others(key)),
             listen: raw.server.listen.clone(),
             tls,
             routing: raw.routing_config()?,
+            negative_cache_max_entries: usize::try_from(raw.routing.negative_cache_max_entries)
+                .ok()
+                .filter(|n| (1..=MAX_NEGATIVE_CACHE_ENTRIES as usize).contains(n))
+                .ok_or(ConfigError::InvalidNegativeCacheEntries(
+                    raw.routing.negative_cache_max_entries,
+                ))?,
             tag_manifest_ttl: parse_duration(
                 "cache.tag_manifest_ttl",
                 &raw.cache.tag_manifest_ttl,
             )?,
+            max_manifest_size: parse_size("cache.max_manifest_size", &raw.cache.max_manifest_size)?,
             force_refresh_cooldown: parse_duration(
                 "ui.force_refresh_cooldown",
                 &raw.ui.force_refresh_cooldown,
@@ -171,9 +337,66 @@ impl Config {
                 .as_deref()
                 .map(|value| parse_size("storage.capacity", value))
                 .transpose()?,
+            tag_retention: tag_retention("storage.tag_retention", &raw.storage.tag_retention)?,
             admin,
+            listener: ListenerLimits {
+                header_read_timeout: positive_duration(
+                    "server.header_read_timeout",
+                    &raw.server.header_read_timeout,
+                )?,
+                max_connections: max_connections(
+                    "server.max_connections",
+                    raw.server.max_connections,
+                )?,
+                io_stall_timeout: positive_duration(
+                    "server.io_stall_timeout",
+                    &raw.server.io_stall_timeout,
+                )?,
+                max_connections_per_source: max_connections(
+                    "server.max_connections_per_source",
+                    raw.server.max_connections_per_source,
+                )?,
+                ..ListenerLimits::default()
+            },
+            upstream_timeouts: UpstreamTimeouts {
+                connect: positive_duration(
+                    "upstream.connect_timeout",
+                    &raw.upstream.connect_timeout,
+                )?,
+                read: positive_duration("upstream.read_timeout", &raw.upstream.read_timeout)?,
+            },
         })
     }
+}
+
+/// `path` が、所有者とグループ以外にも読める権限か（Unix だけで判定する）。
+fn readable_by_others(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o004 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// 設定ファイル自体（環境変数を除く）に、トークンや認証情報が書かれているか。項目が
+/// あるかだけを見る。型が違う値や足りない項目は、環境変数が直したり補ったりするので、
+/// ファイルだけで全体を解釈できることを条件にしない。
+fn file_has_secrets(path: &Path) -> bool {
+    let file = Figment::from(Toml::file(path));
+    let has_token = file.find_value("admin.token").is_ok();
+    let has_auth = file.find_value("upstreams").is_ok_and(|upstreams| {
+        upstreams.as_dict().is_some_and(|entries| {
+            entries
+                .values()
+                .any(|entry| entry.as_dict().is_some_and(|e| e.contains_key("auth")))
+        })
+    });
+    has_token || has_auth
 }
 
 /// `figment` がそのまま deserialize する構造体。TOML の文字列をそのまま
@@ -192,6 +415,8 @@ struct RawConfig {
     storage: RawStorage,
     ui: RawUi,
     admin: RawAdmin,
+    /// `[upstream]`（REQ-0090）。複数形の `[upstreams."<id>".auth]` とは別。
+    upstream: RawUpstreamTimeouts,
     /// `[upstreams."<id>".auth]`（REQ-0016）。
     upstreams: HashMap<String, RawUpstreamEntry>,
 }
@@ -202,6 +427,14 @@ struct RawServer {
     listen: String,
     tls_cert: Option<PathBuf>,
     tls_key: Option<PathBuf>,
+    /// REQ-0089。
+    header_read_timeout: String,
+    /// REQ-0089。
+    max_connections: i64,
+    /// REQ-0096。
+    io_stall_timeout: String,
+    /// REQ-0097。
+    max_connections_per_source: i64,
 }
 
 impl Default for RawServer {
@@ -210,6 +443,10 @@ impl Default for RawServer {
             listen: "0.0.0.0:5000".to_string(),
             tls_cert: None,
             tls_key: None,
+            header_read_timeout: "30s".to_string(),
+            max_connections: DEFAULT_MAX_CONNECTIONS as i64,
+            io_stall_timeout: format!("{DEFAULT_IO_STALL_TIMEOUT_SECS}s"),
+            max_connections_per_source: DEFAULT_MAX_CONNECTIONS_PER_SOURCE as i64,
         }
     }
 }
@@ -220,6 +457,8 @@ struct RawRouting {
     upstreams: Vec<String>,
     probe_timeout: String,
     negative_cache_ttl: String,
+    /// REQ-0095。
+    negative_cache_max_entries: i64,
 }
 
 impl Default for RawRouting {
@@ -233,6 +472,7 @@ impl Default for RawRouting {
             ],
             probe_timeout: "5s".to_string(),
             negative_cache_ttl: "30m".to_string(),
+            negative_cache_max_entries: DEFAULT_NEGATIVE_CACHE_MAX_ENTRIES as i64,
         }
     }
 }
@@ -241,12 +481,15 @@ impl Default for RawRouting {
 #[serde(default)]
 struct RawCache {
     tag_manifest_ttl: String,
+    /// REQ-0087。
+    max_manifest_size: String,
 }
 
 impl Default for RawCache {
     fn default() -> Self {
         Self {
             tag_manifest_ttl: "30m".to_string(),
+            max_manifest_size: "4MiB".to_string(),
         }
     }
 }
@@ -257,6 +500,8 @@ struct RawStorage {
     path: String,
     /// REQ-0027。省略すると REQ-0026 の既定。
     capacity: Option<String>,
+    /// REQ-0094。
+    tag_retention: String,
 }
 
 impl Default for RawStorage {
@@ -264,6 +509,7 @@ impl Default for RawStorage {
         Self {
             path: "./data".to_string(),
             capacity: None,
+            tag_retention: "30d".to_string(),
         }
     }
 }
@@ -285,7 +531,7 @@ impl Default for RawUi {
 /// `[admin]`（REQ-0063 〜 0067）。`token` が無ければ管理用待ち受けは無効。
 /// 環境変数 `OCI_CACHE_ADMIN__TOKEN` でも与えられる（トークンを設定
 /// ファイルに書かずに済む）。
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct RawAdmin {
     listen: String,
@@ -294,6 +540,37 @@ struct RawAdmin {
     allowed_sources: Vec<String>,
     /// REQ-0083 / 0084。環境変数では `OCI_CACHE_ADMIN__IPV6_PREFIX=64`。
     ipv6_prefix: i64,
+    /// REQ-0089。環境変数では `OCI_CACHE_ADMIN__MAX_CONNECTIONS=64`。
+    max_connections: i64,
+    /// REQ-0097。環境変数では `OCI_CACHE_ADMIN__MAX_CONNECTIONS_PER_SOURCE=16`。
+    max_connections_per_source: i64,
+}
+
+impl std::fmt::Debug for RawAdmin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RawAdmin")
+            .field("listen", &self.listen)
+            .field("token", &redacted(&self.token))
+            .field("allowed_sources", &self.allowed_sources)
+            .finish_non_exhaustive()
+    }
+}
+
+/// `[upstream]`（REQ-0090）。
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawUpstreamTimeouts {
+    connect_timeout: String,
+    read_timeout: String,
+}
+
+impl Default for RawUpstreamTimeouts {
+    fn default() -> Self {
+        Self {
+            connect_timeout: "10s".to_string(),
+            read_timeout: "60s".to_string(),
+        }
+    }
 }
 
 impl Default for RawAdmin {
@@ -303,6 +580,8 @@ impl Default for RawAdmin {
             token: None,
             allowed_sources: Vec::new(),
             ipv6_prefix: i64::from(DEFAULT_IPV6_PREFIX),
+            max_connections: DEFAULT_ADMIN_MAX_CONNECTIONS as i64,
+            max_connections_per_source: DEFAULT_ADMIN_MAX_CONNECTIONS_PER_SOURCE as i64,
         }
     }
 }
@@ -312,10 +591,19 @@ struct RawUpstreamEntry {
     auth: Option<RawUpstreamAuth>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct RawUpstreamAuth {
     username: String,
     password: String,
+}
+
+impl std::fmt::Debug for RawUpstreamAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RawUpstreamAuth")
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .finish()
+    }
 }
 
 /// `id`（例: `"docker.io"`）に対応する認証情報を環境変数から直接読む。
@@ -375,6 +663,48 @@ impl RawConfig {
     }
 }
 
+/// 期限として 0 は意味を持たない（即座に切れる）ので、0 は設定の誤りとして拒否する。
+fn positive_duration(key: &'static str, value: &str) -> Result<Duration, ConfigError> {
+    let duration = parse_duration(key, value)?;
+    if duration.is_zero() {
+        return Err(ConfigError::InvalidDuration {
+            key,
+            value: value.to_string(),
+        });
+    }
+    Ok(duration)
+}
+
+/// 接続数の上限を検査する（1 以上 `MAX_CONNECTIONS_LIMIT` 以下）。
+fn max_connections(key: &'static str, value: i64) -> Result<usize, ConfigError> {
+    if (1..=MAX_CONNECTIONS_LIMIT).contains(&value) {
+        Ok(value as usize)
+    } else {
+        Err(ConfigError::InvalidMaxConnections { key, value })
+    }
+}
+
+/// タグの記録の保持期間（REQ-0094）。日（`d`）でも指定できる。短すぎると使っている
+/// タグまで外れ、長すぎるのは書き誤りとみなして、1 日以上 3650 日以下に限る。
+fn tag_retention(key: &'static str, value: &str) -> Result<Duration, ConfigError> {
+    const DAY: u64 = 24 * 60 * 60;
+    let invalid = || ConfigError::InvalidDuration {
+        key,
+        value: value.to_string(),
+    };
+    let duration = match value.trim().strip_suffix('d') {
+        Some(days) => {
+            let days: u64 = days.parse().map_err(|_| invalid())?;
+            Duration::from_secs(days.checked_mul(DAY).ok_or_else(invalid)?)
+        }
+        None => parse_duration(key, value)?,
+    };
+    if !(DAY..=3650 * DAY).contains(&duration.as_secs()) {
+        return Err(invalid());
+    }
+    Ok(duration)
+}
+
 /// `"5s"` / `"30m"` / `"1h"` のような単位付きの時間表現を解釈する。単位を
 /// 省略した場合は秒として扱う。`humantime` 等の追加の crate は依存に無い
 /// （技術スタックの表に無い依存を増やさない方針）ため、設定ファイルの雛形
@@ -430,6 +760,29 @@ fn parse_size(key: &'static str, value: &str) -> Result<u64, ConfigError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 秘密（トークン・パスワード）は `Debug` の出力に含めない。
+    #[test]
+    fn debug_output_hides_secrets() {
+        let raw: RawConfig = Figment::new()
+            .merge(Toml::string(
+                "[admin]\ntoken = \"sekret-token-0123456\"\n\
+                 [upstreams.\"docker.io\".auth]\nusername = \"user\"\npassword = \"sekret-pass\"\n",
+            ))
+            .extract()
+            .unwrap();
+        let admin = AdminConfig {
+            listen: String::new(),
+            token: "sekret-token-0123456".to_string(),
+            allowed_sources: Vec::new(),
+            ipv6_prefix: 64,
+            max_connections: 1,
+            max_connections_per_source: 1,
+        };
+        let output = format!("{raw:?}{admin:?}");
+        assert!(!output.contains("sekret"), "{output}");
+        assert!(output.contains("user"), "{output}");
+    }
 
     #[test]
     fn parses_seconds_minutes_and_hours() {

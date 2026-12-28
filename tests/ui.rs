@@ -567,3 +567,81 @@ async fn force_refresh_control_disabled_during_cooldown() {
         "抑止時間が過ぎた後も操作不可として表示され続けている"
     );
 }
+
+/// 画面と API の応答に付けるセキュリティ関係のヘッダ（Issue 48 L2）。
+async fn assert_security_headers(app: &axum::Router, uri: &str, token: Option<&str>) -> StatusCode {
+    let mut builder = HttpRequest::builder().uri(uri);
+    if let Some(token) = token {
+        builder = builder.header("Authorization", format!("Bearer {token}"));
+    }
+    let request = builder.body(Body::empty()).unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let headers = response.headers();
+    let value = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_string()
+    };
+    let csp = value("content-security-policy");
+    for directive in [
+        "default-src 'none'",
+        "script-src 'self'",
+        "style-src 'self'",
+        "frame-ancestors 'none'",
+    ] {
+        assert!(csp.contains(directive), "{uri}: {directive} がない: {csp}");
+    }
+    assert!(!csp.contains("unsafe"), "{uri}: {csp}");
+    assert_eq!(value("x-content-type-options"), "nosniff", "{uri}");
+    assert_eq!(value("referrer-policy"), "no-referrer", "{uri}");
+    response.status()
+}
+
+#[tokio::test]
+async fn security_headers_are_sent_on_ui_and_admin_responses() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = std::sync::Arc::new(AppState::new(RoutingConfig::default(), dir.path()));
+    let client = oci_cache::server::build_router_shared(state.clone());
+    // 許可範囲外（送信元が分からない要求）の拒否の応答にも付く
+    let restricted = oci_cache::server::build_admin_router_with_sources(
+        state.clone(),
+        "0123456789abcdef",
+        vec!["10.0.0.0/8".parse().unwrap()],
+        64,
+    );
+    let admin = oci_cache::server::build_admin_router(state, "0123456789abcdef");
+    let status = assert_security_headers(&restricted, "/", None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    for uri in [
+        "/",
+        "/app.js",
+        "/style.css",
+        "/api/catalog",
+        "/api/stats",
+        "/metrics",
+        "/missing",
+    ] {
+        assert_security_headers(&client, uri, None).await;
+    }
+    for uri in ["/", "/admin.js", "/style.css", "/missing"] {
+        assert_security_headers(&admin, uri, None).await;
+    }
+    let status = assert_security_headers(&admin, "/admin/api/denylist", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let status =
+        assert_security_headers(&admin, "/admin/api/denylist", Some("0123456789abcdef")).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // OCI の応答（`/v2/`）は変えない
+    let request = HttpRequest::builder()
+        .uri("/v2/")
+        .body(Body::empty())
+        .unwrap();
+    let response = client.oneshot(request).await.unwrap();
+    for name in ["content-security-policy", "referrer-policy"] {
+        assert!(response.headers().get(name).is_none(), "/v2/ に {name}");
+    }
+}
