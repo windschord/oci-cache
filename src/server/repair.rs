@@ -797,19 +797,19 @@ async fn fetch_one(
 /// （REQ-0013 により保存できない）、上限を超える（REQ-0087）。匿名のトークンを
 /// 取得できないなど、対象についての答えでないものは `None`。
 fn definite_answer(err: &BlobFetchError) -> Option<Answer> {
-    if upstream_error_status(err) == axum::http::StatusCode::NOT_FOUND {
-        return Some(Answer::NotFound);
-    }
+    // REQ-0099: タグの記録の削除は元に戻せないので、不存在より先に拒否を判定する
+    // （404 でも本文が `DENIED` / `UNAUTHORIZED` なら、記録を残す）。
     match err {
         BlobFetchError::ManifestTooLarge { .. } => Some(Answer::TooLarge),
         BlobFetchError::AuthenticationRequired { .. } => Some(Answer::Denied),
         BlobFetchError::Pull { source, .. }
-            if !matches!(source, OciDistributionError::AuthenticationFailure(_))
+            if !matches!(source, OciDistributionError::AuthenticationFailure { .. })
                 && crate::cache::is_authorization_denial(err) =>
         {
             Some(Answer::Denied)
         }
-        _ => None,
+        _ => (upstream_error_status(err) == axum::http::StatusCode::NOT_FOUND)
+            .then_some(Answer::NotFound),
     }
 }
 
@@ -1519,6 +1519,44 @@ mod tests {
             BTreeMap::from([(digest.clone(), vec![source("b"), source("c")])]),
         );
         assert_eq!(targets[&digest], ["a", "b", "c"].map(source));
+    }
+
+    /// REQ-0099: 404 でも本文が `DENIED` / `UNAUTHORIZED` なら拒否と数える。
+    /// それ以外の 404 は「上流に無い」と数える。
+    #[test]
+    fn a_404_answer_is_a_denial_only_when_the_body_says_so() {
+        let answer = |code: &str| {
+            let body = format!(r#"{{"errors":[{{"code":"{code}","message":"x"}}]}}"#);
+            definite_answer(&BlobFetchError::Pull {
+                upstream: "docker.io".to_string(),
+                source: OciDistributionError::RegistryError {
+                    code: 404,
+                    envelope: serde_json::from_str(&body).unwrap(),
+                    url: "http://upstream.example/v2/library/a/manifests/x".to_string(),
+                },
+            })
+        };
+        for code in ["DENIED", "UNAUTHORIZED"] {
+            assert!(matches!(answer(code), Some(Answer::Denied)), "{code}");
+        }
+        for code in ["MANIFEST_UNKNOWN", "NAME_UNKNOWN"] {
+            assert!(matches!(answer(code), Some(Answer::NotFound)), "{code}");
+        }
+        let plain = BlobFetchError::Pull {
+            upstream: "docker.io".to_string(),
+            source: OciDistributionError::ServerError {
+                code: 404,
+                url: "http://upstream.example/v2/library/a/manifests/x".to_string(),
+                message: "404 page not found".to_string(),
+            },
+        };
+        let absent = BlobFetchError::AnonymousAccessNotFound {
+            upstream: "docker.io".to_string(),
+            repository: "library/a".to_string(),
+        };
+        for err in [plain, absent] {
+            assert!(matches!(definite_answer(&err), Some(Answer::NotFound)));
+        }
     }
 
     /// REQ-0100: 読めないタグの記録は、直った後にまた起きれば改めて知らせる。

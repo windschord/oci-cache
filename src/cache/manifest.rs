@@ -25,7 +25,7 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 use crate::routing::Upstream;
 use crate::storage::{AccessIndex, StoredTagState};
 
-use super::blob::{BlobCache, BlobFetchError, BlobSource, OciBlobSource};
+use super::blob::{BlobCache, BlobFetchError, BlobSource, HeadAnswer, OciBlobSource};
 
 /// マニフェストの取得で受け入れるメディアタイプの既定値。
 ///
@@ -249,23 +249,17 @@ impl OciManifestSource {
 
     /// タグ参照の現在のダイジェストを `HEAD` で問い合わせる（REQ-0011 の
     /// 再検証。Docker Hub は manifests への `HEAD` を pull の回数制限に数えない
-    /// ため、US-004 のために `GET` より先に使う）。ダイジェストが確認できた時
-    /// だけ `Ok(Some)`。`HEAD` 自体の拒否・不存在・非対応・ヘッダ欠落・通信失敗は
-    /// `Ok(None)` で、呼び出し側が `fetch_by_tag`（`GET`）で取り直す（`HEAD` を
-    /// 拒否する上流との互換）。
+    /// ため、US-004 のために `GET` より先に使う）。
     ///
-    /// ただし `resolve_auth` が返す認可の拒否（`AuthenticationRequired` /
-    /// `UntrustedRealm`）は `Err` で返す（REQ-0013）。捨てて `GET` へ進むと、
-    /// そこでの 2 回目の匿名確認が 429 等の一時障害になった時に stale 応答へ
-    /// 回り、非公開化された保存済みの内容を返してしまうため。拒否以外の失敗
-    /// （一時障害など）は従来どおり `Ok(None)` にして `GET` の判定に任せる。
+    /// 匿名確認の認可の拒否や不存在など、保存済みの内容を返せない失敗
+    /// （[`allows_stale`]）は `Err` で返す（REQ-0013）。
     async fn head_digest_by_tag(
         &self,
         upstream: &Upstream,
         repository: &str,
         tag: &str,
         accepted_media_types: &[&str],
-    ) -> Result<Option<String>, BlobFetchError> {
+    ) -> Result<HeadAnswer, BlobFetchError> {
         let auth = match self
             .inner
             .resolve_auth(
@@ -277,8 +271,8 @@ impl OciManifestSource {
             .await
         {
             Ok(auth) => auth,
-            Err(err) if is_authorization_denial(&err) => return Err(err),
-            Err(_) => return Ok(None),
+            Err(err) if !allows_stale(&err) => return Err(err),
+            Err(_) => return Ok(HeadAnswer::Unknown),
         };
         Ok(self
             .inner
@@ -844,19 +838,26 @@ impl ManifestCache {
         // 数えられない）。不一致・確認できない場合は下の `GET` で取り直す。
         // REQ-0017 の強制再取得は、利用者が内容そのものの取り直しを求める
         // 操作のため `HEAD` で済ませず、常に `GET` する。
+        // REQ-0013 / REQ-0014: `HEAD` が 401 / 403 / 404 / 410 / 451 の場合も `GET` を試みる。
+        // `GET` が成功しなければ、保存済みの内容は返さない。`GET` の失敗が stale の
+        // 対象（[`allows_stale`]）なら、この状態コードで応答する。
+        let mut refused_by_head = None;
         if !force && use_head {
             let stored = self.tag_state.lock().unwrap().get(&key).cloned();
             if let Some(state) = stored {
                 if let Ok(content) = self.read_stored(&state.digest).await {
                     let media_type = parse_media_type(&content);
                     if is_acceptable(media_type.as_deref(), accept) {
-                        // REQ-0013: 認可の拒否は stale にも `GET` にも回さず返す。
+                        // REQ-0013: 匿名で読めることの確認の拒否や不存在は、`GET` へ進まず返す。
                         let head = self
                             .source
                             .head_digest_by_tag(upstream, repository, tag, &fetch_types)
                             .await
                             .map_err(ManifestFetchError::Blob)?;
-                        if head.as_deref() == Some(state.digest.as_str()) {
+                        if let HeadAnswer::Refused(status) = head {
+                            refused_by_head = Some(status);
+                        }
+                        if head == HeadAnswer::Digest(state.digest.clone()) {
                             // `HEAD` の待ち中に強制再取得（REQ-0017）が新しい
                             // ダイジェストを保存していることがある。その時に
                             // `HEAD` 前に読んだ古いダイジェストで有効期間付きに
@@ -912,23 +913,15 @@ impl ManifestCache {
                     hit: false,
                 })
             }
-            // REQ-0013 相当の判断: 保存済みという理由だけで配信を続けると、
-            // 取得時点では公開だった内容が非公開化された場合に、認証情報を
-            // 持たない利用者へ配信し続けてしまう（CodeRabbit レビュー指摘:
-            // Authorization Bypass）。stale 応答は一時的な到達不能エラー
-            // （下の `Err(err)` 節）に限り、認証・認可関連の失敗はそのまま
-            // 返す。`resolve_auth` 内の判定（`AuthenticationRequired` /
-            // `UntrustedRealm`）だけでなく、実際の取得（`BlobFetchError::Pull`）が
-            // 401/403 を返す経路も同じ Authorization Bypass になりうる
-            // （CodeRabbit レビュー指摘2回目: 匿名確認は成功したが、このリポジトリ自体が
-            // 非公開化された場合に、この経路を見落としていた）。
-            Err(err) if is_authorization_denial(&err) => Err(err.into()),
-            // REQ-0076: 上流が付けた `Docker-Content-Digest` と受信内容から計算した
-            // ダイジェストが食い違う場合（`oci-client` が `DigestError` で検出する）は、
-            // 上流の応答が信用できない。到達不能ではないので、保存済みの内容での
-            // stale 応答にも切り替えず誤りを返す。内容は保存しない。
-            Err(err) if is_digest_mismatch(&err) => Err(err.into()),
+            // 保存済みという理由だけで配信を続けると、取得時点では公開だった内容が
+            // 非公開化・削除された後も、認証情報を持たない利用者へ配信し続ける
+            // （REQ-0013）。また、受信内容を信用できない応答（REQ-0076）は到達不能
+            // ではない。stale にしてよい失敗は [`allows_stale`] で決める。
+            Err(err) if !allows_stale(&err) => Err(err.into()),
             Err(err) => {
+                if let Some(status) = refused_by_head {
+                    return Err(head_refusal(status, upstream, repository).into());
+                }
                 // REQ-0087 の `ManifestTooLarge`（上流が上限を超える本文を返した）も
                 // ここへ来る。超えた新しい内容は保存も中継もしない（受け取る前に打ち切る）
                 // が、以前に確かめて保存した内容は、新しい内容を受け取れなかった時の
@@ -1223,10 +1216,10 @@ fn unix_now_ms() -> u64 {
 /// は「一致しない」ではなく不一致でない誤りで、REQ-0076 の対象外のため、
 /// 従来どおり `Err(err)` 節（stale 可）で扱う。
 ///
-/// oci-client 0.17 は、`sha256:garbage` や `sha256:` のようにアルゴリズム名だけ
-/// 正しく値が不正なヘッダでも、本文と比べて `VerificationError` を返す。これも
-/// 「上流が付けたダイジェストと一致しない」ではなくヘッダの形式不正なので、
-/// 上流が付けた値（`expected`）が正しい形式のダイジェストである時だけ不一致とする。
+/// 受信内容の検証（`validate_manifest_digest`）は、`sha256:garbage` や `sha256:` の
+/// ようにアルゴリズム名だけ正しく値が不正なヘッダでも、本文と比べて
+/// `VerificationError` を返す。これも「上流が付けたダイジェストと一致しない」では
+/// なくヘッダの形式不正なので、上流が付けた値（`expected`）が正しい形式のダイジェストである時だけ不一致とする。
 fn is_digest_mismatch(err: &BlobFetchError) -> bool {
     matches!(
         err,
@@ -1237,15 +1230,68 @@ fn is_digest_mismatch(err: &BlobFetchError) -> bool {
     )
 }
 
+/// 上流の応答の HTTP の状態コード。応答を受け取っていない誤りは `None`。
+///
+/// 認可の拒否と不存在は、本文の誤りの封筒が何のコードを挙げていても、この状態コードで
+/// 判定する。
+pub(crate) fn upstream_status(err: &OciDistributionError) -> Option<u16> {
+    match err {
+        OciDistributionError::RegistryError { code, .. }
+        | OciDistributionError::ServerError { code, .. } => Some(*code),
+        OciDistributionError::UnauthorizedError { .. } => Some(401),
+        OciDistributionError::RequestError(err) => err.status().map(|status| status.as_u16()),
+        _ => None,
+    }
+}
+
+/// 上流が対象について断った状態コードか。429 を除く 4xx。429 と 5xx は一時的な
+/// 不調で、そのほかの応答とともに stale の対象にする。
+fn is_refusal_status(status: u16) -> bool {
+    (400..500).contains(&status) && status != 429
+}
+
+/// 取得に失敗した時に、保存済みの内容を stale として返してよいか（REQ-0014）。
+///
+/// 返さないのは、認可の拒否（[`is_authorization_denial`]）、上流が 4xx（429 を除く。
+/// 不存在の 404 を含む）で答えた場合、ダイジェストの不一致（REQ-0076）。
+/// 通信の失敗、時間切れ、429、5xx などは返してよい。
+fn allows_stale(err: &BlobFetchError) -> bool {
+    if is_authorization_denial(err) || is_digest_mismatch(err) {
+        return false;
+    }
+    let status = match err {
+        BlobFetchError::Pull { source, .. } => upstream_status(source),
+        BlobFetchError::UnexpectedAuthProbeStatus { status, .. } => Some(*status),
+        BlobFetchError::AnonymousAccessUnavailable { status, .. } => *status,
+        BlobFetchError::AnonymousAccessNotFound { .. } => Some(404),
+        _ => None,
+    };
+    !status.is_some_and(is_refusal_status)
+}
+
+/// `HEAD` の 401 / 403 / 404 / 410 / 451 を、応答を決める失敗にする。
+fn head_refusal(status: u16, upstream: &Upstream, repository: &str) -> BlobFetchError {
+    let upstream = upstream.id.clone();
+    let repository = repository.to_string();
+    if status == 404 {
+        BlobFetchError::AnonymousAccessNotFound {
+            upstream,
+            repository,
+        }
+    } else {
+        BlobFetchError::AuthenticationRequired {
+            upstream,
+            repository,
+        }
+    }
+}
+
 /// `err` が認証・認可の拒否（≒非公開化）を表すかを判定する。
 ///
 /// `resolve_auth` 内で検出される `AuthenticationRequired` / `UntrustedRealm`
 /// だけでなく、匿名確認（`GET /v2/`）自体は成功したがこのリポジトリ個別に
-/// 401/403 が返る経路（実際の取得の `BlobFetchError::Pull`）も同じ Authorization
-/// Bypass になりうる（CodeRabbit レビュー指摘）。これらを一時的な到達不能
-/// エラーと区別せずに stale フォールバックすると、非公開化された内容を
-/// 認証情報を持たない利用者へ配信し続けてしまう。`Pull` はネットワーク断や応答の
-/// 解釈失敗でも返るので、`source` の内容で判定する。
+/// 401/403 が返る経路（実際の取得の `BlobFetchError::Pull`）も対象にする。`Pull` は
+/// ネットワーク断や応答の解釈失敗でも返るので、`source` の内容で判定する。
 pub(crate) fn is_authorization_denial(err: &BlobFetchError) -> bool {
     match err {
         BlobFetchError::AuthenticationRequired { .. }
@@ -1256,24 +1302,22 @@ pub(crate) fn is_authorization_denial(err: &BlobFetchError) -> bool {
     }
 }
 
+/// 401 / 403 は拒否。429 と 5xx は、本文が何であっても拒否にしない。そのほかの 4xx は、
+/// 本文の封筒が `UNAUTHORIZED` / `DENIED` を挙げていれば拒否にする。
 fn is_unauthorized_or_denied(err: &OciDistributionError) -> bool {
-    match err {
-        // `oci-client` の誤りの型で、認証そのものの失敗を表すもの。
-        OciDistributionError::AuthenticationFailure(_) => true,
-        OciDistributionError::UnauthorizedError { .. } => true,
-        OciDistributionError::RegistryError { envelope, .. } => envelope
-            .errors
-            .iter()
-            .any(|e| matches!(e.code, OciErrorCode::Unauthorized | OciErrorCode::Denied)),
-        // 上流が OCI のエラー封筒ではない本文（空を含む）で 401 / 403 を返す場合、
-        // `oci-client` は封筒の解析に失敗して `ServerError` に落とす。本文の形式に
-        // かかわらず上流が認可を拒否したことに変わりはないので、拒否として扱う。
-        // `RequestError` は blob の取得（`error_for_status`）で現れる形で、マニフェスト
-        // の取得では通常現れないが、同じ判定を共有するので同様に扱う。
-        OciDistributionError::ServerError { code, .. } => matches!(*code, 401 | 403),
-        OciDistributionError::RequestError(err) => matches!(
-            err.status(),
-            Some(reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN)
+    // `oci-client` の誤りの型で、認証そのものの失敗を表すもの。
+    if matches!(err, OciDistributionError::AuthenticationFailure { .. }) {
+        return true;
+    }
+    match upstream_status(err) {
+        Some(401 | 403) => true,
+        Some(status) if is_refusal_status(status) => matches!(
+            err,
+            OciDistributionError::RegistryError { envelope, .. }
+                if envelope.errors.iter().any(|e| matches!(
+                    e.code,
+                    OciErrorCode::Unauthorized | OciErrorCode::Denied
+                ))
         ),
         _ => false,
     }
@@ -1304,7 +1348,10 @@ mod tests {
     fn authentication_failure_is_treated_as_authorization_denial() {
         let err = BlobFetchError::Pull {
             upstream: "docker.io".to_string(),
-            source: OciDistributionError::AuthenticationFailure("denied".to_string()),
+            source: OciDistributionError::AuthenticationFailure {
+                status: 401,
+                reason: "denied".to_string(),
+            },
         };
         assert!(is_authorization_denial(&err));
     }
@@ -1319,5 +1366,30 @@ mod tests {
             source: OciDistributionError::GenericError(Some("timeout".to_string())),
         };
         assert!(!is_authorization_denial(&err));
+    }
+
+    /// 認可の拒否の判定は状態コードが先。本文の `DENIED` は、429 と 5xx 以外の
+    /// 4xx でだけ効く。
+    #[test]
+    fn authorization_denial_is_decided_by_the_status_before_the_body_code() {
+        let denial = |code: u16, body_code: &str| {
+            let envelope = serde_json::from_str(&format!(
+                r#"{{"errors":[{{"code":"{body_code}","message":"x"}}]}}"#
+            ))
+            .unwrap();
+            is_authorization_denial(&BlobFetchError::Pull {
+                upstream: "docker.io".to_string(),
+                source: OciDistributionError::RegistryError {
+                    code,
+                    envelope,
+                    url: String::new(),
+                },
+            })
+        };
+        assert!(denial(403, "TOOMANYREQUESTS"));
+        assert!(denial(400, "DENIED"));
+        assert!(denial(404, "UNAUTHORIZED"));
+        assert!(!denial(400, "UNSUPPORTED"));
+        assert!(!denial(429, "DENIED"));
     }
 }
