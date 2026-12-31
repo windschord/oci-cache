@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use crate::error_cache::{ErrorCache, ErrorKey, ErrorTarget};
+use crate::error_cache::{ErrorCache, ErrorKey, ErrorTarget, Recorded};
 
 use super::config::{RoutingConfig, Upstream};
 use super::memo::RoutingMemoStore;
@@ -29,7 +29,12 @@ pub enum RoutingError {
     #[error("上流レジストリ '{0}' への問い合わせに失敗しました")]
     Unreachable(String),
     #[error("上流レジストリ '{upstream}' が HTTP {status} を返しました")]
-    UpstreamError { upstream: String, status: u16 },
+    UpstreamError {
+        upstream: String,
+        status: u16,
+        /// この解決で上流へ 1 件でも問い合わせたか（記録だけで答えた時は `false`）。
+        asked: bool,
+    },
     #[error("上流レジストリ '{0}' の応答を扱えません")]
     Unusable(String),
     #[error("設定されたすべての上流レジストリでリポジトリ参照が見つかりませんでした")]
@@ -92,11 +97,14 @@ where
             return self.resolve_via_ns_hint(repository, hint).await;
         }
 
+        let mut asked = false;
+
         // ② REQ-0003 / REQ-0056: 記録があればその上流へ直接問い合わせる。
         // 不存在が返れば記録を破棄して③へ進む
         if let Some(memoized_id) = self.memo.get(repository) {
             match self.config.find(&memoized_id) {
-                Some(upstream) => match self.probe_recorded(upstream, repository).await {
+                Some(upstream) => match self.probe_recorded(upstream, repository, &mut asked).await
+                {
                     ProbeOutcome::Found => {
                         return Ok(Resolution {
                             upstream: upstream.id.clone(),
@@ -113,6 +121,7 @@ where
                         return Err(RoutingError::UpstreamError {
                             upstream: upstream.id.clone(),
                             status,
+                            asked,
                         });
                     }
                     ProbeOutcome::Unusable => {
@@ -134,7 +143,7 @@ where
             return Err(RoutingError::NotFoundOnAnyUpstream);
         }
 
-        match self.resolve_via_fallback(repository).await {
+        match self.resolve_via_fallback(repository, asked).await {
             Err(RoutingError::NotFoundOnAnyUpstream) => {
                 // `negative_cache_ttl` は設定ファイル経由で任意の大きさを
                 // 指定できる。`Instant` の加算は表現可能な範囲を超えると
@@ -162,11 +171,13 @@ where
             .config
             .find(hint)
             .ok_or_else(|| RoutingError::UnknownUpstream(hint.to_string()))?;
-        match self.probe_recorded(upstream, repository).await {
+        let mut asked = false;
+        match self.probe_recorded(upstream, repository, &mut asked).await {
             ProbeOutcome::NoAnswer => Err(RoutingError::Unreachable(upstream.id.clone())),
             ProbeOutcome::Error(status) => Err(RoutingError::UpstreamError {
                 upstream: upstream.id.clone(),
                 status,
+                asked,
             }),
             ProbeOutcome::Unusable => Err(RoutingError::Unusable(upstream.id.clone())),
             ProbeOutcome::Found | ProbeOutcome::NotFound => Ok(Resolution {
@@ -182,14 +193,19 @@ where
     /// どこにも見つからない時は、設定順序で最初にエラーを返した上流、扱えない応答、
     /// 応答なしの順で報告する（REQ-0111）。全てが不存在の時だけ
     /// `NotFoundOnAnyUpstream` を返す。
-    async fn resolve_via_fallback(&self, repository: &str) -> Result<Resolution, RoutingError> {
+    async fn resolve_via_fallback(
+        &self,
+        repository: &str,
+        mut asked: bool,
+    ) -> Result<Resolution, RoutingError> {
         let mut error: Option<(String, u16)> = None;
         let mut unusable: Option<String> = None;
         let mut unreachable: Option<String> = None;
         for upstream in &self.config.upstreams {
-            match self.probe_recorded(upstream, repository).await {
+            match self.probe_recorded(upstream, repository, &mut asked).await {
                 ProbeOutcome::Found => {
                     self.memo.put(repository, &upstream.id, self.generation); // REQ-0003
+                    self.forget_absent(repository);
                     return Ok(Resolution {
                         upstream: upstream.id.clone(),
                         source: ResolutionSource::Fallback,
@@ -208,32 +224,58 @@ where
             }
         }
         if let Some((upstream, status)) = error {
-            return Err(RoutingError::UpstreamError { upstream, status });
+            return Err(RoutingError::UpstreamError {
+                upstream,
+                status,
+                asked,
+            });
         }
         if let Some(id) = unusable {
             return Err(RoutingError::Unusable(id));
         }
         match unreachable {
             Some(id) => Err(RoutingError::Unreachable(id)),
-            None => Err(RoutingError::NotFoundOnAnyUpstream),
+            None => {
+                self.forget_absent(repository);
+                Err(RoutingError::NotFoundOnAnyUpstream)
+            }
         }
     }
 
-    /// エラーの記録があれば問い合わせずにそれを返し、無ければ問い合わせて記録する
-    /// （REQ-0112）。
-    async fn probe_recorded(&self, upstream: &Upstream, repository: &str) -> ProbeOutcome {
+    /// 解決の結果が出たリポジトリの、存在確認の不存在の記録を消す。記録を残すのは、
+    /// 解決できずに同じ探索を繰り返す時（エラー・応答なし）と、`?ns=` の指定のため。
+    fn forget_absent(&self, repository: &str) {
+        if let Some(errors) = &self.errors {
+            let upstreams = self.config.upstreams.iter().map(|u| u.id.as_str());
+            errors.forget_absent(upstreams, repository);
+        }
+    }
+
+    /// 記録があれば問い合わせずにそれを返し、無ければ問い合わせて、エラーと不存在を
+    /// 記録する（REQ-0112）。問い合わせた時は `asked` を立てる。
+    async fn probe_recorded(
+        &self,
+        upstream: &Upstream,
+        repository: &str,
+        asked: &mut bool,
+    ) -> ProbeOutcome {
         let Some(errors) = &self.errors else {
+            *asked = true;
             return self.probe_with_timeout(upstream, repository).await;
         };
         let key = ErrorKey::new(&upstream.id, repository, ErrorTarget::Probe);
-        if let Some(status) = errors.get(&key) {
-            return ProbeOutcome::Error(status);
+        match errors.get(&key) {
+            Some(Recorded::Status(status)) => return ProbeOutcome::Error(status),
+            Some(Recorded::Absent) => return ProbeOutcome::NotFound,
+            None => {}
         }
+        *asked = true;
         let ticket = errors.begin(key);
         let outcome = self.probe_with_timeout(upstream, repository).await;
         match outcome {
             ProbeOutcome::Error(status) => ticket.fail(status),
-            ProbeOutcome::Found | ProbeOutcome::NotFound => ticket.succeed(),
+            ProbeOutcome::NotFound => ticket.absent(),
+            ProbeOutcome::Found => ticket.succeed(),
             ProbeOutcome::NoAnswer | ProbeOutcome::Unusable => {}
         }
         outcome

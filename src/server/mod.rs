@@ -25,7 +25,7 @@ use crate::cache::{
     upstream_accept, BlobFetchError, BlobSupply, FreeSpaceFn, ManifestCache, ManifestFetchError,
     ManifestReference, OciBlobSource,
 };
-use crate::error_cache::{ErrorCache, ErrorKey, ErrorTarget, Ticket};
+use crate::error_cache::{ErrorCache, ErrorKey, ErrorTarget, Recorded, Ticket};
 use crate::registry_auth::UpstreamTimeouts;
 use crate::routing::{
     HttpUpstreamProbe, InMemoryRoutingMemo, Router as UpstreamRouter, RoutingConfig, RoutingError,
@@ -267,8 +267,8 @@ impl AppState {
     /// 0 なら記録しない。
     pub fn with_upstream_error_ttl(self, ttl: std::time::Duration) -> Self {
         self.errors.set_ttl(ttl);
-        self.layout.set_share_fetch_failures(!ttl.is_zero());
-        self.manifest_cache.set_share_failures(!ttl.is_zero());
+        self.layout.set_fetch_failure_ttl(ttl);
+        self.manifest_cache.set_failure_ttl(ttl);
         self
     }
 
@@ -812,14 +812,18 @@ async fn handle_v2_request(
     );
     let recorded_error = |upstream_id: &str| {
         let key = ErrorKey::new(upstream_id, repository, target.clone()?);
-        state.errors.get(&key)
+        match state.errors.get(&key)? {
+            Recorded::Status(status) => Some(status),
+            // 不存在の記録は存在確認だけのもの。
+            Recorded::Absent => None,
+        }
     };
 
     // REQ-0112: 記録したエラーがあれば、存在確認も含めて上流へ問い合わせない。
     for upstream_id in cache_candidates(&state, repository, ns_hint) {
         if let Some(status) = recorded_error(&upstream_id) {
             let request = (repository, verb, reference, accept_refs.as_deref());
-            return error_response(&state, &upstream_id, request, status).await;
+            return error_response(&state, &upstream_id, request, status, false).await;
         }
     }
 
@@ -845,9 +849,13 @@ async fn handle_v2_request(
         Err(RoutingError::Unreachable(_) | RoutingError::Unusable(_)) => {
             return StatusCode::BAD_GATEWAY.into_response();
         }
-        Err(RoutingError::UpstreamError { upstream, status }) => {
+        Err(RoutingError::UpstreamError {
+            upstream,
+            status,
+            asked,
+        }) => {
             let request = (repository, verb, reference, accept_refs.as_deref());
-            return error_response(&state, &upstream, request, status).await;
+            return error_response(&state, &upstream, request, status, asked).await;
         }
     };
     let Some(upstream) = state.upstreams.find(&resolved_upstream) else {
@@ -859,7 +867,7 @@ async fn handle_v2_request(
     // 記録の無い上流（解決して初めて分かった上流）の記録も確かめる。
     if let Some(status) = recorded_error(&upstream.id) {
         let request = (repository, verb, reference, accept_refs.as_deref());
-        return error_response(&state, &upstream.id, request, status).await;
+        return error_response(&state, &upstream.id, request, status, true).await;
     }
     let ticket = target.map(|target| {
         state
@@ -976,10 +984,8 @@ async fn handle_v2_request(
                             .await;
                     }
                     Err(err) => {
-                        if let (Some(ticket), UpstreamFailure::Status(status)) =
-                            (ticket, UpstreamFailure::of(&err))
-                        {
-                            ticket.fail(status);
+                        if let Some(ticket) = ticket {
+                            ticket.fail_with(&err);
                         }
                         break failure_response(&err);
                     }
@@ -1102,20 +1108,23 @@ fn failure_response(err: &BlobFetchError) -> Response {
 }
 
 /// 上流のエラー（今受け取ったもの、または記録したもの）への応答。429 は、保存済みの
-/// タグの内容があれば stale として返す（REQ-0110 / REQ-0111）。
+/// タグの内容があれば stale として返す（REQ-0110 / REQ-0111）。`asked` はこの要求で
+/// 上流へ問い合わせたか。記録だけで返した内容は命中に数える（REQ-0042）。
 async fn error_response(
     state: &Arc<AppState>,
     upstream_id: &str,
     (repository, verb, reference, accept): (&str, &str, &str, Option<&[&str]>),
     status: u16,
+    asked: bool,
 ) -> Response {
     let failure = UpstreamFailure::Status(status);
     if failure.allows_stale() && verb == "manifests" && !is_digest(reference) {
-        if let Some(response) = state
+        if let Some(mut response) = state
             .manifest_cache
             .stale(upstream_id, repository, reference, accept)
             .await
         {
+            response.hit = !asked;
             let reference = ManifestReference::Tag(reference.to_string());
             return manifest_response(state, upstream_id, repository, &reference, response).await;
         }
@@ -1131,13 +1140,18 @@ pub(crate) fn record_manifest_outcome<E>(
     E: AsBlobError,
 {
     let Some(ticket) = ticket else { return };
-    let failure = match fetched {
-        Ok(response) if !response.stale => return ticket.succeed(),
-        Ok(response) => response.failure,
-        Err(err) => err.as_blob_error().map(UpstreamFailure::of),
-    };
-    if let Some(UpstreamFailure::Status(status)) = failure {
-        ticket.fail(status);
+    match fetched {
+        Ok(response) if !response.stale => ticket.succeed(),
+        Ok(response) => {
+            if let Some(UpstreamFailure::Status(status)) = response.failure {
+                ticket.fail(status);
+            }
+        }
+        Err(err) => {
+            if let Some(err) = err.as_blob_error() {
+                ticket.fail_with(err);
+            }
+        }
     }
 }
 

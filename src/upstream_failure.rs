@@ -53,7 +53,8 @@ impl UpstreamFailure {
             | BlobFetchError::Io(_) => Self::Unusable,
             BlobFetchError::AuthProbe { .. } => Self::NoAnswer,
             BlobFetchError::UnexpectedAuthProbeStatus { status, .. }
-            | BlobFetchError::UpstreamStatus { status, .. } => Self::from_status(*status),
+            | BlobFetchError::UpstreamStatus { status, .. }
+            | BlobFetchError::SharedUpstreamStatus { status, .. } => Self::from_status(*status),
             BlobFetchError::AuthenticationRequired { .. } => Self::Status(403),
             BlobFetchError::TokenUnavailable { failure, .. } => *failure,
             BlobFetchError::AnonymousAccessNotFound { .. } => Self::Status(404),

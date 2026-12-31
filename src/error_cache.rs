@@ -9,6 +9,9 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
+use crate::cache::BlobFetchError;
+use crate::upstream_failure::UpstreamFailure;
+
 /// REQ-0113: 記録する時間の既定。
 pub const DEFAULT_UPSTREAM_ERROR_TTL: Duration = Duration::from_secs(60);
 
@@ -45,8 +48,18 @@ impl ErrorKey {
     }
 }
 
+/// 記録した上流の答え。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Recorded {
+    /// 存在確認への不存在の答え（HTTP 404）。読む時は、トークン発行元の 404 と区別して
+    /// 不存在に戻す。
+    Absent,
+    /// エラーの状態コード。
+    Status(u16),
+}
+
 struct Entry {
-    status: u16,
+    answer: Recorded,
     expires_at: Instant,
     seq: u64,
 }
@@ -130,12 +143,12 @@ impl ErrorCache {
         inner.trim();
     }
 
-    /// 期限内の記録の状態コード。
-    pub(crate) fn get(&self, key: &ErrorKey) -> Option<u16> {
+    /// 期限内の記録。
+    pub(crate) fn get(&self, key: &ErrorKey) -> Option<Recorded> {
         let mut inner = self.inner.lock().unwrap();
         let entry = inner.entries.get(key)?;
         if entry.expires_at > Instant::now() {
-            return Some(entry.status);
+            return Some(entry.answer);
         }
         inner.remove(key);
         None
@@ -151,6 +164,27 @@ impl ErrorCache {
             cache: Arc::clone(self),
             key,
             started,
+        }
+    }
+
+    /// 不存在の記録を消す。順序フォールバックが解決した時と、全ての上流で不存在だった
+    /// 時に呼ぶ。その後はルーティングメモかネガティブキャッシュ（REQ-0004）が答え、
+    /// それらを捨てた時（REQ-0056 / REQ-0082 / REQ-0095）は問い合わせ直すため。
+    pub(crate) fn forget_absent<'a>(
+        &self,
+        upstreams: impl Iterator<Item = &'a str>,
+        repository: &str,
+    ) {
+        let mut inner = self.inner.lock().unwrap();
+        for upstream in upstreams {
+            let key = ErrorKey::new(upstream, repository, ErrorTarget::Probe);
+            if inner
+                .entries
+                .get(&key)
+                .is_some_and(|entry| entry.answer == Recorded::Absent)
+            {
+                inner.remove(&key);
+            }
         }
     }
 
@@ -190,6 +224,28 @@ impl Ticket {
     }
 
     pub(crate) fn fail(self, status: u16) {
+        self.record(Recorded::Status(status), None);
+    }
+
+    /// 存在確認への不存在の答えを記録する。
+    pub(crate) fn absent(self) {
+        self.record(Recorded::Absent, None);
+    }
+
+    /// 取得の失敗が上流のエラーなら記録する。同じ取得を待って受け取ったエラーは、
+    /// 元の期限のまま記録し、期限を延ばさない。
+    pub(crate) fn fail_with(self, err: &BlobFetchError) {
+        let UpstreamFailure::Status(status) = UpstreamFailure::of(err) else {
+            return;
+        };
+        let inherited = match err {
+            BlobFetchError::SharedUpstreamStatus { expires_at, .. } => Some(*expires_at),
+            _ => None,
+        };
+        self.record(Recorded::Status(status), inherited);
+    }
+
+    fn record(self, answer: Recorded, inherited: Option<Instant>) {
         let mut inner = self.cache.inner.lock().unwrap();
         if inner.ttl.is_zero()
             || inner
@@ -199,8 +255,12 @@ impl Ticket {
         {
             return;
         }
-        // 表せない大きさの期限は記録しない。
-        let Some(expires_at) = Instant::now().checked_add(inner.ttl) else {
+        // 表せない大きさの期限と、引き継いだ期限が過ぎたものは記録しない。
+        let now = Instant::now();
+        let Some(expires_at) = inherited
+            .or_else(|| now.checked_add(inner.ttl))
+            .filter(|expires_at| *expires_at > now)
+        else {
             return;
         };
         inner.remove(&self.key);
@@ -209,7 +269,7 @@ impl Ticket {
         inner.entries.insert(
             self.key.clone(),
             Entry {
-                status,
+                answer,
                 expires_at,
                 seq,
             },
@@ -251,8 +311,8 @@ mod tests {
             cache.begin(key(reference)).fail(500);
         }
         assert_eq!(cache.get(&key("a")), None);
-        assert_eq!(cache.get(&key("b")), Some(500));
-        assert_eq!(cache.get(&key("c")), Some(500));
+        assert_eq!(cache.get(&key("b")), Some(Recorded::Status(500)));
+        assert_eq!(cache.get(&key("c")), Some(Recorded::Status(500)));
         assert!(cache.inner.lock().unwrap().in_flight.is_empty());
     }
 
@@ -266,7 +326,7 @@ mod tests {
         older.fail(500);
         assert_eq!(cache.get(&key("a")), None);
         cache.begin(key("a")).fail(500);
-        assert_eq!(cache.get(&key("a")), Some(500));
+        assert_eq!(cache.get(&key("a")), Some(Recorded::Status(500)));
     }
 
     /// REQ-0112: 期限を過ぎた記録は使わない。
@@ -275,8 +335,26 @@ mod tests {
         let cache = Arc::new(ErrorCache::default());
         cache.begin(key("a")).fail(404);
         tokio::time::advance(DEFAULT_UPSTREAM_ERROR_TTL - Duration::from_secs(1)).await;
-        assert_eq!(cache.get(&key("a")), Some(404));
+        assert_eq!(cache.get(&key("a")), Some(Recorded::Status(404)));
         tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(cache.get(&key("a")), None);
+    }
+
+    /// REQ-0112: 同じ取得を待って受け取ったエラーは、元の期限のまま記録する。
+    #[tokio::test(start_paused = true)]
+    async fn a_shared_failure_keeps_the_original_expiry() {
+        let cache = Arc::new(ErrorCache::default());
+        let shared = BlobFetchError::SharedUpstreamStatus {
+            upstream: "docker.io".into(),
+            status: 503,
+            expires_at: Instant::now() + Duration::from_secs(10),
+        };
+        tokio::time::advance(Duration::from_secs(9)).await;
+        cache.begin(key("a")).fail_with(&shared);
+        assert_eq!(cache.get(&key("a")), Some(Recorded::Status(503)));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(cache.get(&key("a")), None);
+        cache.begin(key("a")).fail_with(&shared);
         assert_eq!(cache.get(&key("a")), None);
     }
 }

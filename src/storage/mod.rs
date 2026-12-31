@@ -293,13 +293,14 @@ impl Layout {
         self.blobs.fetch_limit()
     }
 
+    /// 上流のエラーを、同じ取得を待つ要求へ分ける時間を変える（REQ-0112）。
+    pub(crate) fn set_fetch_failure_ttl(&self, ttl: std::time::Duration) {
+        self.blobs.set_failure_ttl(ttl);
+    }
+
     /// 保存先ファイルシステムの空き容量の取得方法を差し替える（テスト用）。
     /// 組み立ての途中で呼ぶこと。
     #[doc(hidden)]
-    pub(crate) fn set_share_fetch_failures(&self, share: bool) {
-        self.blobs.set_share_failures(share);
-    }
-
     pub fn set_free_space_provider(&mut self, provider: FreeSpaceFn) {
         self.blobs.set_free_space(provider);
     }

@@ -561,7 +561,7 @@ requirements:
 
   - id: REQ-0110
     title: 再検証できない時の保持内容による応答
-    statement: タグを指定したマニフェストの再検証で、上流レジストリもしくはそのトークン発行元から応答を得られない時（接続の失敗、待ち時間の超過、応答の途中での切断）、または上流レジストリもしくはそのトークン発行元が HTTP 429 を返した時、システムは保存済みの内容が存在すればそれを返し、その応答が再検証されていないことをクライアントへ示さなければならない。それ以外の理由で再検証に失敗した時は、保存済みの内容を返してはならない
+    statement: タグを指定したマニフェストの再検証で、上流レジストリもしくはそのトークン発行元から応答を得られない時（接続の失敗、待ち時間の超過、応答の途中での切断）、または上流レジストリもしくはそのトークン発行元が HTTP 429 を返した時、システムは保存済みの内容が存在すればそれを返し、その応答が再検証されていないことをクライアントへ示さなければならない。それ以外の理由で再検証に失敗した時は、保存済みの内容を返してはならない。同じ再検証の中で、上流レジストリが HEAD の問い合わせに 429 以外のエラー（HEAD を受け付けないことを示す 405 と 501 を除く）を返し、続く GET でも内容を得られない時も同じとする
     type: functional
     status: active
     priority: should
@@ -571,7 +571,7 @@ requirements:
     terms: [上流レジストリ, トークン発行元, マニフェスト]
     tags: [cache]
     rationale:
-      why: 上流レジストリや回線の一時的な障害と要求回数の制限では配備を止めず、上流が答えた拒否・不存在・その他のエラーは保存済みの内容で隠さないため。再検証の HEAD がエラーでも GET は試し、成功すればその内容を返す。GET で答えを得られなければ HEAD の状態コード（429 と、HEAD を受け付けないことを示す 405 / 501 は除く）で応答し、保存済みの内容は返さない。HEAD が 4xx で断った後の GET の 429 も、断った答えを取り消さないので同じに扱う
+      why: 上流レジストリや回線の一時的な障害と要求回数の制限では配備を止めず、上流が答えた拒否・不存在・その他のエラーは保存済みの内容で隠さないため。再検証の HEAD がエラーでも GET は試し、成功すればその内容を返す。429 と応答なしは先に受け取ったエラーを取り消さないので、GET がそのどちらかなら HEAD の状態コードで応答する
       source: 2026-12-29 / 2026-12-31 tsk さんの決定
       decided_at: 2026-12-31
     verification:
@@ -599,6 +599,14 @@ requirements:
         ref: tests/cache.rs::refused_head_decides_the_response_when_get_does_not_succeed
       - kind: server-test
         ref: tests/cache.rs::refused_head_decides_concurrent_requests_and_requests_after_restart
+      - kind: server-test
+        ref: tests/cache.rs::unanswered_auth_probe_after_restart_serves_stale
+      - kind: server-test
+        ref: tests/cache.rs::timed_out_anonymous_check_serves_stale
+      - kind: test
+        ref: src/cache/blob.rs::running_out_of_time_between_hops_is_treated_as_no_answer
+      - kind: server-test
+        ref: src/cache/blob.rs::credentialed_token_failures_are_answered_like_upstream_failures
       - kind: server-test
         ref: tests/cache.rs::other_head_failures_leave_stale_to_the_get_result
       - kind: server-test
@@ -655,7 +663,7 @@ requirements:
     terms: [上流レジストリ, マニフェスト, blob]
     tags: [cache]
     rationale:
-      why: 多数の端末が同じ失敗する対象を繰り返し取得しても、上流への要求を増やさず、要求回数の制限を消費しないため。対象は上流・リポジトリ参照ごとの存在確認と、参照と上流へ送る Accept の範囲ごとの取得。Accept を含めるのは、狭い範囲への不存在の答えを他のクライアントへ及ぼさないため。応答を得られない失敗と使えない応答は記録しない。429 の記録の間は REQ-0110 に従う。全ての上流が不存在だった記録（REQ-0004）はこれと別である
+      why: 多数の端末が同じ失敗する対象を繰り返し取得しても、上流への要求を増やさず、要求回数の制限を消費しないため。対象は上流・リポジトリ参照ごとの存在確認と、参照と上流へ送る Accept の範囲ごとの取得。Accept を含めるのは、狭い範囲への不存在の答えを他のクライアントへ及ぼさないため。応答を得られない失敗と使えない応答は記録しない。429 の記録の間は REQ-0110 に従う。全ての上流が不存在だった記録（REQ-0004）はこれと別である。存在確認の不存在（404）もこの時間だけ記録し、`?ns=` の指定と、他の上流がエラーや応答なしで解決できない探索で聞き直さない。順序フォールバックが解決した時と全上流が不存在だった時は捨て、ルーティングメモやネガティブキャッシュを捨てた後は問い合わせ直す（REQ-0056 / REQ-0082 / REQ-0095）。同じ取得を待っていた要求へ分けたエラーは、元の期限を延ばさない
       source: 2026-12-29 / 2026-12-31 tsk さんの決定
       decided_at: 2026-12-31
     verification:
@@ -673,6 +681,28 @@ requirements:
         ref: tests/cache.rs::forced_refresh_asks_despite_the_record_and_clears_it
       - kind: server-test
         ref: tests/cache.rs::requests_waiting_for_a_failing_fetch_do_not_ask_again
+      - kind: server-test
+        ref: tests/cache.rs::absent_answers_of_the_existence_check_are_recorded
+      - kind: server-test
+        ref: tests/cache.rs::recorded_absence_is_used_with_ns_and_cleared_by_forced_refresh
+      - kind: server-test
+        ref: tests/cache.rs::a_record_is_used_after_the_upstream_is_resolved
+      - kind: server-test
+        ref: tests/cache.rs::a_failure_arriving_after_a_forced_refresh_is_not_recorded
+      - kind: server-test
+        ref: tests/cache.rs::shared_failures_are_kept_per_repository
+      - kind: server-test
+        ref: tests/cache.rs::zero_error_ttl_does_not_share_failures
+      - kind: server-test
+        ref: tests/cache.rs::stale_answered_from_the_record_counts_as_a_hit
+      - kind: test
+        ref: src/cache/blob.rs::a_failure_is_shared_only_until_it_expires
+      - kind: test
+        ref: src/cache/blob.rs::failures_are_kept_per_repository_up_to_a_limit
+      - kind: test
+        ref: src/cache/blob.rs::a_success_clears_the_shared_failure
+      - kind: test
+        ref: src/error_cache.rs::a_shared_failure_keeps_the_original_expiry
       - kind: test
         ref: src/error_cache.rs::a_late_failure_does_not_override_a_newer_success
       - kind: test

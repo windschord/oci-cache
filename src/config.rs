@@ -203,9 +203,9 @@ pub struct Config {
     pub routing: RoutingConfig,
     /// REQ-0095: ネガティブキャッシュに保持する件数の上限（既定 10,000）。
     pub negative_cache_max_entries: usize,
-    /// REQ-0018: タグ参照マニフェストの有効期間（既定は REQ-0015 の 30 分）。
     /// REQ-0112 / REQ-0113: 上流のエラーを記録する時間（0 なら記録しない）。
     pub upstream_error_ttl: Duration,
+    /// REQ-0018: タグ参照マニフェストの有効期間（既定は REQ-0015 の 30 分）。
     pub tag_manifest_ttl: Duration,
     /// REQ-0087: 上流から受け取るマニフェストの大きさの上限（バイト。既定 4 MiB）。
     pub max_manifest_size: u64,

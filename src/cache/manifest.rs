@@ -65,8 +65,8 @@ pub struct ManifestResponse {
     pub media_type: Option<String>,
     /// 上流へ問い合わせずに保存済みの内容を返せた場合に `true`
     /// （REQ-0042 のキャッシュ命中率表示が使う）。タグ参照の有効期間切れ
-    /// 再検証・強制再取得・stale 応答はいずれも上流へ実際に問い合わせて
-    /// いるため `false`。
+    /// 再検証・強制再取得・問い合わせた末の stale 応答は上流へ実際に問い合わせて
+    /// いるため `false`。記録した 429 だけで stale を返した場合は `true`。
     pub hit: bool,
 }
 
@@ -669,13 +669,14 @@ impl ManifestCache {
         })
     }
 
+    /// 上流のエラーを、同じ取得を待つ要求へ分ける時間を変える（REQ-0112）。
+    pub(crate) fn set_failure_ttl(&self, ttl: Duration) {
+        self.digest_store.set_failure_ttl(ttl);
+    }
+
     /// REQ-0018: 組み立て済みの `ManifestCache` の有効期間だけを差し替える。
     /// 取得元や保存済みの状態を作り直さずに済む（作り直すと、共有している
     /// 取得元の認証状態まで別物になる）。
-    pub(crate) fn set_share_failures(&self, share: bool) {
-        self.digest_store.set_share_failures(share);
-    }
-
     pub fn set_tag_ttl(&mut self, tag_ttl: Duration) {
         self.tag_ttl = tag_ttl;
     }
@@ -861,7 +862,7 @@ impl ManifestCache {
         // REQ-0017 の強制再取得は、利用者が内容そのものの取り直しを求める
         // 操作のため `HEAD` で済ませず、常に `GET` する。
         // REQ-0110 / REQ-0111: `HEAD` がエラーでも `GET` を試み、成功すればその内容を
-        // 返す。`GET` で答えを得られなければ `HEAD` の状態コードで応答する。429 と、
+        // 返す。`GET` が 429 か応答なしなら `HEAD` の状態コードで応答する。429 と、
         // `HEAD` 自体を受け付けないことを示す 405 / 501 は、答えとして扱わない。
         let mut head_error = None;
         if !force && use_head {
@@ -945,10 +946,8 @@ impl ManifestCache {
             Err(err) => {
                 let failure = UpstreamFailure::of(&err);
                 if let Some(status) = head_error {
-                    // `HEAD` が 4xx で断った後の 429 は、その答えを取り消さない。
-                    let unanswered = failure == UpstreamFailure::NoAnswer
-                        || (failure == UpstreamFailure::Status(429) && status < 500);
-                    if unanswered {
+                    // 429 と応答なしは、`HEAD` のエラーを取り消さない。
+                    if failure.allows_stale() {
                         return Err(BlobFetchError::UpstreamStatus {
                             upstream: upstream.id.clone(),
                             status,
@@ -1227,8 +1226,8 @@ impl ManifestCache {
             .source
             .fetch_by_digest(upstream, repository, digest)
             .await;
-        let share = self.digest_store.shares_failures();
-        let content = entry.failed.keep(upstream, repository, share, fetched)?;
+        let ttl = self.digest_store.failure_ttl();
+        let content = entry.failed.keep(upstream, repository, ttl, fetched)?;
         self.digest_store.store(digest, &content).await?;
         self.record(digest, content.len());
         Ok(content.to_vec())
@@ -1260,7 +1259,7 @@ pub(crate) fn upstream_status(err: &OciDistributionError) -> Option<u16> {
 }
 
 /// 上流が対象について断った状態コードか。429 を除く 4xx。429 と 5xx は一時的な
-/// 不調で、そのほかの応答とともに stale の対象にする。
+/// 不調で、断ったものとは数えない。
 fn is_refusal_status(status: u16) -> bool {
     (400..500).contains(&status) && status != 429
 }
