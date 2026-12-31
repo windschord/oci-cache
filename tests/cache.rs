@@ -8044,3 +8044,154 @@ async fn zero_error_ttl_does_not_share_failures() {
         [4, 4, 4, 4]
     );
 }
+
+/// 上流の答えを、`tags/list` が `tags`、`latest` のマニフェストがある状態に置き換える。
+async fn switch_repository(server: &MockServer, tags: u16) {
+    server.reset().await;
+    register_anonymous_v2(server).await;
+    Mock::given(method("GET"))
+        .and(path(tags_path()))
+        .respond_with(ResponseTemplate::new(tags).set_body_string("{}"))
+        .mount(server)
+        .await;
+    if tags == 200 {
+        register_manifest(server, SERVER_REPO, "latest", &server_manifest()).await;
+    }
+}
+
+fn two_upstreams(
+    first: &MockServer,
+    second: &MockServer,
+    negative_cache_ttl: Duration,
+    dir: &std::path::Path,
+) -> axum::Router {
+    let config = RoutingConfig {
+        upstreams: vec![
+            Upstream::new("docker.io", first.uri()),
+            Upstream::new("ghcr.io", second.uri()),
+        ],
+        probe_timeout: Duration::from_millis(300),
+        negative_cache_ttl,
+    };
+    let state = AppState::new(config, dir).with_tag_manifest_ttl(Duration::ZERO);
+    build_router_shared(Arc::new(state))
+}
+
+async fn advance(seconds: u64) {
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(seconds)).await;
+    tokio::time::resume();
+}
+
+async fn latest_status(app: &axum::Router) -> u16 {
+    server_get(app, &latest_uri()).await.0.as_u16()
+}
+
+const NEGATIVE_TTL: Duration = Duration::from_secs(30 * 60);
+
+/// REQ-0004 / REQ-0112: 記録した不存在を使った探索の結果は、ネガティブキャッシュに
+/// 入れない。上流ごとの記録の期限の後は問い合わせ直す。
+#[tokio::test]
+async fn recorded_absence_does_not_enter_the_negative_cache() {
+    let first = probe_answering_upstream(ResponseTemplate::new(404)).await;
+    let silent = ResponseTemplate::new(200).set_delay(Duration::from_secs(60));
+    let second = probe_answering_upstream(silent).await;
+    let dir = tempdir().unwrap();
+    let app = two_upstreams(&first, &second, NEGATIVE_TTL, dir.path());
+    assert_eq!(latest_status(&app).await, 502);
+
+    switch_repository(&first, 200).await;
+    switch_repository(&second, 404).await;
+    assert_eq!(latest_status(&app).await, 404);
+    assert_eq!(requests_at(&first, &tags_path()).await, 0);
+
+    advance(61).await;
+    assert_eq!(latest_status(&app).await, 200);
+    assert_eq!(requests_at(&first, &tags_path()).await, 1);
+}
+
+/// REQ-0004 / REQ-0056: `?ns=` の要求が付けた不存在の記録を、メモの上流が不存在になった
+/// 後の再探索で使っても、ネガティブキャッシュに入れない。
+#[tokio::test]
+async fn a_record_left_by_ns_does_not_enter_the_negative_cache() {
+    let first = probe_answering_upstream(ResponseTemplate::new(404)).await;
+    let second = MockServer::start().await;
+    switch_repository(&second, 200).await;
+    let dir = tempdir().unwrap();
+    let app = two_upstreams(&first, &second, NEGATIVE_TTL, dir.path());
+    assert_eq!(latest_status(&app).await, 200);
+    let by_ns = format!("{}?ns=docker.io", latest_uri());
+    assert_eq!(server_get(&app, &by_ns).await.0.as_u16(), 404);
+
+    switch_repository(&first, 200).await;
+    switch_repository(&second, 404).await;
+    assert_eq!(latest_status(&app).await, 404);
+    assert_eq!(requests_at(&first, &tags_path()).await, 0);
+
+    advance(61).await;
+    assert_eq!(latest_status(&app).await, 200);
+    assert_eq!(requests_at(&first, &tags_path()).await, 1);
+}
+
+/// REQ-0004: 上流ごとの記録の時刻がずれていても、期限の後はまとめて聞き直して
+/// ネガティブキャッシュに入る。
+#[tokio::test]
+async fn staggered_absence_records_still_reach_the_negative_cache() {
+    let first = probe_answering_upstream(ResponseTemplate::new(404)).await;
+    let silent = ResponseTemplate::new(200).set_delay(Duration::from_secs(60));
+    let second = probe_answering_upstream(silent).await;
+    let dir = tempdir().unwrap();
+    let app = two_upstreams(&first, &second, NEGATIVE_TTL, dir.path());
+    assert_eq!(latest_status(&app).await, 502);
+    switch_repository(&second, 404).await;
+    advance(30).await;
+    assert_eq!(latest_status(&app).await, 404);
+
+    // 時刻は、最初の記録の期限の直後、後の記録の期限の直後、その次の期限の直後。
+    for seconds in [31, 30, 31] {
+        advance(seconds).await;
+        assert_eq!(latest_status(&app).await, 404);
+    }
+    assert_eq!(requests_at(&first, &tags_path()).await, 2);
+    assert_eq!(requests_at(&second, &tags_path()).await, 2);
+}
+
+/// REQ-0112: ネガティブキャッシュの有効期間が 0 なら、全上流が不存在でも上流ごとの
+/// 不存在の記録を残し、その間は聞き直さない。
+#[tokio::test]
+async fn zero_negative_cache_ttl_keeps_the_absence_records() {
+    let first = probe_answering_upstream(ResponseTemplate::new(404)).await;
+    let second = probe_answering_upstream(ResponseTemplate::new(404)).await;
+    let dir = tempdir().unwrap();
+    let app = two_upstreams(&first, &second, Duration::ZERO, dir.path());
+    for _ in 0..3 {
+        assert_eq!(latest_status(&app).await, 404);
+    }
+    for server in [&first, &second] {
+        assert_eq!(requests_at(server, &tags_path()).await, 1);
+    }
+    advance(61).await;
+    assert_eq!(latest_status(&app).await, 404);
+    for server in [&first, &second] {
+        assert_eq!(requests_at(server, &tags_path()).await, 2);
+    }
+}
+
+/// REQ-0004 / REQ-0056: メモの上流が不存在になった再探索で、その場で聞いた答えは
+/// ネガティブキャッシュに入れる。
+#[tokio::test]
+async fn an_answer_heard_from_the_memo_upstream_enters_the_negative_cache() {
+    let first = MockServer::start().await;
+    switch_repository(&first, 200).await;
+    let second = probe_answering_upstream(ResponseTemplate::new(404)).await;
+    let dir = tempdir().unwrap();
+    let app = two_upstreams(&first, &second, NEGATIVE_TTL, dir.path());
+    assert_eq!(latest_status(&app).await, 200);
+
+    switch_repository(&first, 404).await;
+    assert_eq!(latest_status(&app).await, 404);
+    advance(61).await;
+    assert_eq!(latest_status(&app).await, 404);
+    assert_eq!(requests_at(&first, &tags_path()).await, 1);
+    assert_eq!(requests_at(&second, &tags_path()).await, 1);
+}

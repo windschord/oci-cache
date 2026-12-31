@@ -167,8 +167,34 @@ impl ErrorCache {
         }
     }
 
+    /// 不存在の記録の期限を、その中で最も早いものに揃える。
+    pub(crate) fn align_absent<'a>(
+        &self,
+        upstreams: impl Iterator<Item = &'a str>,
+        repository: &str,
+    ) {
+        let mut inner = self.inner.lock().unwrap();
+        let keys: Vec<ErrorKey> = upstreams
+            .map(|upstream| ErrorKey::new(upstream, repository, ErrorTarget::Probe))
+            .filter(|key| {
+                inner
+                    .entries
+                    .get(key)
+                    .is_some_and(|entry| entry.answer == Recorded::Absent)
+            })
+            .collect();
+        let Some(earliest) = keys.iter().map(|key| inner.entries[key].expires_at).min() else {
+            return;
+        };
+        for key in &keys {
+            if let Some(entry) = inner.entries.get_mut(key) {
+                entry.expires_at = earliest;
+            }
+        }
+    }
+
     /// 不存在の記録を消す。順序フォールバックが解決した時と、全ての上流で不存在だった
-    /// 時に呼ぶ。その後はルーティングメモかネガティブキャッシュ（REQ-0004）が答え、
+    /// 結果をネガティブキャッシュに入れた時に呼ぶ。その後はルーティングメモかネガティブキャッシュ（REQ-0004）が答え、
     /// それらを捨てた時（REQ-0056 / REQ-0082 / REQ-0095）は問い合わせ直すため。
     pub(crate) fn forget_absent<'a>(
         &self,

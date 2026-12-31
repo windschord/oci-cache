@@ -663,7 +663,7 @@ requirements:
     terms: [上流レジストリ, マニフェスト, blob]
     tags: [cache]
     rationale:
-      why: 多数の端末が同じ失敗する対象を繰り返し取得しても、上流への要求を増やさず、要求回数の制限を消費しないため。対象は上流・リポジトリ参照ごとの存在確認と、参照と上流へ送る Accept の範囲ごとの取得。Accept を含めるのは、狭い範囲への不存在の答えを他のクライアントへ及ぼさないため。応答を得られない失敗と使えない応答は記録しない。429 の記録の間は REQ-0110 に従う。全ての上流が不存在だった記録（REQ-0004）はこれと別である。存在確認の不存在（404）もこの時間だけ記録し、`?ns=` の指定と、他の上流がエラーや応答なしで解決できない探索で聞き直さない。順序フォールバックが解決した時と全上流が不存在だった時は捨て、ルーティングメモやネガティブキャッシュを捨てた後は問い合わせ直す（REQ-0056 / REQ-0082 / REQ-0095）。同じ取得を待っていた要求へ分けたエラーは、元の期限を延ばさない
+      why: 多数の端末が同じ失敗する対象を繰り返し取得しても、上流への要求を増やさず、要求回数の制限を消費しないため。対象は上流・リポジトリ参照ごとの存在確認と、参照と上流へ送る Accept の範囲ごとの取得。Accept を含めるのは、狭い範囲への不存在の答えを他のクライアントへ及ぼさないため。応答を得られない失敗と使えない応答は記録しない。429 の記録の間は REQ-0110 に従う。全ての上流が不存在だった記録（REQ-0004）はこれと別である。存在確認の不存在（404）もこの時間だけ記録し、`?ns=` の指定と、他の上流がエラーや応答なしで解決できない探索で聞き直さない。順序フォールバックが解決した時と、全上流が不存在だった結果を REQ-0004 の記録に入れた時は捨て、ルーティングメモやネガティブキャッシュを捨てた後は問い合わせ直す（REQ-0056 / REQ-0082 / REQ-0095）。REQ-0004 の記録に入れるのはその探索で実際に聞いた答えだけで、記録した不存在を使った探索は入れず、残る不存在の記録の期限を最も早いものに揃える。REQ-0004 の有効期間が 0 の時は捨てない。同じ取得を待っていた要求へ分けたエラーは、元の期限を延ばさない
       source: 2026-12-29 / 2026-12-31 tsk さんの決定
       decided_at: 2026-12-31
     verification:
@@ -687,6 +687,16 @@ requirements:
         ref: tests/cache.rs::recorded_absence_is_used_with_ns_and_cleared_by_forced_refresh
       - kind: server-test
         ref: tests/cache.rs::a_record_is_used_after_the_upstream_is_resolved
+      - kind: server-test
+        ref: tests/cache.rs::recorded_absence_does_not_enter_the_negative_cache
+      - kind: server-test
+        ref: tests/cache.rs::a_record_left_by_ns_does_not_enter_the_negative_cache
+      - kind: server-test
+        ref: tests/cache.rs::staggered_absence_records_still_reach_the_negative_cache
+      - kind: server-test
+        ref: tests/cache.rs::zero_negative_cache_ttl_keeps_the_absence_records
+      - kind: server-test
+        ref: tests/cache.rs::an_answer_heard_from_the_memo_upstream_enters_the_negative_cache
       - kind: server-test
         ref: tests/cache.rs::a_failure_arriving_after_a_forced_refresh_is_not_recorded
       - kind: server-test
@@ -745,7 +755,7 @@ requirements:
     tags: [cache]
     rationale:
       why: 存在しない参照を次々に要求されても主記憶の使用が増え続けないため（REQ-0095 と同じ趣旨）。捨てても次の要求で上流へ問い合わせ直すだけで済むので、設定項目は設けない
-      source: 2026-12-29 / 2026-12-31 tsk さんの決定
+      source: 2026-12-31 実装時の提案（REQ-0095 と同じ趣旨）
       decided_at: 2026-12-31
     measures:
       - subject: cache.upstream_error.max_entries
