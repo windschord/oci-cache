@@ -204,6 +204,8 @@ pub struct Config {
     /// REQ-0095: ネガティブキャッシュに保持する件数の上限（既定 10,000）。
     pub negative_cache_max_entries: usize,
     /// REQ-0018: タグ参照マニフェストの有効期間（既定は REQ-0015 の 30 分）。
+    /// REQ-0112 / REQ-0113: 上流のエラーを記録する時間（0 なら記録しない）。
+    pub upstream_error_ttl: Duration,
     pub tag_manifest_ttl: Duration,
     /// REQ-0087: 上流から受け取るマニフェストの大きさの上限（バイト。既定 4 MiB）。
     pub max_manifest_size: u64,
@@ -321,6 +323,10 @@ impl Config {
                 .ok_or(ConfigError::InvalidNegativeCacheEntries(
                     raw.routing.negative_cache_max_entries,
                 ))?,
+            upstream_error_ttl: parse_duration(
+                "cache.upstream_error_ttl",
+                &raw.cache.upstream_error_ttl,
+            )?,
             tag_manifest_ttl: parse_duration(
                 "cache.tag_manifest_ttl",
                 &raw.cache.tag_manifest_ttl,
@@ -483,6 +489,8 @@ struct RawCache {
     tag_manifest_ttl: String,
     /// REQ-0087。
     max_manifest_size: String,
+    /// REQ-0113。0 なら記録しない。
+    upstream_error_ttl: String,
 }
 
 impl Default for RawCache {
@@ -490,6 +498,7 @@ impl Default for RawCache {
         Self {
             tag_manifest_ttl: "30m".to_string(),
             max_manifest_size: "4MiB".to_string(),
+            upstream_error_ttl: "1m".to_string(),
         }
     }
 }

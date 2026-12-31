@@ -18,6 +18,10 @@ listen = "127.0.0.1:5002"
 
 [storage]
 path = "$work/data"
+
+# ワークフローの取得の再試行が上流へ届くように、上流のエラーを記録しない（REQ-0112）
+[cache]
+upstream_error_ttl = "0s"
 TOML
 
 : > "$work/proxy.jsonl"

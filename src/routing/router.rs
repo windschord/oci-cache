@@ -1,3 +1,7 @@
+use std::sync::Arc;
+
+use crate::error_cache::{ErrorCache, ErrorKey, ErrorTarget};
+
 use super::config::{RoutingConfig, Upstream};
 use super::memo::RoutingMemoStore;
 use super::probe::{ProbeOutcome, UpstreamProbe};
@@ -24,8 +28,10 @@ pub enum RoutingError {
     UnknownUpstream(String),
     #[error("上流レジストリ '{0}' への問い合わせに失敗しました")]
     Unreachable(String),
-    #[error("上流レジストリ '{0}' が問い合わせを拒否した、または想定外の応答を返しました")]
-    Denied(String),
+    #[error("上流レジストリ '{upstream}' が HTTP {status} を返しました")]
+    UpstreamError { upstream: String, status: u16 },
+    #[error("上流レジストリ '{0}' の応答を扱えません")]
+    Unusable(String),
     #[error("設定されたすべての上流レジストリでリポジトリ参照が見つかりませんでした")]
     NotFoundOnAnyUpstream,
 }
@@ -41,6 +47,8 @@ pub struct Router<P, M> {
     /// `memo` に書き込む際に添える世代番号。古い `Router` が再読み込み後に
     /// 古い順序の結果を書き戻すのを防ぐために使う（`RoutingMemoStore` 参照）。
     generation: u64,
+    /// 存在確認のエラーの記録（REQ-0112）。
+    errors: Option<Arc<ErrorCache>>,
 }
 
 impl<P, M> Router<P, M>
@@ -59,7 +67,13 @@ where
             probe,
             memo,
             generation,
+            errors: None,
         }
+    }
+
+    pub(crate) fn with_error_cache(mut self, errors: Arc<ErrorCache>) -> Self {
+        self.errors = Some(errors);
+        self
     }
 
     /// ルーティングメモに記録された上流を返す。上流へは問い合わせない。
@@ -82,7 +96,7 @@ where
         // 不存在が返れば記録を破棄して③へ進む
         if let Some(memoized_id) = self.memo.get(repository) {
             match self.config.find(&memoized_id) {
-                Some(upstream) => match self.probe_with_timeout(upstream, repository).await {
+                Some(upstream) => match self.probe_recorded(upstream, repository).await {
                     ProbeOutcome::Found => {
                         return Ok(Resolution {
                             upstream: upstream.id.clone(),
@@ -92,11 +106,17 @@ where
                     ProbeOutcome::NotFound => {
                         self.memo.discard(repository);
                     }
-                    ProbeOutcome::Unreachable => {
+                    ProbeOutcome::NoAnswer => {
                         return Err(RoutingError::Unreachable(upstream.id.clone()));
                     }
-                    ProbeOutcome::Denied => {
-                        return Err(RoutingError::Denied(upstream.id.clone()));
+                    ProbeOutcome::Error(status) => {
+                        return Err(RoutingError::UpstreamError {
+                            upstream: upstream.id.clone(),
+                            status,
+                        });
+                    }
+                    ProbeOutcome::Unusable => {
+                        return Err(RoutingError::Unusable(upstream.id.clone()));
                     }
                 },
                 // 記録された上流が現在の設定から取り除かれている
@@ -142,9 +162,13 @@ where
             .config
             .find(hint)
             .ok_or_else(|| RoutingError::UnknownUpstream(hint.to_string()))?;
-        match self.probe_with_timeout(upstream, repository).await {
-            ProbeOutcome::Unreachable => Err(RoutingError::Unreachable(upstream.id.clone())),
-            ProbeOutcome::Denied => Err(RoutingError::Denied(upstream.id.clone())),
+        match self.probe_recorded(upstream, repository).await {
+            ProbeOutcome::NoAnswer => Err(RoutingError::Unreachable(upstream.id.clone())),
+            ProbeOutcome::Error(status) => Err(RoutingError::UpstreamError {
+                upstream: upstream.id.clone(),
+                status,
+            }),
+            ProbeOutcome::Unusable => Err(RoutingError::Unusable(upstream.id.clone())),
             ProbeOutcome::Found | ProbeOutcome::NotFound => Ok(Resolution {
                 upstream: upstream.id.clone(),
                 source: ResolutionSource::NsHint,
@@ -155,13 +179,15 @@ where
     /// 設定順序で問い合わせ、最初に成功した上流を採用する。応答しない上流は
     /// REQ-0057 により失敗として扱い、次の上流へ進める。
     ///
-    /// 到達不能な上流が1件でもあれば、不存在を確認できていないので
-    /// `NotFoundOnAnyUpstream` ではなく `Unreachable` を返す。
+    /// どこにも見つからない時は、設定順序で最初にエラーを返した上流、扱えない応答、
+    /// 応答なしの順で報告する（REQ-0111）。全てが不存在の時だけ
+    /// `NotFoundOnAnyUpstream` を返す。
     async fn resolve_via_fallback(&self, repository: &str) -> Result<Resolution, RoutingError> {
-        let mut unreachable_upstream: Option<String> = None;
-        let mut denied_upstream: Option<String> = None;
+        let mut error: Option<(String, u16)> = None;
+        let mut unusable: Option<String> = None;
+        let mut unreachable: Option<String> = None;
         for upstream in &self.config.upstreams {
-            match self.probe_with_timeout(upstream, repository).await {
+            match self.probe_recorded(upstream, repository).await {
                 ProbeOutcome::Found => {
                     self.memo.put(repository, &upstream.id, self.generation); // REQ-0003
                     return Ok(Resolution {
@@ -169,24 +195,48 @@ where
                         source: ResolutionSource::Fallback,
                     });
                 }
-                ProbeOutcome::Unreachable => {
-                    unreachable_upstream.get_or_insert_with(|| upstream.id.clone());
+                ProbeOutcome::Error(status) => {
+                    error.get_or_insert_with(|| (upstream.id.clone(), status));
                 }
-                ProbeOutcome::Denied => {
-                    denied_upstream.get_or_insert_with(|| upstream.id.clone());
+                ProbeOutcome::Unusable => {
+                    unusable.get_or_insert_with(|| upstream.id.clone());
+                }
+                ProbeOutcome::NoAnswer => {
+                    unreachable.get_or_insert_with(|| upstream.id.clone());
                 }
                 ProbeOutcome::NotFound => {}
             }
         }
-        // 拒否が1件でもあれば、一時的な不調より優先して報告する（保存済みの内容を
-        // stale として返す根拠にさせない）
-        if let Some(id) = denied_upstream {
-            return Err(RoutingError::Denied(id));
+        if let Some((upstream, status)) = error {
+            return Err(RoutingError::UpstreamError { upstream, status });
         }
-        match unreachable_upstream {
+        if let Some(id) = unusable {
+            return Err(RoutingError::Unusable(id));
+        }
+        match unreachable {
             Some(id) => Err(RoutingError::Unreachable(id)),
             None => Err(RoutingError::NotFoundOnAnyUpstream),
         }
+    }
+
+    /// エラーの記録があれば問い合わせずにそれを返し、無ければ問い合わせて記録する
+    /// （REQ-0112）。
+    async fn probe_recorded(&self, upstream: &Upstream, repository: &str) -> ProbeOutcome {
+        let Some(errors) = &self.errors else {
+            return self.probe_with_timeout(upstream, repository).await;
+        };
+        let key = ErrorKey::new(&upstream.id, repository, ErrorTarget::Probe);
+        if let Some(status) = errors.get(&key) {
+            return ProbeOutcome::Error(status);
+        }
+        let ticket = errors.begin(key);
+        let outcome = self.probe_with_timeout(upstream, repository).await;
+        match outcome {
+            ProbeOutcome::Error(status) => ticket.fail(status),
+            ProbeOutcome::Found | ProbeOutcome::NotFound => ticket.succeed(),
+            ProbeOutcome::NoAnswer | ProbeOutcome::Unusable => {}
+        }
+        outcome
     }
 
     async fn probe_with_timeout(&self, upstream: &Upstream, repository: &str) -> ProbeOutcome {
@@ -196,6 +246,6 @@ where
         )
         .await
         // REQ-0057: 待ち時間を超えたら失敗として扱う
-        .unwrap_or(ProbeOutcome::Unreachable)
+        .unwrap_or(ProbeOutcome::NoAnswer)
     }
 }

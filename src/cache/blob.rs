@@ -3,7 +3,7 @@ mod fetch;
 use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -15,6 +15,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::registry_auth::{self, BearerChallenge, UpstreamTimeouts};
 use crate::routing::Upstream;
+use crate::upstream_failure::UpstreamFailure;
 
 #[derive(Debug, thiserror::Error)]
 pub enum BlobFetchError {
@@ -41,16 +42,28 @@ pub enum BlobFetchError {
         upstream: String,
         repository: String,
     },
-    /// 匿名のトークンを、拒否以外の理由（通信の失敗、429、5xx など）で取得できな
-    /// かった。配信では [`BlobFetchError::AuthenticationRequired`] と同じに扱い
-    /// （安全側）、保存内容の取り直しでは後で再試行する。
+    /// トークンを取得できなかった（匿名のトークンが 401 / 403 で断られた場合は
+    /// [`BlobFetchError::AuthenticationRequired`]）。保存内容の取り直しでは後で再試行する。
     #[error(
-        "上流レジストリ '{upstream}' のリポジトリ '{repository}' の匿名のトークンを取得できないため、保存も配信もしません"
+        "上流レジストリ '{upstream}' のリポジトリ '{repository}' のトークンを取得できないため、保存も配信もしません"
     )]
-    AnonymousTokenUnavailable {
+    TokenUnavailable {
+        upstream: String,
+        repository: String,
+        failure: UpstreamFailure,
+    },
+    /// 匿名で読めることの確認が、追わないリダイレクトか、別のページを返した。
+    #[error(
+        "上流レジストリ '{upstream}' のリポジトリ '{repository}' の匿名アクセスの確認がリダイレクトされたため、保存も配信もしません"
+    )]
+    AnonymousAccessRedirected {
         upstream: String,
         repository: String,
     },
+    /// 先に受け取った上流のエラーを、この要求の答えにする。タグの再検証の `HEAD` が
+    /// エラーを返して `GET` で答えを得られなかった時と、同じ取得を待っていた時。
+    #[error("上流レジストリ '{upstream}' が HTTP {status} を返しました")]
+    UpstreamStatus { upstream: String, status: u16 },
     #[error(
         "上流レジストリ '{upstream}' のリポジトリ '{repository}' には要求した対象が存在しません"
     )]
@@ -375,18 +388,17 @@ impl OciBlobSource {
                 .map_err(|failure| {
                     let (upstream, repository) = (upstream.id.clone(), repository.to_string());
                     match failure {
-                        registry_auth::TokenFailure::Refused => {
+                        UpstreamFailure::Status(401 | 403) => {
                             BlobFetchError::AuthenticationRequired {
                                 upstream,
                                 repository,
                             }
                         }
-                        registry_auth::TokenFailure::Unavailable => {
-                            BlobFetchError::AnonymousTokenUnavailable {
-                                upstream,
-                                repository,
-                            }
-                        }
+                        failure => BlobFetchError::TokenUnavailable {
+                            upstream,
+                            repository,
+                            failure,
+                        },
                     }
                 })?;
 
@@ -424,16 +436,19 @@ impl OciBlobSource {
                             .await
                         }
                     };
-                // 応答は4通りに分ける。401/403（または JWT の `access` が空）は
-                // 拒否、404 は「この対象自体が存在しない」という確定情報として
-                // 区別する（502 ではなく 404 を返す）。それ以外は状態コードを
-                // 添えて「確認できなかった」とする。タグの再検証で保存済みの内容を
-                // 返せるかは、`manifest::allows_stale` が状態コードで決める
-                // （429・5xx・通信の失敗は返せる）。
+                // 401/403（または JWT の `access` が空）は拒否、追わないリダイレクトと
+                // 404 はそれぞれ区別し、それ以外は状態コードを添えて「確認できなかった」
+                // とする。応答と、保存済みの内容を返せるかは `UpstreamFailure` が決める。
                 match outcome {
                     AnonymousAccessOutcome::Allowed => {}
                     AnonymousAccessOutcome::Denied => {
                         return Err(BlobFetchError::AuthenticationRequired {
+                            upstream: upstream.id.clone(),
+                            repository: repository.to_string(),
+                        });
+                    }
+                    AnonymousAccessOutcome::Redirected => {
+                        return Err(BlobFetchError::AnonymousAccessRedirected {
                             upstream: upstream.id.clone(),
                             repository: repository.to_string(),
                         });
@@ -486,9 +501,10 @@ impl OciBlobSource {
                         self.redirect_budget,
                     )
                     .await
-                    .map_err(|_| BlobFetchError::UntrustedRealm {
+                    .map_err(|failure| BlobFetchError::TokenUnavailable {
                         upstream: upstream.id.clone(),
-                        realm: challenge.realm.clone(),
+                        repository: repository.to_string(),
+                        failure,
                     })
                     .map(|(token, _)| ResolvedAuth {
                         auth: RegistryAuth::Bearer(token),
@@ -547,9 +563,9 @@ impl OciBlobSource {
     /// pull の回数制限に数えないため、`GET` の前にこれで済ませられれば回数制限を
     /// 消費しない。
     ///
-    /// ダイジェストが分からない場合、呼び出し側は `GET` で取り直す。401 / 403 / 404 / 410 / 451 は
-    /// [`HeadAnswer::Refused`] で区別し、`GET` が成功しない時の応答に使う。
-    /// `HEAD` 非対応の上流もありうるので、そのほかの失敗は [`HeadAnswer::Unknown`]。
+    /// ダイジェストが分からない場合、呼び出し側は `GET` で取り直す。エラー（4xx、5xx）は
+    /// [`HeadAnswer::Error`] で区別し、`GET` で答えを得られない時の応答に使う。
+    /// そのほかの失敗は [`HeadAnswer::Unknown`]。
     /// `auth` は `resolve_auth` が返したもの（匿名アクセスの確認を通過済み）。
     pub(crate) async fn head_manifest_digest(
         &self,
@@ -568,11 +584,11 @@ impl OciBlobSource {
         let Ok((response, _)) = self.send_manifest(request, auth).await else {
             return HeadAnswer::Unknown;
         };
-        let status = response.status().as_u16();
-        if matches!(status, 401 | 403 | 404 | 410 | 451) {
-            return HeadAnswer::Refused(status);
+        let status = response.status();
+        if status.is_client_error() || status.is_server_error() {
+            return HeadAnswer::Error(status.as_u16());
         }
-        if !response.status().is_success() {
+        if !status.is_success() {
             return HeadAnswer::Unknown;
         }
         // 保存済みのダイジェストと文字列で比べるだけだが、不正な値は一致しても
@@ -748,11 +764,11 @@ impl OciBlobSource {
             && status.is_success()
             && !is_manifest_answer(&response, accept.unwrap_or_default());
         let outcome = if other_page {
-            AnonymousAccessOutcome::Denied
+            AnonymousAccessOutcome::Redirected
         } else if status.is_success() || is_trusted_redirect {
             AnonymousAccessOutcome::Allowed
         } else if status.is_redirection() {
-            AnonymousAccessOutcome::Denied
+            AnonymousAccessOutcome::Redirected
         } else if status == reqwest::StatusCode::NOT_FOUND {
             AnonymousAccessOutcome::NotFound
         } else if status == reqwest::StatusCode::UNAUTHORIZED
@@ -911,8 +927,8 @@ fn decode_base64url(input: &str) -> Option<Vec<u8>> {
 pub(crate) enum HeadAnswer {
     /// 上流が示した現在のダイジェスト。
     Digest(String),
-    /// 401 / 403 / 404 / 410 / 451。
-    Refused(u16),
+    /// 4xx、5xx。
+    Error(u16),
     /// どちらとも分からない。
     Unknown,
 }
@@ -926,8 +942,10 @@ enum AnonymousAccessOutcome {
     /// 明確に拒否された（401/403）。非公開化と判断し、stale フォール
     /// バックもしない。
     Denied,
+    /// 追わないリダイレクトか、追った先が別のページだった。
+    Redirected,
     /// 対象そのものが存在しない（404）。恒久的な上流障害ではないため
-    /// `AuthenticationRequired`（502 扱い）とは区別する。
+    /// `AuthenticationRequired` とは区別する。
     NotFound,
     /// 確認できなかった。持つのは応答の状態コード（応答を受け取れなければ `None`）。
     Unavailable(Option<u16>),
@@ -1082,6 +1100,48 @@ async fn create_unique_tmp_file_with(
     ))
 }
 
+/// 同じ取得の錠を持っていた要求が受け取った上流のエラー。待っていた要求は、同じ上流と
+/// リポジトリなら問い合わせ直さずにこれを返す（REQ-0112）。
+#[derive(Default)]
+pub(crate) struct FailureSlot(Mutex<Option<(String, String, u16)>>);
+
+impl FailureSlot {
+    pub(crate) fn check(
+        &self,
+        upstream: &Upstream,
+        repository: &str,
+    ) -> Result<(), BlobFetchError> {
+        match &*self.0.lock().unwrap() {
+            Some((id, name, status)) if *id == upstream.id && name == repository => {
+                Err(BlobFetchError::UpstreamStatus {
+                    upstream: upstream.id.clone(),
+                    status: *status,
+                })
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// 取得の失敗が上流のエラーなら残す。`share` が偽（エラーを記録しない設定）なら残さない。
+    pub(crate) fn keep<T>(
+        &self,
+        upstream: &Upstream,
+        repository: &str,
+        share: bool,
+        result: Result<T, BlobFetchError>,
+    ) -> Result<T, BlobFetchError> {
+        if let Err(err) = &result {
+            if let UpstreamFailure::Status(status) = UpstreamFailure::of(err) {
+                if share {
+                    *self.0.lock().unwrap() =
+                        Some((upstream.id.clone(), repository.to_string(), status));
+                }
+            }
+        }
+        result
+    }
+}
+
 /// ダイジェストごとに進行中の取得を1件に絞るための予約。
 ///
 /// `waiters` はこのエントリを掴んでいる（掴もうとしている）呼び出しの数。
@@ -1097,6 +1157,7 @@ struct InFlightEntry {
     /// 中継の後ろで待つ場合にだけ適用する。
     relaying: tokio::sync::watch::Sender<bool>,
     waiters: AtomicUsize,
+    failed: FailureSlot,
 }
 
 type InFlightMap = Mutex<HashMap<String, Arc<InFlightEntry>>>;
@@ -1305,6 +1366,8 @@ pub struct BlobCache<S> {
     /// 1 件ずつ順に取得し、後続は先の終了後に保存の有無と空きの判定をやり直す。ただし
     /// 中継の後ろで [`RELAY_WAIT_LIMIT`] を超えて待った要求は、独立に中継する。
     in_flight: Arc<InFlightMap>,
+    /// 上流のエラーを、同じ取得を待つ要求へ分けるか（エラーを記録しない設定では分けない）。
+    share_failures: AtomicBool,
     /// 中継の後ろで待つ時間の上限（[`RELAY_WAIT_LIMIT`]。テストで差し替える）。
     relay_wait_limit: Duration,
     /// 上流から同時に取得する blob の数の枠（REQ-0091）。`None` は無制限。
@@ -1625,6 +1688,7 @@ impl<S> BlobCache<S> {
             root,
             source,
             in_flight: Arc::new(Mutex::new(HashMap::new())),
+            share_failures: AtomicBool::new(true),
             relay_wait_limit: RELAY_WAIT_LIMIT,
             fetch_slots: None,
             fetch_limit: None,
@@ -1673,6 +1737,14 @@ impl<S> BlobCache<S> {
     /// 空き容量の取得方法を差し替える（テスト用）。
     pub(crate) fn free_bytes(&self) -> Option<u64> {
         (self.free_space)(&self.root).ok()
+    }
+
+    pub(crate) fn set_share_failures(&self, share: bool) {
+        self.share_failures.store(share, Ordering::Relaxed);
+    }
+
+    pub(crate) fn shares_failures(&self) -> bool {
+        self.share_failures.load(Ordering::Relaxed)
     }
 
     pub fn set_free_space(&mut self, free_space: FreeSpaceFn) {
@@ -1798,8 +1870,14 @@ where
         let result = if self.exists(&path).await? {
             Ok(path)
         } else {
-            self.fetch_and_store(upstream, repository, digest, &path)
-                .await
+            reservation.entry.failed.check(upstream, repository)?;
+            let fetched = self
+                .fetch_and_store(upstream, repository, digest, &path)
+                .await;
+            reservation
+                .entry
+                .failed
+                .keep(upstream, repository, self.shares_failures(), fetched)
         };
 
         drop(guard);
@@ -1872,13 +1950,18 @@ where
         if self.exists(&path).await? {
             return Ok(BlobSupply::Stored(path));
         }
+        reservation.entry.failed.check(upstream, repository)?;
 
         // 取得の枠。他のダイジェストの取得が 32 件を超えている間はここで待つ。
         let slot = self.acquire_fetch_slot().await;
+        let opened = self.source.open(upstream, repository, digest).await;
         let OpenedBlob {
             content_length,
             mut stream,
-        } = self.source.open(upstream, repository, digest).await?;
+        } = reservation
+            .entry
+            .failed
+            .keep(upstream, repository, self.shares_failures(), opened)?;
 
         let Some(mut space) = self.reserve_space(content_length, free_space_floor) else {
             // 中継。取得の枠と、同じダイジェストの錠・予約は、中継が終わる（クライアントが
@@ -2588,7 +2671,7 @@ mod credential_redirect_tests {
     }
 
     /// REQ-0108: 追った先の本文が少しずつ届き続けても、上限で打ち切り、保存済みの
-    /// 内容を stale で返す（REQ-0014）。
+    /// 内容を stale で返す（REQ-0110）。
     #[tokio::test]
     async fn a_trickling_body_after_a_redirect_is_cut_off_and_answered_stale() {
         let base = crate::registry_auth::trickle::server().await;

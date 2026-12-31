@@ -22,6 +22,8 @@ use rust_embed::Embed;
 use serde::{Deserialize, Serialize};
 use tokio::time::{Duration, Instant};
 
+use crate::cache::{upstream_accept, ManifestReference};
+use crate::error_cache::{ErrorKey, ErrorTarget};
 use crate::server::AppState;
 use crate::storage::Layout;
 
@@ -343,11 +345,27 @@ pub(crate) async fn post_refresh(
             .into_response();
     }
 
-    match state
+    // REQ-0112: 強制再取得は記録を見ずに問い合わせる。失敗は記録し、成功すれば
+    // このタグと存在確認の記録を消す。
+    let ticket = state.errors().begin(ErrorKey::new(
+        &upstream.id,
+        &request.repository,
+        ErrorTarget::Manifest {
+            reference: request.tag.clone(),
+            accept: upstream_accept(&ManifestReference::Tag(request.tag.clone()), None),
+        },
+    ));
+    let fetched = state
         .manifest_cache()
         .force_refresh(upstream, &request.repository, &request.tag)
-        .await
-    {
+        .await;
+    if matches!(&fetched, Ok(response) if !response.stale) {
+        state
+            .errors()
+            .clear_tag(&upstream.id, &request.repository, &request.tag);
+    }
+    crate::server::record_manifest_outcome(Some(ticket), &fetched);
+    match fetched {
         Ok(response) => {
             // REQ-0093: 取り直している間にリポジトリが拒否されたら、解決した内容を
             // 拒否に加える。取得の記録からここまで `await` を挟まないこと。

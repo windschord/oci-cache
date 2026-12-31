@@ -22,16 +22,17 @@ use metrics_exporter_prometheus::PrometheusHandle;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use crate::cache::{
-    upstream_status, BlobFetchError, BlobSupply, FreeSpaceFn, ManifestCache, ManifestFetchError,
+    upstream_accept, BlobFetchError, BlobSupply, FreeSpaceFn, ManifestCache, ManifestFetchError,
     ManifestReference, OciBlobSource,
 };
+use crate::error_cache::{ErrorCache, ErrorKey, ErrorTarget, Ticket};
 use crate::registry_auth::UpstreamTimeouts;
 use crate::routing::{
     HttpUpstreamProbe, InMemoryRoutingMemo, Router as UpstreamRouter, RoutingConfig, RoutingError,
 };
 use crate::storage::{DenyIndex, Layout};
 use crate::ui::{CacheStats, RefreshGate};
-use oci_client::errors::OciDistributionError;
+use crate::upstream_failure::UpstreamFailure;
 
 mod admin;
 pub mod admin_guard;
@@ -88,6 +89,8 @@ pub struct AppState {
     upstreams: RoutingConfig,
     /// `router` が使うルーティングメモ。件数の上限（REQ-0095）を設定するために持つ。
     memo: Arc<InMemoryRoutingMemo>,
+    /// REQ-0112: 上流のエラーの記録。`router` と共有する。
+    errors: Arc<ErrorCache>,
     manifest_cache: ManifestCache,
     layout: Arc<Layout>,
     /// REQ-0093 / 0061 / 0062: 運用者が登録した拒否リスト。
@@ -200,7 +203,9 @@ impl AppState {
         // `Layout` が開いた索引を共有する。
         let index = layout.access_index();
         let memo = Arc::new(InMemoryRoutingMemo::persistent(Arc::clone(&index)));
-        let router = UpstreamRouter::new(config.clone(), probe, Arc::clone(&memo));
+        let errors = Arc::new(ErrorCache::default());
+        let router = UpstreamRouter::new(config.clone(), probe, Arc::clone(&memo))
+            .with_error_cache(Arc::clone(&errors));
         let manifest_cache = ManifestCache::new(root.clone(), source).with_persistence(index);
         // REQ-0082: 定期メンテナンスが、保存内容の残っていない記録を整理できるようにする。
         layout.set_record_stores(manifest_cache.tag_state_records(), Arc::clone(&memo) as _);
@@ -214,6 +219,7 @@ impl AppState {
             router,
             upstreams: config,
             memo,
+            errors,
             manifest_cache,
             layout: Arc::new(layout),
             deny,
@@ -243,7 +249,8 @@ impl AppState {
         .with_refresh_cooldown(config.force_refresh_cooldown)
         .with_tag_retention(config.tag_retention)
         .with_max_manifest_size(config.max_manifest_size)
-        .with_negative_cache_max_entries(config.negative_cache_max_entries);
+        .with_negative_cache_max_entries(config.negative_cache_max_entries)
+        .with_upstream_error_ttl(config.upstream_error_ttl);
         if let Some(capacity) = config.storage_capacity {
             state = state.with_storage_capacity(capacity);
         }
@@ -253,6 +260,22 @@ impl AppState {
     /// REQ-0095: ネガティブキャッシュの件数の上限を、運用者が設定した値にする。
     pub fn with_negative_cache_max_entries(self, limit: usize) -> Self {
         self.memo.set_negative_limit(limit);
+        self
+    }
+
+    /// REQ-0112 / REQ-0113: 上流のエラーを記録する時間を、運用者が設定した値にする。
+    /// 0 なら記録しない。
+    pub fn with_upstream_error_ttl(self, ttl: std::time::Duration) -> Self {
+        self.errors.set_ttl(ttl);
+        self.layout.set_share_fetch_failures(!ttl.is_zero());
+        self.manifest_cache.set_share_failures(!ttl.is_zero());
+        self
+    }
+
+    /// エラーの記録の件数の上限を変える（テスト用。REQ-0114 の値は固定）。
+    #[doc(hidden)]
+    pub fn with_upstream_error_max_entries(self, limit: usize) -> Self {
+        self.errors.set_limit(limit);
         self
     }
 
@@ -580,6 +603,10 @@ impl AppState {
         &self.stats
     }
 
+    pub(crate) fn errors(&self) -> &Arc<ErrorCache> {
+        &self.errors
+    }
+
     pub(crate) fn refresh_gate(&self) -> &RefreshGate {
         &self.refresh_gate
     }
@@ -655,7 +682,7 @@ async fn handle_v2_request(
     // ダイジェスト参照の形式検証は上流への問い合わせより前に行う。`?ns=`
     // が無い要求では `router.resolve` がまず上流への到達性を確かめる
     // ため、ここで検証しないと形式が不正な参照でも上流が不通なだけで
-    // 502（上流障害）を返してしまい、要求自体が不正であることが伝わらない
+    // 502（上流の答えを得られない）を返してしまい、要求自体が不正であることが伝わらない
     // （CodeRabbit レビュー指摘）。`layout.blob_path` はマニフェスト・
     // blob のいずれのダイジェストにも同じ形式検証を使う。
     if is_digest(reference) && state.layout.blob_path(reference).is_err() {
@@ -732,7 +759,7 @@ async fn handle_v2_request(
                     return StatusCode::NOT_ACCEPTABLE.into_response();
                 }
                 Err(ManifestFetchError::Blob(err)) => {
-                    return upstream_error_status(&err).into_response();
+                    return failure_response(&err);
                 }
             }
         }
@@ -764,13 +791,45 @@ async fn handle_v2_request(
         _ => {}
     }
 
+    let target = match verb {
+        "manifests" => {
+            let manifest_reference = if is_digest(reference) {
+                ManifestReference::Digest(reference.to_string())
+            } else {
+                ManifestReference::Tag(reference.to_string())
+            };
+            Some(ErrorTarget::Manifest {
+                reference: reference.to_string(),
+                accept: upstream_accept(&manifest_reference, accept_refs.as_deref()),
+            })
+        }
+        "blobs" => Some(ErrorTarget::Blob(reference.to_string())),
+        _ => None,
+    };
+    // 提供できるメディアタイプが無い要求は、下で上流へ問い合わせずに 406 になる。
+    let target = target.filter(
+        |target| !matches!(target, ErrorTarget::Manifest { accept, .. } if accept.is_empty()),
+    );
+    let recorded_error = |upstream_id: &str| {
+        let key = ErrorKey::new(upstream_id, repository, target.clone()?);
+        state.errors.get(&key)
+    };
+
+    // REQ-0112: 記録したエラーがあれば、存在確認も含めて上流へ問い合わせない。
+    for upstream_id in cache_candidates(&state, repository, ns_hint) {
+        if let Some(status) = recorded_error(&upstream_id) {
+            let request = (repository, verb, reference, accept_refs.as_deref());
+            return error_response(&state, &upstream_id, request, status).await;
+        }
+    }
+
     // 上流に届かないと判定された後の再取得か（下の `Unreachable` の経路）。
     let mut after_unreachable = false;
     let resolved_upstream = match state.router.resolve(repository, ns_hint).await {
         Ok(resolution) => resolution.upstream,
         Err(RoutingError::NotFoundOnAnyUpstream) => return StatusCode::NOT_FOUND.into_response(),
         Err(RoutingError::UnknownUpstream(_)) => return StatusCode::BAD_REQUEST.into_response(),
-        // REQ-0014: 上流に届かなくても、そのタグ参照の保存済みの状態があれば、
+        // REQ-0110: 上流に届かなくても、そのタグ参照の保存済みの状態があれば、
         // 取得を試みる。取得が一時的に失敗すれば stale 応答になり、認証・認可の
         // 拒否（非公開化）であれば `ManifestCache` が従来どおり拒否する。
         Err(RoutingError::Unreachable(id))
@@ -783,8 +842,12 @@ async fn handle_v2_request(
             after_unreachable = true;
             id
         }
-        Err(RoutingError::Unreachable(_) | RoutingError::Denied(_)) => {
+        Err(RoutingError::Unreachable(_) | RoutingError::Unusable(_)) => {
             return StatusCode::BAD_GATEWAY.into_response();
+        }
+        Err(RoutingError::UpstreamError { upstream, status }) => {
+            let request = (repository, verb, reference, accept_refs.as_deref());
+            return error_response(&state, &upstream, request, status).await;
         }
     };
     let Some(upstream) = state.upstreams.find(&resolved_upstream) else {
@@ -793,6 +856,16 @@ async fn handle_v2_request(
         // に限っては応答できない
         return StatusCode::BAD_GATEWAY.into_response();
     };
+    // 記録の無い上流（解決して初めて分かった上流）の記録も確かめる。
+    if let Some(status) = recorded_error(&upstream.id) {
+        let request = (repository, verb, reference, accept_refs.as_deref());
+        return error_response(&state, &upstream.id, request, status).await;
+    }
+    let ticket = target.map(|target| {
+        state
+            .errors
+            .begin(ErrorKey::new(&upstream.id, repository, target))
+    });
 
     match verb {
         "manifests" => {
@@ -846,6 +919,7 @@ async fn handle_v2_request(
             } else {
                 fetch.await
             };
+            record_manifest_outcome(ticket, &fetched);
             match fetched {
                 Ok(response) => {
                     manifest_response(
@@ -860,7 +934,7 @@ async fn handle_v2_request(
                 Err(ManifestFetchError::NotAcceptable) => {
                     StatusCode::NOT_ACCEPTABLE.into_response()
                 }
-                Err(ManifestFetchError::Blob(err)) => upstream_error_status(&err).into_response(),
+                Err(ManifestFetchError::Blob(err)) => failure_response(&err),
             }
         }
         "blobs" => {
@@ -881,6 +955,9 @@ async fn handle_v2_request(
                 {
                     Ok(BlobSupply::Stored(path)) => match tokio::fs::File::open(&path).await {
                         Ok(file) => {
+                            if let Some(ticket) = ticket {
+                                ticket.succeed();
+                            }
                             state.stats.record_blob(false);
                             break serve_file(file, range).await;
                         }
@@ -891,11 +968,21 @@ async fn handle_v2_request(
                     },
                     // REQ-0092: 空きが下限を割りそうなので、保存せず中継する。
                     Ok(BlobSupply::Relayed(relayed)) => {
+                        if let Some(ticket) = ticket {
+                            ticket.succeed();
+                        }
                         state.stats.record_blob(false);
                         break relay_response(relayed, range, method == axum::http::Method::HEAD)
                             .await;
                     }
-                    Err(err) => break upstream_error_status(&err).into_response(),
+                    Err(err) => {
+                        if let (Some(ticket), UpstreamFailure::Status(status)) =
+                            (ticket, UpstreamFailure::of(&err))
+                        {
+                            ticket.fail(status);
+                        }
+                        break failure_response(&err);
+                    }
                 }
             }
         }
@@ -999,7 +1086,7 @@ async fn manifest_response(
         response.content,
     )
         .into_response();
-    // REQ-0014: 上流で再検証できず、保存済みの内容をそのまま返したことを示す。
+    // REQ-0110: 上流で再検証できず、保存済みの内容をそのまま返したことを示す。
     if response.stale {
         http.headers_mut().insert(
             axum::http::header::WARNING,
@@ -1009,41 +1096,69 @@ async fn manifest_response(
     http
 }
 
-/// 上流から取得できなかった時に返す応答を決める。上流自体に該当する
-/// マニフェスト・blob・リポジトリが無い場合は 404 を返す。OCI Distribution
-/// Specification は存在しない対象に 404 を要求しており、502 はゲートウェイ
-/// 障害を示すためクライアントが一時的な障害として再試行するおそれがある
-/// （CodeRabbit レビュー指摘）。それ以外の失敗（接続不能・認証拒否等）は
-/// 502 のままにする。
-fn upstream_error_status(err: &BlobFetchError) -> StatusCode {
-    match err {
-        // ダイジェストの形式自体が不正（例: `sha256:totallywrong`）な場合は
-        // 上流へ一切問い合わせていない（`BlobCache::blob_path` が取得前に
-        // 検証して弾く）ため、上流障害を示す 502 は適切でない。404 を返す
-        // （OCI Distribution Specification の conformance スイートは
-        // この場合 400 と 404 のいずれも受け入れており、404 なら本文を
-        // OCI のエラー封筒として構築する必要が無く済む。実際の docker.io
-        // に対する conformance スイート実行で検出）。
-        BlobFetchError::InvalidDigest(_) => StatusCode::NOT_FOUND,
-        BlobFetchError::Pull { source, .. } if is_upstream_not_found(source) => {
-            StatusCode::NOT_FOUND
+/// 取得の失敗への応答（REQ-0111）。状態コードだけを返し、上流の本文やヘッダは渡さない。
+fn failure_response(err: &BlobFetchError) -> Response {
+    UpstreamFailure::of(err).client_status().into_response()
+}
+
+/// 上流のエラー（今受け取ったもの、または記録したもの）への応答。429 は、保存済みの
+/// タグの内容があれば stale として返す（REQ-0110 / REQ-0111）。
+async fn error_response(
+    state: &Arc<AppState>,
+    upstream_id: &str,
+    (repository, verb, reference, accept): (&str, &str, &str, Option<&[&str]>),
+    status: u16,
+) -> Response {
+    let failure = UpstreamFailure::Status(status);
+    if failure.allows_stale() && verb == "manifests" && !is_digest(reference) {
+        if let Some(response) = state
+            .manifest_cache
+            .stale(upstream_id, repository, reference, accept)
+            .await
+        {
+            let reference = ManifestReference::Tag(reference.to_string());
+            return manifest_response(state, upstream_id, repository, &reference, response).await;
         }
-        // 匿名アクセスの確認（`OciBlobSource::resolve_auth`）そのものが
-        // 対象の不在（404）を検出した場合も、恒久的な上流障害を示す 502
-        // ではなく、上と同じ理由で 404 を返す（セキュリティレビュー2回目
-        // の指摘: このチェックを導入する前は `pull_manifest_raw` /
-        // blob の取得自体が 404 を返す経路しか無かった）。
-        BlobFetchError::AnonymousAccessNotFound { .. } => StatusCode::NOT_FOUND,
-        _ => StatusCode::BAD_GATEWAY,
+    }
+    failure.client_status().into_response()
+}
+
+/// マニフェストの取得の結果を、エラーの記録へ反映する（REQ-0112）。
+pub(crate) fn record_manifest_outcome<E>(
+    ticket: Option<Ticket>,
+    fetched: &Result<crate::cache::ManifestResponse, E>,
+) where
+    E: AsBlobError,
+{
+    let Some(ticket) = ticket else { return };
+    let failure = match fetched {
+        Ok(response) if !response.stale => return ticket.succeed(),
+        Ok(response) => response.failure,
+        Err(err) => err.as_blob_error().map(UpstreamFailure::of),
+    };
+    if let Some(UpstreamFailure::Status(status)) = failure {
+        ticket.fail(status);
     }
 }
 
-/// 上流が 404 で答えたか。本文の形式やエラーコードによらず状態コードで判定する。
-/// blob の取得は `RequestError`、マニフェストの取得は `RegistryError`（OCI の誤りの
-/// 封筒）か `ServerError`（封筒でない本文。例: Docker Hub はタグ名の構文検証に失敗した
-/// 参照に素の "404 page not found" を返す）になり、いずれも状態コードを持つ。
-fn is_upstream_not_found(err: &OciDistributionError) -> bool {
-    upstream_status(err) == Some(404)
+/// 取得の失敗を持つ誤りの型。
+pub(crate) trait AsBlobError {
+    fn as_blob_error(&self) -> Option<&BlobFetchError>;
+}
+
+impl AsBlobError for BlobFetchError {
+    fn as_blob_error(&self) -> Option<&BlobFetchError> {
+        Some(self)
+    }
+}
+
+impl AsBlobError for ManifestFetchError {
+    fn as_blob_error(&self) -> Option<&BlobFetchError> {
+        match self {
+            ManifestFetchError::Blob(err) => Some(err),
+            ManifestFetchError::NotAcceptable => None,
+        }
+    }
 }
 
 /// `Accept` ヘッダの値をメディアタイプの一覧へ分解する（REQ-0033）。

@@ -4612,7 +4612,7 @@ async fn a_lost_parent_holds_collection_until_its_children_are_recorded() {
     }
 }
 
-/// REQ-0014 / REQ-0105: 索引を作り直した後（手で消した場合も）、上流の障害中でも、記録
+/// REQ-0110 / REQ-0105: 索引を作り直した後（手で消した場合も）、上流の障害中でも、記録
 /// 済みのタグは再検証されていないことを示して返し、拒否は続く。
 #[tokio::test]
 async fn recorded_tags_are_served_stale_after_the_access_index_is_rebuilt() {
@@ -4646,7 +4646,7 @@ async fn recorded_tags_are_served_stale_after_the_access_index_is_rebuilt() {
         }
         server.reset().await;
         Mock::given(wiremock::matchers::any())
-            .respond_with(ResponseTemplate::new(500))
+            .respond_with(ResponseTemplate::new(429))
             .mount(&server)
             .await;
 

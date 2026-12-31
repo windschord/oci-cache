@@ -369,13 +369,10 @@ async fn upstream_non_json_404_is_reported_as_404_not_502() {
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
 
-/// 上流が OCI のエラー封筒ではない本文で 404 以外のエラー（上流障害を
-/// 示す 5xx）を返した場合は、502 のままでなければならない。
-/// `is_upstream_not_found` は状態コード 404 だけを不存在とし、それ以外まで
-/// 404 に広げていないことを確かめる（CodeRabbit レビュー指摘: この判定を
-/// 広げても気づけるテストが無かった）。
+/// REQ-0111: 上流が OCI のエラー封筒ではない本文で 404 以外のエラー（5xx）を返した場合は、
+/// 同じ状態コードを返す（404 に広げない）。
 #[tokio::test]
-async fn upstream_non_json_500_is_still_reported_as_502() {
+async fn upstream_non_json_500_is_passed_through_as_500() {
     let server = MockServer::start().await;
     let repo = "library/nginx";
     register_anonymous_v2(&server).await;
@@ -393,7 +390,7 @@ async fn upstream_non_json_500_is_still_reported_as_502() {
         .unwrap();
     let response = app.oneshot(request).await.unwrap();
 
-    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
 }
 
 /// 匿名アクセスの確認（`OciBlobSource::resolve_auth` 内の `HEAD`）自体が

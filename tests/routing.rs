@@ -659,7 +659,7 @@ async fn probe_rejects_bearer_realm_with_untrusted_host() {
     let upstream = Upstream::new("docker.io", server.uri());
     let outcome = probe().probe(&upstream, repo).await;
 
-    assert_eq!(outcome, ProbeOutcome::Unreachable);
+    assert_eq!(outcome, ProbeOutcome::Unusable);
     assert!(attacker.received_requests().await.unwrap().is_empty());
 }
 
@@ -715,20 +715,19 @@ fn concurrent_activate_order_calls_yield_distinct_generations() {
     assert_eq!(generations.len(), fingerprints.len());
 }
 
-/// 存在確認の応答は、上流の一時的な不調（5xx・429）と、拒否・想定外の応答
-/// （401・403・その他の 4xx）を区別する。後者は保存済みの内容を stale として
-/// 返す根拠にしない（Issue #13）。
+/// 存在確認の応答は、エラーの状態コードを保ち、不存在（404）と区別する。保存済みの
+/// 内容を stale として返してよいかは状態コードで決まる（REQ-0110 / REQ-0111）。
 #[tokio::test]
 async fn probe_separates_transient_failure_from_denial() {
     for (status, expected) in [
         (200, ProbeOutcome::Found),
         (404, ProbeOutcome::NotFound),
-        (500, ProbeOutcome::Unreachable),
-        (503, ProbeOutcome::Unreachable),
-        (429, ProbeOutcome::Unreachable),
-        (401, ProbeOutcome::Denied), // 認証の方式を示さない 401
-        (403, ProbeOutcome::Denied),
-        (410, ProbeOutcome::Denied),
+        (500, ProbeOutcome::Error(500)),
+        (503, ProbeOutcome::Error(503)),
+        (429, ProbeOutcome::Error(429)),
+        (401, ProbeOutcome::Error(401)), // 認証の方式を示さない 401
+        (403, ProbeOutcome::Error(403)),
+        (410, ProbeOutcome::Error(410)),
     ] {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
@@ -745,7 +744,8 @@ async fn probe_separates_transient_failure_from_denial() {
     }
 }
 
-/// 拒否した上流が1件でもあれば、別の上流が一時的に不調でも、解決は `Denied` を報告する。
+/// エラーを返した上流が1件でもあれば、設定順序が先の上流が応答なしでも、解決は
+/// そのエラーを報告する（REQ-0111）。
 #[tokio::test]
 async fn fallback_reports_denied_over_unreachable() {
     let (docker, docker_server) = spawn_upstream("docker.io").await;
@@ -753,7 +753,7 @@ async fn fallback_reports_denied_over_unreachable() {
     let repo = "library/nginx";
     Mock::given(method("GET"))
         .and(path(format!("/v2/{repo}/tags/list")))
-        .respond_with(ResponseTemplate::new(503))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(10)))
         .mount(&docker_server)
         .await;
     Mock::given(method("GET"))
@@ -770,7 +770,10 @@ async fn fallback_reports_denied_over_unreachable() {
 
     let error = router.resolve(repo, None).await.unwrap_err();
 
-    assert!(matches!(error, RoutingError::Denied(_)), "{error:?}");
+    assert!(
+        matches!(error, RoutingError::UpstreamError { status: 403, .. }),
+        "{error:?}"
+    );
 }
 
 /// REQ-0078: containerd の hosts.toml が付ける `?ns=`（ghcr.io / quay.io）で、
@@ -1021,7 +1024,7 @@ fn discarded_routing_memo_entry_stays_discarded_after_restart() {
 }
 
 /// 存在確認は、別のホストへのリダイレクトを追わない（REQ-0108）。3xx は想定外の応答
-/// （`Denied`）として扱う。
+/// （`Unusable`）として扱う。
 #[tokio::test]
 async fn probe_does_not_follow_redirects_to_another_host() {
     let (docker, docker_server) = spawn_upstream("docker.io").await;
@@ -1043,7 +1046,7 @@ async fn probe_does_not_follow_redirects_to_another_host() {
     let probe = HttpUpstreamProbe::with_timeouts(oci_cache::UpstreamTimeouts::default());
     let outcome = probe.probe(&docker, repo).await;
 
-    assert_eq!(outcome, ProbeOutcome::Denied);
+    assert_eq!(outcome, ProbeOutcome::Unusable);
     assert!(elsewhere.received_requests().await.unwrap().is_empty());
 }
 

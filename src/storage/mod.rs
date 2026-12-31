@@ -296,6 +296,10 @@ impl Layout {
     /// 保存先ファイルシステムの空き容量の取得方法を差し替える（テスト用）。
     /// 組み立ての途中で呼ぶこと。
     #[doc(hidden)]
+    pub(crate) fn set_share_fetch_failures(&self, share: bool) {
+        self.blobs.set_share_failures(share);
+    }
+
     pub fn set_free_space_provider(&mut self, provider: FreeSpaceFn) {
         self.blobs.set_free_space(provider);
     }
@@ -666,7 +670,7 @@ impl Layout {
     ///   それ自身を消して空にしてしまわないため（CodeRabbit レビュー指摘）。
     ///   容量を満たせない場合は超過を許容する。配信の直前に消えた blob は
     ///   取得し直される（REQ-0028）ので、配信中の読み手を守る規則ではない。
-    /// - タグから辿れるマニフェスト。stale 応答（REQ-0014）とタグ拒否の導出
+    /// - タグから辿れるマニフェスト。stale 応答（REQ-0110）とタグ拒否の導出
     ///   （REQ-0104 / 0071）が保存済みの内容を読むため。どのタグからも辿れ
     ///   ないマニフェストは、他の blob と同じ扱いで退避する。
     ///

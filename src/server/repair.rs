@@ -38,8 +38,8 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use super::repository_denial::{extend_repository, extend_tag, stored_names};
-use super::{upstream_error_status, AppState};
-use crate::cache::BlobFetchError;
+use super::AppState;
+use crate::cache::{upstream_status, BlobFetchError};
 use crate::storage::{
     validate_value, DenyEntry, DenyError, DenyKind, ExpiredCheck, LocalManifest, ManifestSource,
     TagContents, TagRoot, Walk,
@@ -801,15 +801,27 @@ fn definite_answer(err: &BlobFetchError) -> Option<Answer> {
     // （404 でも本文が `DENIED` / `UNAUTHORIZED` なら、記録を残す）。
     match err {
         BlobFetchError::ManifestTooLarge { .. } => Some(Answer::TooLarge),
-        BlobFetchError::AuthenticationRequired { .. } => Some(Answer::Denied),
+        BlobFetchError::AuthenticationRequired { .. }
+        | BlobFetchError::AnonymousAccessRedirected { .. } => Some(Answer::Denied),
         BlobFetchError::Pull { source, .. }
             if !matches!(source, OciDistributionError::AuthenticationFailure { .. })
                 && crate::cache::is_authorization_denial(err) =>
         {
             Some(Answer::Denied)
         }
-        _ => (upstream_error_status(err) == axum::http::StatusCode::NOT_FOUND)
-            .then_some(Answer::NotFound),
+        _ => is_absent(err).then_some(Answer::NotFound),
+    }
+}
+
+/// 対象そのものが上流に無いという答えか。タグの記録の削除は戻せないので、クライアントへ
+/// 返す状態コード（`UpstreamFailure`）とは別に、ここで限定する。認証方式の確認
+/// （`/v2/`）やトークン発行元の 404 は含めない。本文の形式によらず状態コードで判定する
+/// （blob は `RequestError`、マニフェストは `RegistryError` か `ServerError` になる）。
+fn is_absent(err: &BlobFetchError) -> bool {
+    match err {
+        BlobFetchError::InvalidDigest(_) | BlobFetchError::AnonymousAccessNotFound { .. } => true,
+        BlobFetchError::Pull { source, .. } => upstream_status(source) == Some(404),
+        _ => false,
     }
 }
 
@@ -1557,6 +1569,36 @@ mod tests {
         for err in [plain, absent] {
             assert!(matches!(definite_answer(&err), Some(Answer::NotFound)));
         }
+    }
+
+    /// REQ-0099 / REQ-0111: クライアントへ返す状態コードが 404 でも、対象そのものへの
+    /// 答えでないもの（認証方式の確認やトークン発行元の 404 など）は「上流に無い」と
+    /// 数えない。タグの記録の削除は戻せないため。
+    #[test]
+    fn a_404_from_other_than_the_object_is_not_an_absence() {
+        let upstream = || "docker.io".to_string();
+        for err in [
+            BlobFetchError::UnexpectedAuthProbeStatus {
+                upstream: upstream(),
+                status: 404,
+            },
+            BlobFetchError::TokenUnavailable {
+                upstream: upstream(),
+                repository: "library/a".to_string(),
+                failure: crate::upstream_failure::UpstreamFailure::Status(404),
+            },
+            BlobFetchError::UpstreamStatus {
+                upstream: upstream(),
+                status: 404,
+            },
+        ] {
+            assert!(definite_answer(&err).is_none(), "{err:?}");
+        }
+        let redirected = BlobFetchError::AnonymousAccessRedirected {
+            upstream: upstream(),
+            repository: "library/a".to_string(),
+        };
+        assert!(matches!(definite_answer(&redirected), Some(Answer::Denied)));
     }
 
     /// REQ-0100: 読めないタグの記録は、直った後にまた起きれば改めて知らせる。
