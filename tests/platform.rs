@@ -1359,12 +1359,20 @@ async fn start_executable_logging(
     body: impl Fn(u16, u16) -> String,
     log: Option<&std::path::Path>,
 ) -> (KillOnDrop, u16, u16) {
-    let free_port = || {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.local_addr().unwrap().port()
+    // 2 つを同時に待ち受けて番号を取り、同じ番号にならないようにする。
+    let free_ports = || {
+        let bind = || TcpListener::bind("127.0.0.1:0").unwrap();
+        let (client, admin) = (bind(), bind());
+        let port = |listener: &TcpListener| listener.local_addr().unwrap().port();
+        (port(&client), port(&admin))
     };
+    // ログは最初に 1 回だけ空にする。起動の処理の一部は待ち受けより先に済むので、
+    // やり直しで消すと、先の起動が書いた内容が失われる。
+    if let Some(log) = log {
+        std::fs::File::create(log).unwrap();
+    }
     for _ in 0..5 {
-        let (client_port, admin_port) = (free_port(), free_port());
+        let (client_port, admin_port) = free_ports();
         let config = write_config(dir, &body(client_port, admin_port));
         let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_oci-cache"));
         command
@@ -1374,7 +1382,7 @@ async fn start_executable_logging(
             .stderr(std::process::Stdio::null());
         if let Some(log) = log {
             command
-                .stdout(std::fs::File::create(log).unwrap())
+                .stdout(std::fs::File::options().append(true).open(log).unwrap())
                 .env_remove("RUST_LOG")
                 .env_remove("NO_PROXY")
                 .env_remove("no_proxy");
