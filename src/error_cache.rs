@@ -383,4 +383,34 @@ mod tests {
         cache.begin(key("a")).fail_with(&shared);
         assert_eq!(cache.get(&key("a")), None);
     }
+
+    /// REQ-0112: 期限を揃えるのは、指定した上流の、そのリポジトリの不存在の記録だけ。
+    #[tokio::test(start_paused = true)]
+    async fn aligning_absence_leaves_other_records_alone() {
+        let cache = Arc::new(ErrorCache::default());
+        let probe = |upstream, repository| ErrorKey::new(upstream, repository, ErrorTarget::Probe);
+        let expiry = |key: &ErrorKey| cache.inner.lock().unwrap().entries[key].expires_at;
+        let earliest = probe("docker.io", "library/app");
+        cache.begin(earliest.clone()).absent();
+        tokio::time::advance(Duration::from_secs(10)).await;
+
+        let aligned = probe("ghcr.io", "library/app");
+        let other_repository = probe("ghcr.io", "library/other");
+        let other_upstream = probe("quay.io", "library/app");
+        let error = probe("mirror", "library/app");
+        for key in [&aligned, &other_repository, &other_upstream] {
+            cache.begin(key.clone()).absent();
+        }
+        cache.begin(error.clone()).fail(503);
+        let later = expiry(&aligned);
+
+        let upstreams = ["docker.io", "ghcr.io", "mirror"];
+        cache.align_absent(upstreams.into_iter(), "library/app");
+
+        assert_eq!(expiry(&aligned), expiry(&earliest));
+        assert!(expiry(&earliest) < later);
+        for key in [&other_repository, &other_upstream, &error] {
+            assert_eq!(expiry(key), later, "{key:?}");
+        }
+    }
 }

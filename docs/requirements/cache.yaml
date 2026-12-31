@@ -714,6 +714,8 @@ requirements:
       - kind: test
         ref: src/error_cache.rs::a_shared_failure_keeps_the_original_expiry
       - kind: test
+        ref: src/error_cache.rs::aligning_absence_leaves_other_records_alone
+      - kind: test
         ref: src/error_cache.rs::a_late_failure_does_not_override_a_newer_success
       - kind: test
         ref: src/error_cache.rs::a_record_expires
