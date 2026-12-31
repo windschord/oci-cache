@@ -27,7 +27,10 @@ use crate::storage::{AccessIndex, StoredTagState};
 
 use crate::upstream_failure::UpstreamFailure;
 
-use super::blob::{BlobCache, BlobFetchError, BlobSource, FailureSlot, HeadAnswer, OciBlobSource};
+use super::blob::{
+    BlobCache, BlobFetchError, BlobSource, FailureSlot, HeadAnswer, OciBlobSource,
+    ERROR_BODY_TIMEOUT,
+};
 
 /// マニフェストの取得で受け入れるメディアタイプの既定値。
 ///
@@ -216,6 +219,7 @@ impl OciManifestSource {
         repository: &str,
         reference: &Reference,
         accepted_media_types: &[&str],
+        error_body_timeout: Option<Duration>,
     ) -> Result<(bytes::Bytes, String), BlobFetchError> {
         // タグ・ダイジェストのどちらか一方が必ず設定されている
         // （`Reference::with_tag` / `with_digest` でしか組み立てないため）。
@@ -245,6 +249,7 @@ impl OciManifestSource {
                 &auth,
                 accepted_media_types,
                 self.max_bytes.load(Ordering::Relaxed),
+                error_body_timeout,
             )
             .await
     }
@@ -263,8 +268,14 @@ impl OciManifestSource {
     ) -> Result<(bytes::Bytes, String), BlobFetchError> {
         let registry = self.inner.registry_of(upstream)?;
         let reference = Reference::with_tag(registry, repository.to_string(), tag.to_string());
-        self.pull(upstream, repository, &reference, accepted_media_types)
-            .await
+        self.pull(
+            upstream,
+            repository,
+            &reference,
+            accepted_media_types,
+            Some(ERROR_BODY_TIMEOUT),
+        )
+        .await
     }
 
     /// タグ参照の現在のダイジェストを `HEAD` で問い合わせる（REQ-0011 の
@@ -311,12 +322,19 @@ impl OciManifestSource {
         upstream: &Upstream,
         repository: &str,
         digest: &str,
+        error_body_timeout: Option<Duration>,
     ) -> Result<bytes::Bytes, BlobFetchError> {
         let registry = self.inner.registry_of(upstream)?;
         let reference =
             Reference::with_digest(registry, repository.to_string(), digest.to_string());
         let (content, _returned_digest) = self
-            .pull(upstream, repository, &reference, ACCEPTED_MEDIA_TYPES)
+            .pull(
+                upstream,
+                repository,
+                &reference,
+                ACCEPTED_MEDIA_TYPES,
+                error_body_timeout,
+            )
             .await?;
         Ok(content)
     }
@@ -339,7 +357,10 @@ impl BlobSource for ManifestByDigestSource {
     where
         W: AsyncWrite + Send + Unpin,
     {
-        let content = self.0.fetch_by_digest(upstream, repository, digest).await?;
+        let content = self
+            .0
+            .fetch_by_digest(upstream, repository, digest, Some(ERROR_BODY_TIMEOUT))
+            .await?;
         writer
             .write_all(&content)
             .await
@@ -1170,9 +1191,11 @@ impl ManifestCache {
         digest: &str,
         permit: impl std::future::Future<Output = Option<P>>,
     ) -> Result<Option<u64>, BlobFetchError> {
+        // 取り直しは応答を待つクライアントがいない。拒否の判定に本文を使い、誤ると
+        // 戻せないので、読む時間は絞らない。
         let content = self
             .source
-            .fetch_by_digest(upstream, repository, digest)
+            .fetch_by_digest(upstream, repository, digest, None)
             .await?;
         if !crate::names::digest_matches(digest, &content) {
             return Err(BlobFetchError::Io(std::io::Error::new(
@@ -1224,7 +1247,7 @@ impl ManifestCache {
         entry.failed.check(upstream, repository)?;
         let fetched = self
             .source
-            .fetch_by_digest(upstream, repository, digest)
+            .fetch_by_digest(upstream, repository, digest, Some(ERROR_BODY_TIMEOUT))
             .await;
         let ttl = self.digest_store.failure_ttl();
         let content = entry.failed.keep(upstream, repository, ttl, fetched)?;

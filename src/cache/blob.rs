@@ -3,7 +3,7 @@ mod fetch;
 use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -231,6 +231,15 @@ pub struct OciBlobSource {
 /// （ルーティングの `probe_timeout` とは別。下の `verify_anonymous_access`
 /// 参照）。ルーティング確認の既定値（REQ-0057/0059）と同じ 5 秒を使う。
 const ANONYMOUS_ACCESS_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// クライアントの要求で、マニフェストのエラー応答の本文を読む時間の上限（全体）。
+/// 応答は状態コードで決まるので、本文は待ちすぎない。
+pub(crate) const ERROR_BODY_TIMEOUT: Duration = Duration::from_secs(1);
+
+tokio::task_local! {
+    /// 上流が 200 以外の状態コードを返したことを、取得を打ち切る側へ伝える。
+    pub(crate) static UPSTREAM_ANSWERED: Arc<AtomicBool>;
+}
 
 impl OciBlobSource {
     pub fn new() -> Self {
@@ -634,6 +643,7 @@ impl OciBlobSource {
         auth: &ResolvedAuth,
         accept: &[&str],
         max_bytes: u64,
+        error_body_timeout: Option<Duration>,
     ) -> Result<(bytes::Bytes, String), BlobFetchError> {
         let url = format!(
             "{}/v2/{repository}/manifests/{reference}",
@@ -668,10 +678,18 @@ impl OciBlobSource {
             .map(str::to_string);
 
         if status != reqwest::StatusCode::OK {
-            // エラー応答の本文は診断のためだけに読む。大きさは別に絞る。
-            let body = read_capped_body(&mut response, ERROR_BODY_LIMIT)
-                .await
-                .unwrap_or_default();
+            // 状態コードが届いたら、本文が届くかどうかに関わらず、それが上流の答え。
+            let _ = UPSTREAM_ANSWERED.try_with(|answered| answered.store(true, Ordering::SeqCst));
+            // 本文は診断と拒否の判定のためだけに読む。大きさと時間は別に絞る。
+            let read = read_capped_body(&mut response, ERROR_BODY_LIMIT);
+            let body = match error_body_timeout {
+                Some(limit) => tokio::time::timeout(limit, read)
+                    .await
+                    .ok()
+                    .and_then(Result::ok),
+                None => read.await.ok(),
+            }
+            .unwrap_or_default();
             return Err(pull_err(registry_error(status, &body, &url)));
         }
 

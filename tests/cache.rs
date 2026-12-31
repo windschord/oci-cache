@@ -8195,3 +8195,144 @@ async fn an_answer_heard_from_the_memo_upstream_enters_the_negative_cache() {
     assert_eq!(requests_at(&first, &tags_path()).await, 1);
     assert_eq!(requests_at(&second, &tags_path()).await, 1);
 }
+
+/// `switchable_upstream` の答え方。
+#[derive(Clone, Copy)]
+enum Answering {
+    /// 存在確認とマニフェストに正常に答える。
+    Normally,
+    /// マニフェストには、状態コードとヘッダだけを返して本文を止める。`silent_probe` なら
+    /// 存在確認には答えない。`trickle` なら本文を少しずつ送り続ける。
+    Stalled {
+        status: u16,
+        silent_probe: bool,
+        trickle: bool,
+    },
+}
+
+/// 接続を開いたまま、指定の答え方をする上流。
+async fn switchable_upstream(answering: Arc<std::sync::Mutex<Answering>>) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let uri = format!("http://{}", listener.local_addr().unwrap());
+    let manifest = String::from_utf8(server_manifest()).unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let (answering, manifest) = (Arc::clone(&answering), manifest.clone());
+            tokio::spawn(async move {
+                let mut buffer = [0; 4096];
+                let read = socket.read(&mut buffer).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buffer[..read]).into_owned();
+                let path = request.split_whitespace().nth(1).unwrap_or_default();
+                let answering = *answering.lock().unwrap();
+                let response = if !path.contains("/manifests/") {
+                    if let Answering::Stalled {
+                        silent_probe: true, ..
+                    } = answering
+                    {
+                        if path.ends_with("/tags/list") {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                    raw_response(2, "{}")
+                } else {
+                    match answering {
+                        Answering::Normally => raw_response(manifest.len(), &manifest),
+                        Answering::Stalled {
+                            status, trickle, ..
+                        } => {
+                            let head = format!(
+                                "HTTP/1.1 {status} X\r\nConnection: close\r\nContent-Length: 1000\r\n\r\n"
+                            );
+                            let _ = socket.write_all(head.as_bytes()).await;
+                            while trickle && socket.write_all(b"x").await.is_ok() {
+                                tokio::time::sleep(Duration::from_millis(100)).await;
+                            }
+                            std::future::pending::<()>().await;
+                            unreachable!()
+                        }
+                    }
+                };
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    uri
+}
+
+/// 保存した後で上流を `then` の答え方に変え、`uri` への応答を返す。
+async fn answer_from_stalling_upstream(
+    then: Answering,
+    probe_timeout: Duration,
+    uri: &str,
+) -> (u16, bool) {
+    let answering = Arc::new(std::sync::Mutex::new(Answering::Normally));
+    let upstream = switchable_upstream(Arc::clone(&answering)).await;
+    let dir = tempdir().unwrap();
+    let config = RoutingConfig {
+        upstreams: vec![Upstream::new("docker.io", upstream)],
+        probe_timeout,
+        ..Default::default()
+    };
+    let state = AppState::new(config, dir.path()).with_tag_manifest_ttl(Duration::ZERO);
+    let app = build_router_shared(Arc::new(state));
+    assert_eq!(latest_status(&app).await, 200);
+    *answering.lock().unwrap() = then;
+    let (status, headers, _) = tokio::time::timeout(Duration::from_secs(10), server_get(&app, uri))
+        .await
+        .expect("本文を待ち続けています");
+    (status.as_u16(), headers.contains_key("warning"))
+}
+
+fn stalled(status: u16, silent_probe: bool, trickle: bool) -> Answering {
+    Answering::Stalled {
+        status,
+        silent_probe,
+        trickle,
+    }
+}
+
+/// REQ-0110 / REQ-0111: 存在確認に応答が無い後の取得でも、状態コードが届いたら本文が
+/// 止まっても状態コードで応答する。429 と、200 の本文の途中で止まった時は stale。
+#[tokio::test]
+async fn a_status_decides_even_when_the_body_stalls_after_an_unanswered_probe() {
+    let short = Duration::from_millis(300);
+    let long = Duration::from_secs(2);
+    // (答え方, 存在確認の待ち時間, 応答, stale か)
+    let cases = [
+        (stalled(503, true, false), short, 503, false),
+        (stalled(403, true, false), short, 403, false),
+        (stalled(404, true, false), short, 404, false),
+        (stalled(401, true, false), short, 403, false),
+        (stalled(503, true, false), long, 503, false),
+        (stalled(403, true, true), short, 403, false),
+        (stalled(429, true, false), short, 200, true),
+        (stalled(200, true, false), short, 200, true),
+    ];
+    let uri = latest_uri();
+    // 同時に動かすと、状態の組み立てが他の存在確認の待ち時間を使うので、順に試す。
+    let mut answers = Vec::new();
+    for (then, probe, ..) in &cases {
+        answers.push(answer_from_stalling_upstream(*then, *probe, &uri).await);
+    }
+    let expected: Vec<(u16, bool)> = cases.iter().map(|case| (case.2, case.3)).collect();
+    assert_eq!(answers, expected);
+}
+
+/// REQ-0111: 存在確認に応答がある時も、エラー応答の本文を待ち続けない（タグ指定と
+/// ダイジェスト指定）。
+#[tokio::test]
+async fn a_stalled_error_body_is_not_awaited_for_long() {
+    let other = format!(
+        "/v2/{SERVER_REPO}/manifests/{}",
+        digest_of(b"not stored manifest")
+    );
+    let long = Duration::from_secs(5);
+    for uri in [latest_uri(), other] {
+        for trickle in [false, true] {
+            let answer =
+                answer_from_stalling_upstream(stalled(503, false, trickle), long, &uri).await;
+            assert_eq!(answer, (503, false), "{uri} trickle={trickle}");
+        }
+    }
+}

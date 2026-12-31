@@ -10,6 +10,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use axum::extract::{Path as PathExtractor, Query, State};
@@ -23,7 +24,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use crate::cache::{
     upstream_accept, BlobFetchError, BlobSupply, FreeSpaceFn, ManifestCache, ManifestFetchError,
-    ManifestReference, OciBlobSource,
+    ManifestReference, OciBlobSource, UPSTREAM_ANSWERED,
 };
 use crate::error_cache::{ErrorCache, ErrorKey, ErrorTarget, Recorded, Ticket};
 use crate::registry_auth::UpstreamTimeouts;
@@ -912,9 +913,14 @@ async fn handle_v2_request(
                 // 存在確認が打ち切られた上流は、再取得の途中（トークンの要求など）でも
                 // 応答しないことがある。存在確認と同じ待ち時間で打ち切り、保存済みの
                 // 内容を stale として返す。時間内に失敗した場合の判定（認可の拒否は
-                // 返さない）は `ManifestCache` がそのまま行う。
-                match tokio::time::timeout(state.upstreams.probe_timeout, fetch).await {
+                // 返さない）は `ManifestCache` がそのまま行う。取得がエラーの状態コードを
+                // 受け取っていれば打ち切らない（本文を読む時間は別に絞ってある）。
+                let answered = Arc::new(AtomicBool::new(false));
+                let fetch = UPSTREAM_ANSWERED.scope(Arc::clone(&answered), fetch);
+                tokio::pin!(fetch);
+                match tokio::time::timeout(state.upstreams.probe_timeout, &mut fetch).await {
                     Ok(result) => result,
+                    Err(_) if answered.load(Ordering::SeqCst) => fetch.await,
                     Err(_) => match state
                         .manifest_cache
                         .stale(&upstream.id, repository, reference, accept_refs.as_deref())

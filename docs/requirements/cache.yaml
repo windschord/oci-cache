@@ -571,10 +571,12 @@ requirements:
     terms: [上流レジストリ, トークン発行元, マニフェスト]
     tags: [cache]
     rationale:
-      why: 上流レジストリや回線の一時的な障害と要求回数の制限では配備を止めず、上流が答えた拒否・不存在・その他のエラーは保存済みの内容で隠さないため。再検証の HEAD がエラーでも GET は試し、成功すればその内容を返す。429 と応答なしは先に受け取ったエラーを取り消さないので、GET がそのどちらかなら HEAD の状態コードで応答する
+      why: 上流レジストリや回線の一時的な障害と要求回数の制限では配備を止めず、上流が答えた拒否・不存在・その他のエラーは保存済みの内容で隠さないため。再検証の HEAD がエラーでも GET は試し、成功すればその内容を返す。429 と応答なしは先に受け取ったエラーを取り消さないので、GET がそのどちらかなら HEAD の状態コードで応答する。状態コードが届いた後に本文が止まっても、状態コードで判定する
       source: 2026-12-29 / 2026-12-31 tsk さんの決定
       decided_at: 2026-12-31
     verification:
+      - kind: server-test
+        ref: tests/cache.rs::a_status_decides_even_when_the_body_stalls_after_an_unanswered_probe
       - kind: test
         ref: tests/cache.rs::stale_content_served_when_upstream_unreachable
       - kind: server-test
@@ -631,10 +633,14 @@ requirements:
     terms: [上流レジストリ, トークン発行元]
     tags: [cache]
     rationale:
-      why: クライアントと運用者が、拒否・不存在・要求回数の制限・上流の障害を区別して対処できるようにするため。401 をそのまま返すと、クライアントはこのシステムへの認証を求められたと解釈するので 403 にする。上流の本文やヘッダは渡さない
+      why: クライアントと運用者が、拒否・不存在・要求回数の制限・上流の障害を区別して対処できるようにするため。401 をそのまま返すと、クライアントはこのシステムへの認証を求められたと解釈するので 403 にする。上流の本文やヘッダは渡さない。状態コードが届いた後に本文が止まっても、状態コードで判定する
       source: 2026-12-29 / 2026-12-31 tsk さんの決定
       decided_at: 2026-12-31
     verification:
+      - kind: server-test
+        ref: tests/cache.rs::a_status_decides_even_when_the_body_stalls_after_an_unanswered_probe
+      - kind: server-test
+        ref: tests/cache.rs::a_stalled_error_body_is_not_awaited_for_long
       - kind: server-test
         ref: tests/cache.rs::upstream_error_status_is_passed_through_when_nothing_is_stored
       - kind: server-test

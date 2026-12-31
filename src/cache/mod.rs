@@ -23,7 +23,7 @@ pub use blob::{
     FreeSpaceFn, OciBlobSource, OpenedBlob, RelayedBlob, MAX_CONCURRENT_BLOB_FETCHES,
     RELAY_WAIT_LIMIT,
 };
-pub(crate) use blob::{read_capped_body, withhold_last_chunk, CappedReadError};
+pub(crate) use blob::{read_capped_body, withhold_last_chunk, CappedReadError, UPSTREAM_ANSWERED};
 pub(crate) use manifest::{
     is_authorization_denial, is_known_manifest_media_type, upstream_accept, upstream_status,
     ManifestDoc,
