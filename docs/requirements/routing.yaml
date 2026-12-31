@@ -76,12 +76,16 @@ requirements:
     terms: [ネガティブキャッシュ, 上流レジストリ, リポジトリ参照]
     tags: [routing]
     rationale:
-      why: 存在しないイメージへの要求が繰り返されると、そのたびに全上流を探索して要求回数制限を消費するため
+      why: 存在しないイメージへの要求が繰り返されると、そのたびに全上流を探索して要求回数制限を消費するため。有効期間付きの記録に入れるのは、その探索で実際に聞いた答えだけで、先に記録した不存在（REQ-0112）を使った探索は入れない
       source: 2026-08-25 設計相談
       decided_at: 2026-08-25
     verification:
       - kind: test
         ref: tests/routing.rs::negative_cache_suppresses_reprobe
+      - kind: server-test
+        ref: tests/cache.rs::recorded_absence_does_not_enter_the_negative_cache
+      - kind: server-test
+        ref: tests/cache.rs::staggered_absence_records_still_reach_the_negative_cache
 
   - id: REQ-0005
     title: ネガティブキャッシュの既定有効期間

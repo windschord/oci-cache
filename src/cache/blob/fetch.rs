@@ -46,7 +46,7 @@ pub(super) async fn open(
             None => request.send().await,
             Some(deadline) => tokio::time::timeout_at(deadline, request.send())
                 .await
-                .map_err(|_| failed("リダイレクトを追う時間の上限を超えました"))?,
+                .map_err(|_| timed_out("リダイレクトを追う時間の上限を超えました"))?,
         };
         let response = sent.map_err(transport)?;
         if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
@@ -60,12 +60,12 @@ pub(super) async fn open(
             .get(LOCATION)
             .and_then(|value| std::str::from_utf8(value.as_bytes()).ok())
             .and_then(|location| next_url(&url, location))
-            .ok_or_else(|| failed("追えないリダイレクトです"))?;
+            .ok_or_else(|| unusable("追えないリダイレクトです"))?;
         on_origin = on_origin && next.origin() == origin;
         url = next;
         deadline.get_or_insert_with(|| tokio::time::Instant::now() + hop_budget);
     }
-    Err(failed("リダイレクトが上限を超えました"))
+    Err(unusable("リダイレクトが上限を超えました"))
 }
 
 /// 追う先の URL。HTTP と HTTPS だけで、HTTPS から HTTP へは移らない。URL に
@@ -81,9 +81,14 @@ fn next_url(current: &Url, location: &str) -> Option<Url> {
     Some(next)
 }
 
-/// 通信の失敗（認可の拒否にも不存在にもしない）。
-fn failed(reason: &str) -> OciDistributionError {
+/// 時間切れ。上流の答えを得られていない。
+fn timed_out(reason: &str) -> OciDistributionError {
     OciDistributionError::GenericError(Some(reason.to_string()))
+}
+
+/// 応答はあったが使えない。
+fn unusable(reason: &str) -> OciDistributionError {
+    OciDistributionError::SpecViolationError(reason.to_string())
 }
 
 fn transport(err: reqwest::Error) -> OciDistributionError {
@@ -94,7 +99,7 @@ fn transport(err: reqwest::Error) -> OciDistributionError {
 fn opened(response: reqwest::Response, digest: &str) -> Result<OpenedBlob, OciDistributionError> {
     let response = response.error_for_status().map_err(transport)?;
     if !response.status().is_success() {
-        return Err(failed("blob の応答を解釈できません"));
+        return Err(unusable("blob の応答を解釈できません"));
     }
     let mut checks = vec![(Hasher::new(digest)?, digest.to_string())];
     if let Some(value) = response.headers().get("docker-content-digest") {
@@ -504,7 +509,7 @@ mod tests {
     /// 転送先の答えの意味は変えず、誤りに転送先の URL を含めない（REQ-0109）。
     #[tokio::test]
     async fn failures_after_a_redirect_keep_their_meaning_without_the_url() {
-        for (status, served) in [(404, 404), (401, 502), (403, 502), (429, 502), (503, 502)] {
+        for (status, served) in [(404, 404), (401, 403), (403, 403), (429, 429), (503, 503)] {
             let origin = upstream().await;
             let foreign = MockServer::start().await;
             let location = format!("{}/object?signature=hidden", foreign.uri());

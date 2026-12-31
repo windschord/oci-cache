@@ -1,6 +1,7 @@
 use std::future::Future;
 
 use crate::registry_auth::{self, BearerChallenge};
+use crate::upstream_failure::UpstreamFailure;
 
 use super::config::Upstream;
 
@@ -9,13 +10,24 @@ use super::config::Upstream;
 pub enum ProbeOutcome {
     Found,
     NotFound,
-    /// 接続失敗・待ち時間超過・5xx・429 など、上流の一時的な不調で成否を判定
-    /// できなかった場合。保存済みの内容を stale として返してよい（REQ-0014）。
-    Unreachable,
-    /// 上流が認可を拒否した、または想定外の応答（401 / 403 / 他の 4xx / 3xx）を
-    /// 返した場合。非公開化されたのか不調なのかを区別できないため、一時的な不調
-    /// とは扱わず、保存済みの内容を stale として返さない（REQ-0013 の趣旨）。
-    Denied,
+    /// 接続の失敗・待ち時間の超過などで、応答を得られなかった。保存済みの内容を
+    /// stale として返してよい（REQ-0110）。
+    NoAnswer,
+    /// 上流レジストリかトークン発行元がエラー（404 は `NotFound`。発行元の 404 は
+    /// ここ）を返した。
+    Error(u16),
+    /// 応答はあったが使えない（追わないリダイレクト、信頼できないトークン発行元など）。
+    Unusable,
+}
+
+impl From<UpstreamFailure> for ProbeOutcome {
+    fn from(failure: UpstreamFailure) -> Self {
+        match failure {
+            UpstreamFailure::NoAnswer => Self::NoAnswer,
+            UpstreamFailure::Status(status) => Self::Error(status),
+            UpstreamFailure::Unusable => Self::Unusable,
+        }
+    }
 }
 
 /// リポジトリ参照が上流レジストリに存在するかを確認する。
@@ -52,7 +64,7 @@ impl HttpUpstreamProbe {
     /// 呼び出し側が別に課すため、ここの期限はそれより長い通信の停滞を防ぐ備え。
     pub fn with_timeouts(timeouts: registry_auth::UpstreamTimeouts) -> Self {
         // リダイレクトは同じ宛先の間だけ追う（REQ-0108）。追わなかった 3xx は
-        // `Denied` になる。
+        // `Unusable` になる。
         let client = registry_auth::new_token_client_with(Some(timeouts));
         Self::with_client(client, Some(timeouts))
     }
@@ -78,14 +90,21 @@ impl HttpUpstreamProbe {
     ) -> ProbeOutcome {
         // 存在確認は認証情報を使わない（配信・保存の可否判定は
         // `cache::blob::OciBlobSource::resolve_auth` が別に行う）。
-        let Some(token) =
-            registry_auth::fetch_bearer_token(&self.token_client, upstream, challenge, None).await
-        else {
-            return ProbeOutcome::Unreachable;
+        let token = match registry_auth::request_bearer_token(
+            &self.token_client,
+            upstream,
+            challenge,
+            None,
+            registry_auth::REDIRECT_BUDGET,
+        )
+        .await
+        {
+            Ok((token, _)) => token,
+            Err(failure) => return failure.into(),
         };
         match registry_auth::send_following(self.client.get(url).bearer_auth(token)).await {
             Ok((response, followed)) => outcome_from_response(&response, followed),
-            Err(_) => ProbeOutcome::Unreachable,
+            Err(_) => ProbeOutcome::NoAnswer,
         }
     }
 }
@@ -96,7 +115,7 @@ impl UpstreamProbe for HttpUpstreamProbe {
         let (response, followed) = match registry_auth::send_following(self.client.get(&url)).await
         {
             Ok(answer) => answer,
-            Err(_) => return ProbeOutcome::Unreachable,
+            Err(_) => return ProbeOutcome::NoAnswer,
         };
 
         if response.status() == reqwest::StatusCode::UNAUTHORIZED {
@@ -110,8 +129,8 @@ impl UpstreamProbe for HttpUpstreamProbe {
                     self.probe_with_bearer_retry(upstream, &url, &challenge)
                         .await
                 }
-                // 認証の方式を示さない 401。拒否と区別できない
-                None => ProbeOutcome::Denied,
+                // 認証の方式を示さない 401
+                None => ProbeOutcome::Error(401),
             };
         }
 
@@ -128,7 +147,7 @@ fn outcome_from_response(response: &reqwest::Response, followed: bool) -> ProbeO
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.contains("json"));
     if followed && response.status().is_success() && !is_json {
-        return ProbeOutcome::Denied;
+        return ProbeOutcome::Unusable;
     }
     outcome_from_status(response.status())
 }
@@ -137,10 +156,6 @@ fn outcome_from_status(status: reqwest::StatusCode) -> ProbeOutcome {
     match status {
         reqwest::StatusCode::OK => ProbeOutcome::Found,
         reqwest::StatusCode::NOT_FOUND => ProbeOutcome::NotFound,
-        // 上流の一時的な不調だけを `Unreachable` にする。それ以外（401 / 403 を含む
-        // 4xx、3xx）は拒否か想定外の応答として `Denied` にする。
-        reqwest::StatusCode::TOO_MANY_REQUESTS => ProbeOutcome::Unreachable,
-        status if status.is_server_error() => ProbeOutcome::Unreachable,
-        _ => ProbeOutcome::Denied,
+        status => UpstreamFailure::from_status(status.as_u16()).into(),
     }
 }

@@ -1,13 +1,13 @@
 //! マニフェストの取得と再検証によるキャッシュ。
 //!
 //! 対象要求: REQ-0011（タグ参照の再検証）/ REQ-0012（ダイジェスト参照は
-//! 再検証しない）/ REQ-0014（上流障害時の stale 応答）/ REQ-0015（タグ
+//! 再検証しない）/ REQ-0110（上流障害時の stale 応答）/ REQ-0015（タグ
 //! 参照マニフェストの既定 TTL）/ REQ-0018（TTL の設定上書き）。
 //!
 //! ダイジェスト参照（REQ-0012）は内容が不変なため、blob と同じダイジェスト
 //! 方式の保存（[`BlobCache`]）にそのまま委ねる。マニフェストも OCI Image
 //! Layout ではダイジェストで参照される blob の一種であるため（README の
-//! 保存レイアウトを参照）。タグ参照（REQ-0011 / REQ-0014 / REQ-0015 /
+//! 保存レイアウトを参照）。タグ参照（REQ-0011 / REQ-0110 / REQ-0015 /
 //! REQ-0018）は上流の指す先が変わりうるため、ここで別に有効期間つきの
 //! 再検証状態を持つ。この状態の永続化（`index.redb`）は保存領域を扱う
 //! フェーズ（REQ-0020）で行う。
@@ -18,14 +18,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use oci_client::errors::{DigestError, OciDistributionError, OciErrorCode};
+use oci_client::errors::{OciDistributionError, OciErrorCode};
 use oci_client::Reference;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 use crate::routing::Upstream;
 use crate::storage::{AccessIndex, StoredTagState};
 
-use super::blob::{BlobCache, BlobFetchError, BlobSource, HeadAnswer, OciBlobSource};
+use crate::upstream_failure::UpstreamFailure;
+
+use super::blob::{
+    BlobCache, BlobFetchError, BlobSource, FailureSlot, HeadAnswer, OciBlobSource,
+    ERROR_BODY_TIMEOUT,
+};
 
 /// マニフェストの取得で受け入れるメディアタイプの既定値。
 ///
@@ -52,17 +57,19 @@ pub enum ManifestReference {
 pub struct ManifestResponse {
     pub content: Vec<u8>,
     pub digest: String,
-    /// REQ-0014: 上流への再検証に失敗し、保存済みの内容をそのまま返した
+    /// REQ-0110: 上流への再検証に失敗し、保存済みの内容をそのまま返した
     /// 場合に `true`。
     pub stale: bool,
+    /// `stale` の応答の元になった失敗（エラーの記録に使う）。
+    pub(crate) failure: Option<UpstreamFailure>,
     /// 本文の `mediaType` フィールド（REQ-0033 の Content-Type 応答・
     /// Accept との適合判定に使う）。本文が解釈できない、または
     /// `mediaType` を含まない場合は `None`。
     pub media_type: Option<String>,
     /// 上流へ問い合わせずに保存済みの内容を返せた場合に `true`
     /// （REQ-0042 のキャッシュ命中率表示が使う）。タグ参照の有効期間切れ
-    /// 再検証・強制再取得・stale 応答はいずれも上流へ実際に問い合わせて
-    /// いるため `false`。
+    /// 再検証・強制再取得・問い合わせた末の stale 応答は上流へ実際に問い合わせて
+    /// いるため `false`。記録した 429 だけで stale を返した場合は `true`。
     pub hit: bool,
 }
 
@@ -156,6 +163,22 @@ pub(crate) fn is_known_manifest_media_type(media_type: &str) -> bool {
     ACCEPTED_MEDIA_TYPES.contains(&media_type)
 }
 
+/// 上流への問い合わせに使う Accept の範囲（REQ-0033）。クライアントの指定と既定の
+/// 全範囲の交差。ダイジェスト参照は内容が不変なので絞らない。
+pub(crate) fn upstream_accept(
+    reference: &ManifestReference,
+    accept: Option<&[&str]>,
+) -> Vec<&'static str> {
+    match (reference, accept) {
+        (ManifestReference::Tag(_), Some(requested)) => ACCEPTED_MEDIA_TYPES
+            .iter()
+            .copied()
+            .filter(|supported| requested.contains(supported))
+            .collect(),
+        _ => ACCEPTED_MEDIA_TYPES.to_vec(),
+    }
+}
+
 /// 本文から `mediaType` フィールドを取り出す。解釈できない、または
 /// フィールドが無ければ `None`（REQ-0033: 無ければ Accept で制限しない）。
 fn parse_media_type(content: &[u8]) -> Option<String> {
@@ -196,6 +219,7 @@ impl OciManifestSource {
         repository: &str,
         reference: &Reference,
         accepted_media_types: &[&str],
+        error_body_timeout: Option<Duration>,
     ) -> Result<(bytes::Bytes, String), BlobFetchError> {
         // タグ・ダイジェストのどちらか一方が必ず設定されている
         // （`Reference::with_tag` / `with_digest` でしか組み立てないため）。
@@ -225,6 +249,7 @@ impl OciManifestSource {
                 &auth,
                 accepted_media_types,
                 self.max_bytes.load(Ordering::Relaxed),
+                error_body_timeout,
             )
             .await
     }
@@ -243,16 +268,22 @@ impl OciManifestSource {
     ) -> Result<(bytes::Bytes, String), BlobFetchError> {
         let registry = self.inner.registry_of(upstream)?;
         let reference = Reference::with_tag(registry, repository.to_string(), tag.to_string());
-        self.pull(upstream, repository, &reference, accepted_media_types)
-            .await
+        self.pull(
+            upstream,
+            repository,
+            &reference,
+            accepted_media_types,
+            Some(ERROR_BODY_TIMEOUT),
+        )
+        .await
     }
 
     /// タグ参照の現在のダイジェストを `HEAD` で問い合わせる（REQ-0011 の
     /// 再検証。Docker Hub は manifests への `HEAD` を pull の回数制限に数えない
     /// ため、US-004 のために `GET` より先に使う）。
     ///
-    /// 匿名確認の認可の拒否や不存在など、保存済みの内容を返せない失敗
-    /// （[`allows_stale`]）は `Err` で返す（REQ-0013）。
+    /// 匿名確認の認可の拒否や不存在など、保存済みの内容を返せない失敗は
+    /// `Err` で返す（REQ-0013 / REQ-0110）。
     async fn head_digest_by_tag(
         &self,
         upstream: &Upstream,
@@ -271,7 +302,7 @@ impl OciManifestSource {
             .await
         {
             Ok(auth) => auth,
-            Err(err) if !allows_stale(&err) => return Err(err),
+            Err(err) if !UpstreamFailure::of(&err).allows_stale() => return Err(err),
             Err(_) => return Ok(HeadAnswer::Unknown),
         };
         Ok(self
@@ -291,12 +322,19 @@ impl OciManifestSource {
         upstream: &Upstream,
         repository: &str,
         digest: &str,
+        error_body_timeout: Option<Duration>,
     ) -> Result<bytes::Bytes, BlobFetchError> {
         let registry = self.inner.registry_of(upstream)?;
         let reference =
             Reference::with_digest(registry, repository.to_string(), digest.to_string());
         let (content, _returned_digest) = self
-            .pull(upstream, repository, &reference, ACCEPTED_MEDIA_TYPES)
+            .pull(
+                upstream,
+                repository,
+                &reference,
+                ACCEPTED_MEDIA_TYPES,
+                error_body_timeout,
+            )
             .await?;
         Ok(content)
     }
@@ -319,7 +357,10 @@ impl BlobSource for ManifestByDigestSource {
     where
         W: AsyncWrite + Send + Unpin,
     {
-        let content = self.0.fetch_by_digest(upstream, repository, digest).await?;
+        let content = self
+            .0
+            .fetch_by_digest(upstream, repository, digest, Some(ERROR_BODY_TIMEOUT))
+            .await?;
         writer
             .write_all(&content)
             .await
@@ -425,7 +466,7 @@ pub struct ManifestCache {
     digest_store: BlobCache<ManifestByDigestSource>,
     source: Arc<OciManifestSource>,
     /// `(upstream.id, repository, tag)` ごとの再検証状態。有効期限が切れて
-    /// いても保持し続ける（REQ-0014 の stale 応答で使うため、破棄しない）。
+    /// いても保持し続ける（REQ-0110 の stale 応答で使うため、破棄しない）。
     /// `upstream.id` を含めるのは、REQ-0007 の名前衝突や `?ns=` による
     /// 明示的な上流指定により、同じ `(repository, tag)` が複数の上流を
     /// 指しうるため（CodeRabbit レビュー指摘: 含めないと、ある上流から
@@ -440,15 +481,21 @@ pub struct ManifestCache {
     /// 記録の無いダイジェスト参照の初回取得を、ダイジェストごとに 1 本へまとめる
     /// ための待ち合わせ（REQ-0088 / US-004）。同じ内容を同時に要求されても、
     /// 上流への問い合わせ（回数制限を消費する）は 1 回で済ませる。
-    confirm_flights: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    confirm_flights: Arc<Mutex<HashMap<String, Arc<ConfirmEntry>>>>,
+}
+
+#[derive(Default)]
+struct ConfirmEntry {
+    lock: tokio::sync::Mutex<()>,
+    failed: FailureSlot,
 }
 
 /// `confirm_flights` の予約。drop（キャンセル時を含む）で、待っている呼び出しが
 /// 無ければ表から外す。
 struct ConfirmReservation {
-    map: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    map: Arc<Mutex<HashMap<String, Arc<ConfirmEntry>>>>,
     digest: String,
-    entry: Option<Arc<tokio::sync::Mutex<()>>>,
+    entry: Option<Arc<ConfirmEntry>>,
 }
 
 impl Drop for ConfirmReservation {
@@ -566,7 +613,7 @@ impl ManifestCache {
     /// 求めて `Instant` へ直す。保存時刻が現在より未来（時計が戻った）の状態や、
     /// `Instant` で表せないほど古い状態は、経過時間を判定できないので「期限切れ」
     /// として読み込む。読み捨てると、上流に届かない時に保存済みの内容を stale で
-    /// 返せなくなる（REQ-0014）が、期限切れなら次の要求で再検証し、届かなければ
+    /// 返せなくなる（REQ-0110）が、期限切れなら次の要求で再検証し、届かなければ
     /// stale で返せる。
     pub fn with_persistence(mut self, index: Arc<AccessIndex>) -> Self {
         match index.load_tag_states() {
@@ -641,6 +688,11 @@ impl ManifestCache {
             tag_state: Arc::clone(&self.tag_state),
             persist: self.persist.clone(),
         })
+    }
+
+    /// 上流のエラーを、同じ取得を待つ要求へ分ける時間を変える（REQ-0112）。
+    pub(crate) fn set_failure_ttl(&self, ttl: Duration) {
+        self.digest_store.set_failure_ttl(ttl);
     }
 
     /// REQ-0018: 組み立て済みの `ManifestCache` の有効期間だけを差し替える。
@@ -727,6 +779,7 @@ impl ManifestCache {
                     stale: false,
                     media_type,
                     hit,
+                    failure: None,
                 })
             }
             ManifestReference::Tag(tag) => {
@@ -796,20 +849,10 @@ impl ManifestCache {
         // REQ-0033: 上流への問い合わせはクライアントの Accept と既定の全
         // 範囲の交差に絞る。交差が空なら、そもそも提供できるメディア
         // タイプが無いということなので上流へ問い合わせずに拒否する。
-        let fetch_types: Vec<&str> = match accept {
-            Some(requested) => {
-                let intersected: Vec<&str> = ACCEPTED_MEDIA_TYPES
-                    .iter()
-                    .copied()
-                    .filter(|supported| requested.contains(supported))
-                    .collect();
-                if intersected.is_empty() {
-                    return Err(ManifestFetchError::NotAcceptable);
-                }
-                intersected
-            }
-            None => ACCEPTED_MEDIA_TYPES.to_vec(),
-        };
+        let fetch_types = upstream_accept(&ManifestReference::Tag(tag.to_string()), accept);
+        if fetch_types.is_empty() {
+            return Err(ManifestFetchError::NotAcceptable);
+        }
 
         // REQ-0011: 有効期間が残っていれば、保存済みの内容をそのまま返す。
         // ただし保存済みの内容が今回の Accept に適合しない場合は、新鮮で
@@ -826,6 +869,7 @@ impl ManifestCache {
                             stale: false,
                             media_type,
                             hit: true,
+                            failure: None,
                         });
                     }
                 }
@@ -838,10 +882,10 @@ impl ManifestCache {
         // 数えられない）。不一致・確認できない場合は下の `GET` で取り直す。
         // REQ-0017 の強制再取得は、利用者が内容そのものの取り直しを求める
         // 操作のため `HEAD` で済ませず、常に `GET` する。
-        // REQ-0013 / REQ-0014: `HEAD` が 401 / 403 / 404 / 410 / 451 の場合も `GET` を試みる。
-        // `GET` が成功しなければ、保存済みの内容は返さない。`GET` の失敗が stale の
-        // 対象（[`allows_stale`]）なら、この状態コードで応答する。
-        let mut refused_by_head = None;
+        // REQ-0110 / REQ-0111: `HEAD` がエラーでも `GET` を試み、成功すればその内容を
+        // 返す。`GET` が 429 か応答なしなら `HEAD` の状態コードで応答する。429 と、
+        // `HEAD` 自体を受け付けないことを示す 405 / 501 は、答えとして扱わない。
+        let mut head_error = None;
         if !force && use_head {
             let stored = self.tag_state.lock().unwrap().get(&key).cloned();
             if let Some(state) = stored {
@@ -854,8 +898,9 @@ impl ManifestCache {
                             .head_digest_by_tag(upstream, repository, tag, &fetch_types)
                             .await
                             .map_err(ManifestFetchError::Blob)?;
-                        if let HeadAnswer::Refused(status) = head {
-                            refused_by_head = Some(status);
+                        if let HeadAnswer::Error(status) = head {
+                            head_error =
+                                Some(status).filter(|status| !matches!(status, 405 | 429 | 501));
                         }
                         if head == HeadAnswer::Digest(state.digest.clone()) {
                             // `HEAD` の待ち中に強制再取得（REQ-0017）が新しい
@@ -880,6 +925,7 @@ impl ManifestCache {
                                     media_type,
                                     // 上流へ問い合わせている（`HEAD`）ため命中扱いにしない
                                     hit: false,
+                                    failure: None,
                                 });
                             }
                         }
@@ -911,28 +957,30 @@ impl ManifestCache {
                     digest,
                     stale: false,
                     hit: false,
+                    failure: None,
                 })
             }
             // 保存済みという理由だけで配信を続けると、取得時点では公開だった内容が
             // 非公開化・削除された後も、認証情報を持たない利用者へ配信し続ける
-            // （REQ-0013）。また、受信内容を信用できない応答（REQ-0076）は到達不能
-            // ではない。stale にしてよい失敗は [`allows_stale`] で決める。
-            Err(err) if !allows_stale(&err) => Err(err.into()),
+            // （REQ-0013）。保存済みの内容を返してよいのは、上流の答えを得られない時と
+            // 429 の時だけ（REQ-0110）。
             Err(err) => {
-                if let Some(status) = refused_by_head {
-                    return Err(head_refusal(status, upstream, repository).into());
+                let failure = UpstreamFailure::of(&err);
+                if let Some(status) = head_error {
+                    // 429 と応答なしは、`HEAD` のエラーを取り消さない。
+                    if failure.allows_stale() {
+                        return Err(BlobFetchError::UpstreamStatus {
+                            upstream: upstream.id.clone(),
+                            status,
+                        }
+                        .into());
+                    }
                 }
-                // REQ-0087 の `ManifestTooLarge`（上流が上限を超える本文を返した）も
-                // ここへ来る。超えた新しい内容は保存も中継もしない（受け取る前に打ち切る）
-                // が、以前に確かめて保存した内容は、新しい内容を受け取れなかった時の
-                // 扱い（REQ-0014）と同じく stale として返してよい、という判断にしている。
-                // REQ-0076（ダイジェストの食い違い）と違い、保存済みの内容自体は
-                // 検証済みで信用できるため。
-                // REQ-0014: 再検証（上流への問い合わせ）が失敗しても、
-                // 保存済みの内容があればそれを stale として返す。有効期限を
-                // 過ぎていても、より新しい内容が確認できなかっただけなので
-                // 使ってよい。ただし Accept に適合しない内容は、取得できる
-                // 保証が無い以上 stale としても返さない。
+                if !failure.allows_stale() {
+                    return Err(err.into());
+                }
+                // 有効期限を過ぎていても、より新しい内容が確認できなかっただけなので
+                // 使ってよい。ただし Accept に適合しない内容は返さない。
                 let stored = self.tag_state.lock().unwrap().get(&key).cloned();
                 if let Some(state) = stored {
                     if let Ok(content) = self.read_stored(&state.digest).await {
@@ -944,6 +992,7 @@ impl ManifestCache {
                                 stale: true,
                                 media_type,
                                 hit: false,
+                                failure: Some(failure),
                             });
                         }
                     }
@@ -993,6 +1042,7 @@ impl ManifestCache {
                         stale: false,
                         media_type,
                         hit: true,
+                        failure: None,
                     },
                 }))
             }
@@ -1032,6 +1082,7 @@ impl ManifestCache {
                             stale: false,
                             media_type,
                             hit: true,
+                            failure: None,
                         },
                     }));
                 }
@@ -1041,7 +1092,7 @@ impl ManifestCache {
     }
 
     /// 有効期間を過ぎていても、保存済みのタグ参照の内容を stale として返す
-    /// （REQ-0014）。上流への再取得が時間内に終わらなかった時に使う。Accept に
+    /// （REQ-0110）。上流への再取得が時間内に終わらなかった時に使う。Accept に
     /// 適合しない内容は返さない。
     pub async fn stale(
         &self,
@@ -1067,11 +1118,12 @@ impl ManifestCache {
             stale: true,
             media_type,
             hit: false,
+            failure: None,
         })
     }
 
     /// タグ参照について、有効期間を過ぎていても保存済みの状態があるか。上流へ
-    /// 到達できない時に、取得を試みて stale 応答（REQ-0014）へ落とせるかの判断に使う。
+    /// 到達できない時に、取得を試みて stale 応答（REQ-0110）へ落とせるかの判断に使う。
     pub fn has_tag_state(&self, upstream_id: &str, repository: &str, tag: &str) -> bool {
         self.tag_state.lock().unwrap().contains_key(&(
             upstream_id.to_string(),
@@ -1139,9 +1191,11 @@ impl ManifestCache {
         digest: &str,
         permit: impl std::future::Future<Output = Option<P>>,
     ) -> Result<Option<u64>, BlobFetchError> {
+        // 取り直しは応答を待つクライアントがいない。拒否の判定に本文を使い、誤ると
+        // 戻せないので、読む時間は絞らない。
         let content = self
             .source
-            .fetch_by_digest(upstream, repository, digest)
+            .fetch_by_digest(upstream, repository, digest, None)
             .await?;
         if !crate::names::digest_matches(digest, &content) {
             return Err(BlobFetchError::Io(std::io::Error::new(
@@ -1181,7 +1235,8 @@ impl ManifestCache {
             digest: digest.to_string(),
             entry: Some(entry),
         };
-        let _guard = reservation.entry.as_ref().expect("予約は直後").lock().await;
+        let entry = reservation.entry.as_ref().expect("予約は直後");
+        let _guard = entry.lock.lock().await;
 
         // ロック待ちの間に先頭の呼び出しが記録を終えていれば、それを読む。
         if self.is_recorded(digest) {
@@ -1189,10 +1244,13 @@ impl ManifestCache {
                 return Ok(content);
             }
         }
-        let content = self
+        entry.failed.check(upstream, repository)?;
+        let fetched = self
             .source
-            .fetch_by_digest(upstream, repository, digest)
-            .await?;
+            .fetch_by_digest(upstream, repository, digest, Some(ERROR_BODY_TIMEOUT))
+            .await;
+        let ttl = self.digest_store.failure_ttl();
+        let content = entry.failed.keep(upstream, repository, ttl, fetched)?;
         self.digest_store.store(digest, &content).await?;
         self.record(digest, content.len());
         Ok(content.to_vec())
@@ -1207,27 +1265,6 @@ fn unix_now_ms() -> u64 {
         .map_or(0, |elapsed| {
             u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
         })
-}
-
-/// `err` が上流の付けたダイジェストと受信内容の食い違い（REQ-0076）かを判定する。
-///
-/// `DigestError` のうち本当の不一致である `VerificationError` だけを対象にする。
-/// ヘッダの形式不正（`InvalidHeader` / `UnsupportedAlgorithm` / `MissingAlgorithm`）
-/// は「一致しない」ではなく不一致でない誤りで、REQ-0076 の対象外のため、
-/// 従来どおり `Err(err)` 節（stale 可）で扱う。
-///
-/// 受信内容の検証（`validate_manifest_digest`）は、`sha256:garbage` や `sha256:` の
-/// ようにアルゴリズム名だけ正しく値が不正なヘッダでも、本文と比べて
-/// `VerificationError` を返す。これも「上流が付けたダイジェストと一致しない」では
-/// なくヘッダの形式不正なので、上流が付けた値（`expected`）が正しい形式のダイジェストである時だけ不一致とする。
-fn is_digest_mismatch(err: &BlobFetchError) -> bool {
-    matches!(
-        err,
-        BlobFetchError::Pull {
-            source: OciDistributionError::DigestError(DigestError::VerificationError { expected, .. }),
-            ..
-        } if crate::names::is_valid_digest(expected)
-    )
 }
 
 /// 上流の応答の HTTP の状態コード。応答を受け取っていない誤りは `None`。
@@ -1245,58 +1282,22 @@ pub(crate) fn upstream_status(err: &OciDistributionError) -> Option<u16> {
 }
 
 /// 上流が対象について断った状態コードか。429 を除く 4xx。429 と 5xx は一時的な
-/// 不調で、そのほかの応答とともに stale の対象にする。
+/// 不調で、断ったものとは数えない。
 fn is_refusal_status(status: u16) -> bool {
     (400..500).contains(&status) && status != 429
 }
 
-/// 取得に失敗した時に、保存済みの内容を stale として返してよいか（REQ-0014）。
+/// `err` が認証・認可の拒否（≒非公開化）を表すかを判定する。保存内容の取り直し
+/// （REQ-0099）が使う。
 ///
-/// 返さないのは、認可の拒否（[`is_authorization_denial`]）、上流が 4xx（429 を除く。
-/// 不存在の 404 を含む）で答えた場合、ダイジェストの不一致（REQ-0076）。
-/// 通信の失敗、時間切れ、429、5xx などは返してよい。
-fn allows_stale(err: &BlobFetchError) -> bool {
-    if is_authorization_denial(err) || is_digest_mismatch(err) {
-        return false;
-    }
-    let status = match err {
-        BlobFetchError::Pull { source, .. } => upstream_status(source),
-        BlobFetchError::UnexpectedAuthProbeStatus { status, .. } => Some(*status),
-        BlobFetchError::AnonymousAccessUnavailable { status, .. } => *status,
-        BlobFetchError::AnonymousAccessNotFound { .. } => Some(404),
-        _ => None,
-    };
-    !status.is_some_and(is_refusal_status)
-}
-
-/// `HEAD` の 401 / 403 / 404 / 410 / 451 を、応答を決める失敗にする。
-fn head_refusal(status: u16, upstream: &Upstream, repository: &str) -> BlobFetchError {
-    let upstream = upstream.id.clone();
-    let repository = repository.to_string();
-    if status == 404 {
-        BlobFetchError::AnonymousAccessNotFound {
-            upstream,
-            repository,
-        }
-    } else {
-        BlobFetchError::AuthenticationRequired {
-            upstream,
-            repository,
-        }
-    }
-}
-
-/// `err` が認証・認可の拒否（≒非公開化）を表すかを判定する。
-///
-/// `resolve_auth` 内で検出される `AuthenticationRequired` / `UntrustedRealm`
-/// だけでなく、匿名確認（`GET /v2/`）自体は成功したがこのリポジトリ個別に
-/// 401/403 が返る経路（実際の取得の `BlobFetchError::Pull`）も対象にする。`Pull` は
-/// ネットワーク断や応答の解釈失敗でも返るので、`source` の内容で判定する。
+/// `resolve_auth` 内で検出される `AuthenticationRequired` だけでなく、匿名確認
+/// （`GET /v2/`）自体は成功したがこのリポジトリ個別に 401/403 が返る経路（実際の取得の
+/// `BlobFetchError::Pull`）も対象にする。`Pull` はネットワーク断や応答の解釈失敗でも
+/// 返るので、`source` の内容で判定する。
 pub(crate) fn is_authorization_denial(err: &BlobFetchError) -> bool {
     match err {
         BlobFetchError::AuthenticationRequired { .. }
-        | BlobFetchError::AnonymousTokenUnavailable { .. }
-        | BlobFetchError::UntrustedRealm { .. } => true,
+        | BlobFetchError::AnonymousAccessRedirected { .. } => true,
         BlobFetchError::Pull { source, .. } => is_unauthorized_or_denied(source),
         _ => false,
     }

@@ -99,6 +99,10 @@ listen = "${LISTEN}"
 
 [storage]
 path = "${DATA_DIR}"
+
+# 下の取得の再試行が上流へ届くように、上流のエラーを記録しない（REQ-0112）
+[cache]
+upstream_error_ttl = "0s"
 TOML
 
 "$BIN" --config "${WORK_DIR}/config.toml" > "${WORK_DIR}/server.log" 2>&1 &
@@ -154,15 +158,8 @@ readonly INDEX_TYPES='application/vnd.oci.image.index.v1+json,application/vnd.do
 # 存在しないタグ等の恒久的な 4xx まで5回再試行すると、最大50秒待って
 # ようやく失敗するだけで無意味に遅くなる（CodeRabbit レビュー指摘）。
 #
-# 上流の認証拒否は本システムでは 502 に変換され、一時的な上流障害の 502
-# と応答だけでは区別できない。このスクリプトが生成する設定ファイルには
-# `[upstreams]` の認証情報を書かないが、`src/config.rs` の
-# `env_credentials` は設定ファイルの内容と無関係に
-# `OCI_CACHE_AUTH_DOCKER_IO_USERNAME` 等の環境変数を読むため、実行環境に
-# それが設定されていれば認証拒否による 502 も起こりうる（CodeRabbit
-# レビュー指摘: 前回の「起こり得ない」という説明は言い過ぎだった）。
-# この区別は HTTP ステータスだけでは付けられないため、ここでは一時的な
-# 上流障害として再試行する。
+# 上流の認証拒否は 403 になる（REQ-0111）ので、再試行しない。502 は応答を得られない
+# 場合などで、再試行する。
 fetch_manifest() {
   local attempt status curl_rc
   for attempt in 1 2 3 4 5; do
@@ -185,7 +182,7 @@ fetch_manifest() {
       : # 通信断・応答本文の転送失敗は再試行対象
     else
       case "$status" in
-        429 | 5??) ;; # レート制限・上流の一時的障害（認証拒否の502含む）は再試行対象
+        429 | 5??) ;; # レート制限・上流の一時的障害は再試行対象
         *)
           echo "対象の取得に失敗した（恒久的な HTTP ${status:-不明}）: ${NAMESPACE}:$1" >&2
           return 1

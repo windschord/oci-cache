@@ -10,6 +10,7 @@ use reqwest::Url;
 use serde::Deserialize;
 
 use crate::routing::{Upstream, UpstreamCredentials};
+use crate::upstream_failure::UpstreamFailure;
 
 pub struct BearerChallenge {
     pub realm: String,
@@ -99,14 +100,9 @@ struct TokenResponse {
     access_token: Option<String>,
 }
 
-/// `realm` を検証したうえでトークンを取得する。信頼できない `realm` なら
-/// 何もリクエストせずに `None` を返す（SSRF 対策）。
-///
-/// `credentials` を渡すと、トークン要求に HTTP Basic 認証として付与する
-/// （REQ-0016）。呼び出し側は、非公開イメージを保存・配信しないための
-/// 判定（REQ-0013 / REQ-0019）を別途 `credentials: None` での呼び出しで
-/// 行う責任を持つ（`cache::blob::OciBlobSource::resolve_auth` 参照）。
-pub async fn fetch_bearer_token(
+/// [`request_bearer_token`] のトークンだけを返す（テスト用）。
+#[cfg(test)]
+async fn fetch_bearer_token(
     token_client: &reqwest::Client,
     upstream: &Upstream,
     challenge: &BearerChallenge,
@@ -124,26 +120,24 @@ pub async fn fetch_bearer_token(
     .map(|(token, _)| token)
 }
 
-/// トークンを取得できなかった理由。
-pub(crate) enum TokenFailure {
-    /// 発行元が 401 / 403 で断った。
-    Refused,
-    /// それ以外（信頼できない `realm`、通信の失敗、429、5xx、解釈できない応答など）。
-    /// 対象についての答えではなく、後で結果が変わりうる。
-    Unavailable,
-}
-
-/// [`fetch_bearer_token`] と同じだが、失敗の理由と、リダイレクトを追ったかを返す。
+/// `realm` を検証したうえでトークンを取得し、リダイレクトを追ったかも返す。信頼できない
+/// `realm` なら何もリクエストせずに失敗する（SSRF 対策）。失敗は、発行元の状態コードなどで
+/// 分ける。
+///
+/// `credentials` を渡すと、トークン要求に HTTP Basic 認証として付与する
+/// （REQ-0016）。呼び出し側は、非公開イメージを保存・配信しないための
+/// 判定（REQ-0013 / REQ-0019）を別途 `credentials: None` での呼び出しで
+/// 行う責任を持つ（`cache::blob::OciBlobSource::resolve_auth` 参照）。
 pub(crate) async fn request_bearer_token(
     token_client: &reqwest::Client,
     upstream: &Upstream,
     challenge: &BearerChallenge,
     credentials: Option<&UpstreamCredentials>,
     budget: std::time::Duration,
-) -> Result<(String, bool), TokenFailure> {
-    use TokenFailure::{Refused, Unavailable};
+) -> Result<(String, bool), UpstreamFailure> {
+    use UpstreamFailure::{NoAnswer, Unusable};
     if !realm_is_trusted(upstream, &challenge.realm) {
-        return Err(Unavailable);
+        return Err(Unusable);
     }
     // REQ-0016: 運用者の認証情報は、ネットワーク上の第三者に平文で読み取ら
     // れうる HTTP 経路へは送らない。`realm_is_trusted` は両方 `http` でも
@@ -151,7 +145,7 @@ pub(crate) async fn request_bearer_token(
     // 使う場合はここで別途、両方の `https` を要求する
     // （CodeRabbit レビュー指摘: CWE-319 Cleartext Transmission）。
     if credentials.is_some() && !uses_https(upstream, &challenge.realm) {
-        return Err(Unavailable);
+        return Err(Unusable);
     }
     let mut query = Vec::new();
     if let Some(service) = &challenge.service {
@@ -166,23 +160,25 @@ pub(crate) async fn request_bearer_token(
     }
     let (mut response, followed) = send_following_within(request, budget)
         .await
-        .map_err(|_| Unavailable)?;
+        .map_err(|_| NoAnswer)?;
     match response.status() {
         status if status.is_success() => {}
-        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => return Err(Refused),
-        _ => return Err(Unavailable),
+        status => return Err(UpstreamFailure::from_status(status.as_u16())),
     }
     // トークン発行元の応答も上限つきで読む。上限を超えるものは認証の失敗として扱い、
     // 巨大な本文を主記憶に載せない。
     let body = crate::cache::read_capped_body(&mut response, TOKEN_RESPONSE_LIMIT)
         .await
-        .map_err(|_| Unavailable)?;
-    let token_response: TokenResponse = serde_json::from_slice(&body).map_err(|_| Unavailable)?;
+        .map_err(|err| match err {
+            crate::cache::CappedReadError::Request(_) => NoAnswer,
+            crate::cache::CappedReadError::TooLarge => Unusable,
+        })?;
+    let token_response: TokenResponse = serde_json::from_slice(&body).map_err(|_| Unusable)?;
     token_response
         .token
         .or(token_response.access_token)
         .map(|token| (token, followed))
-        .ok_or(Unavailable)
+        .ok_or(Unusable)
 }
 
 /// 上流との通信の期限（REQ-0090）。全体の期限は設けない。大きな層の取得を

@@ -4612,7 +4612,7 @@ async fn a_lost_parent_holds_collection_until_its_children_are_recorded() {
     }
 }
 
-/// REQ-0014 / REQ-0105: 索引を作り直した後（手で消した場合も）、上流の障害中でも、記録
+/// REQ-0110 / REQ-0105: 索引を作り直した後（手で消した場合も）、上流の障害中でも、記録
 /// 済みのタグは再検証されていないことを示して返し、拒否は続く。
 #[tokio::test]
 async fn recorded_tags_are_served_stale_after_the_access_index_is_rebuilt() {
@@ -4646,7 +4646,7 @@ async fn recorded_tags_are_served_stale_after_the_access_index_is_rebuilt() {
         }
         server.reset().await;
         Mock::given(wiremock::matchers::any())
-            .respond_with(ResponseTemplate::new(500))
+            .respond_with(ResponseTemplate::new(429))
             .mount(&server)
             .await;
 
@@ -5081,6 +5081,59 @@ async fn a_404_that_names_a_denial_never_removes_the_tag_record() {
             "{code}"
         );
     }
+}
+
+/// マニフェストの要求に、404 のヘッダを返してから少し待って認可の拒否の本文を返す
+/// 上流と、その要求の回数。
+async fn slow_denial_upstream() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let uri = format!("http://{}", listener.local_addr().unwrap());
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = Arc::clone(&asked);
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let count = Arc::clone(&count);
+            tokio::spawn(async move {
+                let mut buffer = [0; 4096];
+                let read = socket.read(&mut buffer).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buffer[..read]).into_owned();
+                let denied = request.contains("/manifests/");
+                let (status, body) = if denied {
+                    (404, r#"{"errors":[{"code":"DENIED","message":"x"}]}"#)
+                } else {
+                    (200, "{}")
+                };
+                let head = format!(
+                    "HTTP/1.1 {status} X\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(head.as_bytes()).await;
+                if denied {
+                    count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(1300)).await;
+                }
+                let _ = socket.write_all(body.as_bytes()).await;
+            });
+        }
+    });
+    (uri, asked)
+}
+
+/// REQ-0099: 認可の拒否を示す本文が、ヘッダより 1 秒以上遅れて届いても読み、タグの
+/// 記録を消さない。
+#[tokio::test]
+async fn a_late_denial_body_keeps_the_tag_record() {
+    let server = MockServer::start().await;
+    register_anonymous_v2(&server).await;
+    let img = image("c1", "l1");
+    let dir = damaged_cache(&server, &img).await;
+    let (upstream, asked) = slow_denial_upstream().await;
+    let state = restart(dir.path(), &upstream).await;
+    state.run_repair_once().await;
+    hourly_passes(&state, 3).await;
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 4);
+    assert!(index_json(dir.path()).contains(&img.manifest_digest));
 }
 
 /// REQ-0099: 拒否しているタグの記録は、404 が続いても消さない。

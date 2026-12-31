@@ -920,7 +920,7 @@ async fn eviction_lowers_usage_to_the_low_watermark() {
     assert_eq!(layout.stored_bytes(), 750);
 }
 
-/// REQ-0023 / REQ-0014: タグから辿れるマニフェストは退避しない（stale 応答と
+/// REQ-0023 / REQ-0110: タグから辿れるマニフェストは退避しない（stale 応答と
 /// タグ拒否の導出が読む）。どのタグからも辿れないマニフェストは退避する。
 /// 保存の経路（`store_blob` / 取得）に関係なく、タグから辿れるかで決まる。
 #[tokio::test]
@@ -3227,11 +3227,11 @@ mod expire {
         (upstream, server)
     }
 
-    /// 上流を一時的な障害にする。
+    /// 上流を一時的な不調（429）にする。保存済みの内容は stale で返せる（REQ-0110）。
     async fn take_down(server: &MockServer) {
         server.reset().await;
         wiremock::Mock::given(wiremock::matchers::any())
-            .respond_with(wiremock::ResponseTemplate::new(503))
+            .respond_with(wiremock::ResponseTemplate::new(429))
             .mount(server)
             .await;
     }
