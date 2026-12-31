@@ -561,7 +561,7 @@ requirements:
 
   - id: REQ-0110
     title: 再検証できない時の保持内容による応答
-    statement: タグを指定したマニフェストの再検証で、上流レジストリもしくはそのトークン発行元から応答を得られない時（接続の失敗、待ち時間の超過、応答の途中での切断）、または上流レジストリもしくはそのトークン発行元が HTTP 429 を返した時、システムは保存済みの内容が存在すればそれを返し、その応答が再検証されていないことをクライアントへ示さなければならない。それ以外の理由で再検証に失敗した時は、保存済みの内容を返してはならない。同じ再検証の中で、上流レジストリが HEAD の問い合わせに 429 以外のエラー（HEAD を受け付けないことを示す 405 と 501 を除く）を返し、続く GET でも内容を得られない時も同じとする
+    statement: タグを指定したマニフェストの再検証で、上流レジストリもしくはそのトークン発行元から応答を得られない時（接続の失敗、待ち時間の超過、応答の途中での切断）、または上流レジストリもしくはそのトークン発行元が HTTP 429 を返した時、システムは保存済みの内容が存在すればそれを返し、その応答が再検証されていないことをクライアントへ示さなければならない。それ以外の理由で再検証に失敗した時は、保存済みの内容を返してはならない。同じ再検証の中で、上流レジストリが HEAD の問い合わせに 429 以外のエラー（HEAD を受け付けないことを示す 405 と 501 を除く）を返し、続く GET でも内容を得られない時も、保存済みの内容を返してはならない
     type: functional
     status: active
     priority: should
@@ -575,6 +575,8 @@ requirements:
       source: 2026-12-29 / 2026-12-31 tsk さんの決定
       decided_at: 2026-12-31
     verification:
+      - kind: server-test
+        ref: tests/cache.rs::token_failures_only_on_the_fetch_are_answered_with_the_issuer_status
       - kind: server-test
         ref: tests/cache.rs::a_status_decides_even_when_the_body_stalls_after_an_unanswered_probe
       - kind: test
@@ -633,10 +635,12 @@ requirements:
     terms: [上流レジストリ, トークン発行元]
     tags: [cache]
     rationale:
-      why: クライアントと運用者が、拒否・不存在・要求回数の制限・上流の障害を区別して対処できるようにするため。401 をそのまま返すと、クライアントはこのシステムへの認証を求められたと解釈するので 403 にする。上流の本文やヘッダは渡さない。状態コードが届いた後に本文が止まっても、状態コードで判定する
+      why: クライアントと運用者が、拒否・不存在・要求回数の制限・上流の障害を区別して対処できるようにするため。401 をそのまま返すと、クライアントはこのシステムへの認証を求められたと解釈するので 403 にする。上流の本文やヘッダは渡さない。状態コードが届いた後に本文が止まっても、状態コードで判定する。上流が状態コードを返していなくても、匿名トークンの内容から匿名では読めないと分かった時は 403、不正なダイジェストの指定は 404 にする
       source: 2026-12-29 / 2026-12-31 tsk さんの決定
       decided_at: 2026-12-31
     verification:
+      - kind: server-test
+        ref: tests/cache.rs::token_failures_only_on_the_fetch_are_answered_with_the_issuer_status
       - kind: server-test
         ref: tests/cache.rs::a_status_decides_even_when_the_body_stalls_after_an_unanswered_probe
       - kind: server-test

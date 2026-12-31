@@ -8336,3 +8336,59 @@ async fn a_stalled_error_body_is_not_awaited_for_long() {
         }
     }
 }
+
+/// 存在確認は認証なしで通り、取得には匿名のトークンが要る上流。
+async fn mount_fetch_only_token_upstream(
+    server: &MockServer,
+    manifest: &[u8],
+    token: ResponseTemplate,
+) {
+    let challenge = format!(r#"Bearer realm="{}/token""#, server.uri());
+    let unauthorized =
+        ResponseTemplate::new(401).insert_header("WWW-Authenticate", challenge.as_str());
+    mount(server, "GET", "/v2/".to_string(), unauthorized).await;
+    mount(server, "GET", "/token".to_string(), token).await;
+    let tags = ResponseTemplate::new(200).set_body_string("{}");
+    mount(server, "GET", tags_path(), tags).await;
+    for verb in ["GET", "HEAD"] {
+        let found = ResponseTemplate::new(200).set_body_bytes(manifest.to_vec());
+        mount(server, verb, latest_uri(), found).await;
+    }
+}
+
+/// REQ-0110 / REQ-0111: 取得だけがトークンを要る上流で、発行元が失敗した時も、429 は
+/// stale（保存済みが無ければ 429）、他はその状態コード（401 は 403）。
+#[tokio::test]
+async fn token_failures_only_on_the_fetch_are_answered_with_the_issuer_status() {
+    let mut wrong = Vec::new();
+    for (issuer, expected) in [(429u16, 429u16), (503, 503), (404, 404), (401, 403)] {
+        for stored in [false, true] {
+            let manifest = server_manifest();
+            let upstream = MockServer::start().await;
+            let token =
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"token": "opaque"}));
+            mount_fetch_only_token_upstream(&upstream, &manifest, token).await;
+            let dir = tempdir().unwrap();
+            let app = build_router_shared(server_state_with_short_read_and_zero_ttl(
+                dir.path(),
+                &upstream.uri(),
+            ));
+            if stored {
+                assert_eq!(latest_status(&app).await, 200);
+            }
+            upstream.reset().await;
+            let failure = ResponseTemplate::new(issuer);
+            mount_fetch_only_token_upstream(&upstream, &manifest, failure).await;
+
+            let (status, headers, _) = server_get(&app, &latest_uri()).await;
+            let stale = stored && issuer == 429;
+            let expected = if stale { 200 } else { expected };
+            if status.as_u16() != expected || headers.contains_key("warning") != stale {
+                wrong.push(format!("{issuer} stored={stored} -> {status}"));
+            }
+            // 失敗したのはトークンの取得で、存在確認は通っている。
+            assert!(requests_at(&upstream, "/token").await > 0);
+        }
+    }
+    assert!(wrong.is_empty(), "期待と異なる応答:\n{}", wrong.join("\n"));
+}
